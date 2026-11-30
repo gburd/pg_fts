@@ -51,7 +51,11 @@ TIERS = {
 SMOKE_FILE = "data/2015/2015-01.parquet"
 
 TAG = re.compile(r"<[^>]+>")
-SPACE = re.compile(r"[\t\n\r\\]+")
+# Collapse every ASCII control character (tab, newline, CR, NUL and the rest)
+# plus backslash to a single space, so each document is one clean line that
+# loads with COPY ... (FORMAT text): COPY rejects NUL and treats tab as the
+# column delimiter and backslash as an escape.
+SPACE = re.compile(r"[\x00-\x1f\\]+")
 
 
 def clean(title, text):
@@ -95,7 +99,7 @@ def main():
     if tier not in TIERS:
         sys.exit(f"unknown tier {tier!r}; choose one of {', '.join(TIERS)}")
     os.makedirs(outdir, exist_ok=True)
-    cache = os.path.join(outdir, "hf")
+    cache = os.environ.get("HN_CACHE") or os.path.join(outdir, "hf")
     files = monthly_files()
     if tier == "smoke":
         files = [f for f in files if f[0] == SMOKE_FILE]

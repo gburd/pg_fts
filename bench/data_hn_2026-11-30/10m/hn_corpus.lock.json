@@ -1,0 +1,970 @@
+{
+ "dataset": "open-index/hacker-news",
+ "revision": "c54ced5973b95d80cd934b8921f44ec8d87c3cd1",
+ "license": "ODC-BY-1.0",
+ "tier": "10m",
+ "rows": 10000000,
+ "distinct_items": 10000000,
+ "replication_factor": 1.0,
+ "copy_id_stride": 100000000,
+ "files": [
+  {
+   "name": "data/2006/2006-10.parquet",
+   "size": 11994
+  },
+  {
+   "name": "data/2006/2006-11.parquet",
+   "size": 554
+  },
+  {
+   "name": "data/2006/2006-12.parquet",
+   "size": 6219
+  },
+  {
+   "name": "data/2007/2007-01.parquet",
+   "size": 554
+  },
+  {
+   "name": "data/2007/2007-02.parquet",
+   "size": 308963
+  },
+  {
+   "name": "data/2007/2007-03.parquet",
+   "size": 1253007
+  },
+  {
+   "name": "data/2007/2007-04.parquet",
+   "size": 2137722
+  },
+  {
+   "name": "data/2007/2007-05.parquet",
+   "size": 1443362
+  },
+  {
+   "name": "data/2007/2007-06.parquet",
+   "size": 1229805
+  },
+  {
+   "name": "data/2007/2007-07.parquet",
+   "size": 1295922
+  },
+  {
+   "name": "data/2007/2007-08.parquet",
+   "size": 2184462
+  },
+  {
+   "name": "data/2007/2007-09.parquet",
+   "size": 2587024
+  },
+  {
+   "name": "data/2007/2007-10.parquet",
+   "size": 2778304
+  },
+  {
+   "name": "data/2007/2007-11.parquet",
+   "size": 2066776
+  },
+  {
+   "name": "data/2007/2007-12.parquet",
+   "size": 1837252
+  },
+  {
+   "name": "data/2008/2008-01.parquet",
+   "size": 2571038
+  },
+  {
+   "name": "data/2008/2008-02.parquet",
+   "size": 3860126
+  },
+  {
+   "name": "data/2008/2008-03.parquet",
+   "size": 5142506
+  },
+  {
+   "name": "data/2008/2008-04.parquet",
+   "size": 5381500
+  },
+  {
+   "name": "data/2008/2008-05.parquet",
+   "size": 5812797
+  },
+  {
+   "name": "data/2008/2008-06.parquet",
+   "size": 5616033
+  },
+  {
+   "name": "data/2008/2008-07.parquet",
+   "size": 6459558
+  },
+  {
+   "name": "data/2008/2008-08.parquet",
+   "size": 5673721
+  },
+  {
+   "name": "data/2008/2008-09.parquet",
+   "size": 5854028
+  },
+  {
+   "name": "data/2008/2008-10.parquet",
+   "size": 6066795
+  },
+  {
+   "name": "data/2008/2008-11.parquet",
+   "size": 6438154
+  },
+  {
+   "name": "data/2008/2008-12.parquet",
+   "size": 7601080
+  },
+  {
+   "name": "data/2009/2009-01.parquet",
+   "size": 9457556
+  },
+  {
+   "name": "data/2009/2009-02.parquet",
+   "size": 8695512
+  },
+  {
+   "name": "data/2009/2009-03.parquet",
+   "size": 9583360
+  },
+  {
+   "name": "data/2009/2009-04.parquet",
+   "size": 10503066
+  },
+  {
+   "name": "data/2009/2009-05.parquet",
+   "size": 10414819
+  },
+  {
+   "name": "data/2009/2009-06.parquet",
+   "size": 10195957
+  },
+  {
+   "name": "data/2009/2009-07.parquet",
+   "size": 11906472
+  },
+  {
+   "name": "data/2009/2009-08.parquet",
+   "size": 13507872
+  },
+  {
+   "name": "data/2009/2009-09.parquet",
+   "size": 12550137
+  },
+  {
+   "name": "data/2009/2009-10.parquet",
+   "size": 13199103
+  },
+  {
+   "name": "data/2009/2009-11.parquet",
+   "size": 12147917
+  },
+  {
+   "name": "data/2009/2009-12.parquet",
+   "size": 12271162
+  },
+  {
+   "name": "data/2010/2010-01.parquet",
+   "size": 14626994
+  },
+  {
+   "name": "data/2010/2010-02.parquet",
+   "size": 14651835
+  },
+  {
+   "name": "data/2010/2010-03.parquet",
+   "size": 16555458
+  },
+  {
+   "name": "data/2010/2010-04.parquet",
+   "size": 15974936
+  },
+  {
+   "name": "data/2010/2010-05.parquet",
+   "size": 17897021
+  },
+  {
+   "name": "data/2010/2010-06.parquet",
+   "size": 18345933
+  },
+  {
+   "name": "data/2010/2010-07.parquet",
+   "size": 20068819
+  },
+  {
+   "name": "data/2010/2010-08.parquet",
+   "size": 19938675
+  },
+  {
+   "name": "data/2010/2010-09.parquet",
+   "size": 21231521
+  },
+  {
+   "name": "data/2010/2010-10.parquet",
+   "size": 24842814
+  },
+  {
+   "name": "data/2010/2010-11.parquet",
+   "size": 22197036
+  },
+  {
+   "name": "data/2010/2010-12.parquet",
+   "size": 21651867
+  },
+  {
+   "name": "data/2011/2011-01.parquet",
+   "size": 23292438
+  },
+  {
+   "name": "data/2011/2011-02.parquet",
+   "size": 24059713
+  },
+  {
+   "name": "data/2011/2011-03.parquet",
+   "size": 25644609
+  },
+  {
+   "name": "data/2011/2011-04.parquet",
+   "size": 23369246
+  },
+  {
+   "name": "data/2011/2011-05.parquet",
+   "size": 22302203
+  },
+  {
+   "name": "data/2011/2011-06.parquet",
+   "size": 23790597
+  },
+  {
+   "name": "data/2011/2011-07.parquet",
+   "size": 24501790
+  },
+  {
+   "name": "data/2011/2011-08.parquet",
+   "size": 25224636
+  },
+  {
+   "name": "data/2011/2011-09.parquet",
+   "size": 23402232
+  },
+  {
+   "name": "data/2011/2011-10.parquet",
+   "size": 25702095
+  },
+  {
+   "name": "data/2011/2011-11.parquet",
+   "size": 25060922
+  },
+  {
+   "name": "data/2011/2011-12.parquet",
+   "size": 25620474
+  },
+  {
+   "name": "data/2012/2012-01.parquet",
+   "size": 32611036
+  },
+  {
+   "name": "data/2012/2012-02.parquet",
+   "size": 25435313
+  },
+  {
+   "name": "data/2012/2012-03.parquet",
+   "size": 33789898
+  },
+  {
+   "name": "data/2012/2012-04.parquet",
+   "size": 33171230
+  },
+  {
+   "name": "data/2012/2012-05.parquet",
+   "size": 35491708
+  },
+  {
+   "name": "data/2012/2012-06.parquet",
+   "size": 34584761
+  },
+  {
+   "name": "data/2012/2012-07.parquet",
+   "size": 36040991
+  },
+  {
+   "name": "data/2012/2012-08.parquet",
+   "size": 37074390
+  },
+  {
+   "name": "data/2012/2012-09.parquet",
+   "size": 35209232
+  },
+  {
+   "name": "data/2012/2012-10.parquet",
+   "size": 33751989
+  },
+  {
+   "name": "data/2012/2012-11.parquet",
+   "size": 34115713
+  },
+  {
+   "name": "data/2012/2012-12.parquet",
+   "size": 36243801
+  },
+  {
+   "name": "data/2013/2013-01.parquet",
+   "size": 41400222
+  },
+  {
+   "name": "data/2013/2013-02.parquet",
+   "size": 40345315
+  },
+  {
+   "name": "data/2013/2013-03.parquet",
+   "size": 44416129
+  },
+  {
+   "name": "data/2013/2013-04.parquet",
+   "size": 42980342
+  },
+  {
+   "name": "data/2013/2013-05.parquet",
+   "size": 43262564
+  },
+  {
+   "name": "data/2013/2013-06.parquet",
+   "size": 43124189
+  },
+  {
+   "name": "data/2013/2013-07.parquet",
+   "size": 45380279
+  },
+  {
+   "name": "data/2013/2013-08.parquet",
+   "size": 45937997
+  },
+  {
+   "name": "data/2013/2013-09.parquet",
+   "size": 44311820
+  },
+  {
+   "name": "data/2013/2013-10.parquet",
+   "size": 46501024
+  },
+  {
+   "name": "data/2013/2013-11.parquet",
+   "size": 44964316
+  },
+  {
+   "name": "data/2013/2013-12.parquet",
+   "size": 45604780
+  },
+  {
+   "name": "data/2014/2014-01.parquet",
+   "size": 43979523
+  },
+  {
+   "name": "data/2014/2014-02.parquet",
+   "size": 41869985
+  },
+  {
+   "name": "data/2014/2014-03.parquet",
+   "size": 48257410
+  },
+  {
+   "name": "data/2014/2014-04.parquet",
+   "size": 46334821
+  },
+  {
+   "name": "data/2014/2014-05.parquet",
+   "size": 40891056
+  },
+  {
+   "name": "data/2014/2014-06.parquet",
+   "size": 37827939
+  },
+  {
+   "name": "data/2014/2014-07.parquet",
+   "size": 39765390
+  },
+  {
+   "name": "data/2014/2014-08.parquet",
+   "size": 36496269
+  },
+  {
+   "name": "data/2014/2014-09.parquet",
+   "size": 37645453
+  },
+  {
+   "name": "data/2014/2014-10.parquet",
+   "size": 40555200
+  },
+  {
+   "name": "data/2014/2014-11.parquet",
+   "size": 37608732
+  },
+  {
+   "name": "data/2014/2014-12.parquet",
+   "size": 40178060
+  },
+  {
+   "name": "data/2015/2015-01.parquet",
+   "size": 42678344
+  },
+  {
+   "name": "data/2015/2015-02.parquet",
+   "size": 40329908
+  },
+  {
+   "name": "data/2015/2015-03.parquet",
+   "size": 47084781
+  },
+  {
+   "name": "data/2015/2015-04.parquet",
+   "size": 44791053
+  },
+  {
+   "name": "data/2015/2015-05.parquet",
+   "size": 45635675
+  },
+  {
+   "name": "data/2015/2015-06.parquet",
+   "size": 46715748
+  },
+  {
+   "name": "data/2015/2015-07.parquet",
+   "size": 47761065
+  },
+  {
+   "name": "data/2015/2015-08.parquet",
+   "size": 44580966
+  },
+  {
+   "name": "data/2015/2015-09.parquet",
+   "size": 42043840
+  },
+  {
+   "name": "data/2015/2015-10.parquet",
+   "size": 47251144
+  },
+  {
+   "name": "data/2015/2015-11.parquet",
+   "size": 45776681
+  },
+  {
+   "name": "data/2015/2015-12.parquet",
+   "size": 45325687
+  },
+  {
+   "name": "data/2016/2016-01.parquet",
+   "size": 51501598
+  },
+  {
+   "name": "data/2016/2016-02.parquet",
+   "size": 50355398
+  },
+  {
+   "name": "data/2016/2016-03.parquet",
+   "size": 53369736
+  },
+  {
+   "name": "data/2016/2016-04.parquet",
+   "size": 54016536
+  },
+  {
+   "name": "data/2016/2016-05.parquet",
+   "size": 55274424
+  },
+  {
+   "name": "data/2016/2016-06.parquet",
+   "size": 54257462
+  },
+  {
+   "name": "data/2016/2016-07.parquet",
+   "size": 50544872
+  },
+  {
+   "name": "data/2016/2016-08.parquet",
+   "size": 55483773
+  },
+  {
+   "name": "data/2016/2016-09.parquet",
+   "size": 57592825
+  },
+  {
+   "name": "data/2016/2016-10.parquet",
+   "size": 61062804
+  },
+  {
+   "name": "data/2016/2016-11.parquet",
+   "size": 63232577
+  },
+  {
+   "name": "data/2016/2016-12.parquet",
+   "size": 59851522
+  },
+  {
+   "name": "data/2017/2017-01.parquet",
+   "size": 66699135
+  },
+  {
+   "name": "data/2017/2017-02.parquet",
+   "size": 60669201
+  },
+  {
+   "name": "data/2017/2017-03.parquet",
+   "size": 68338641
+  },
+  {
+   "name": "data/2017/2017-04.parquet",
+   "size": 60792125
+  },
+  {
+   "name": "data/2017/2017-05.parquet",
+   "size": 59791442
+  },
+  {
+   "name": "data/2017/2017-06.parquet",
+   "size": 58062646
+  },
+  {
+   "name": "data/2017/2017-07.parquet",
+   "size": 59683881
+  },
+  {
+   "name": "data/2017/2017-08.parquet",
+   "size": 67788645
+  },
+  {
+   "name": "data/2017/2017-09.parquet",
+   "size": 62056604
+  },
+  {
+   "name": "data/2017/2017-10.parquet",
+   "size": 59386591
+  },
+  {
+   "name": "data/2017/2017-11.parquet",
+   "size": 59868777
+  },
+  {
+   "name": "data/2017/2017-12.parquet",
+   "size": 60631466
+  },
+  {
+   "name": "data/2018/2018-01.parquet",
+   "size": 63330479
+  },
+  {
+   "name": "data/2018/2018-02.parquet",
+   "size": 57679203
+  },
+  {
+   "name": "data/2018/2018-03.parquet",
+   "size": 64680334
+  },
+  {
+   "name": "data/2018/2018-04.parquet",
+   "size": 64944248
+  },
+  {
+   "name": "data/2018/2018-05.parquet",
+   "size": 64702888
+  },
+  {
+   "name": "data/2018/2018-06.parquet",
+   "size": 63828514
+  },
+  {
+   "name": "data/2018/2018-07.parquet",
+   "size": 62240180
+  },
+  {
+   "name": "data/2018/2018-08.parquet",
+   "size": 62866486
+  },
+  {
+   "name": "data/2018/2018-09.parquet",
+   "size": 60282742
+  },
+  {
+   "name": "data/2018/2018-10.parquet",
+   "size": 66351203
+  },
+  {
+   "name": "data/2018/2018-11.parquet",
+   "size": 61358515
+  },
+  {
+   "name": "data/2018/2018-12.parquet",
+   "size": 61351164
+  },
+  {
+   "name": "data/2019/2019-01.parquet",
+   "size": 70683462
+  },
+  {
+   "name": "data/2019/2019-02.parquet",
+   "size": 61958610
+  },
+  {
+   "name": "data/2019/2019-03.parquet",
+   "size": 71757437
+  },
+  {
+   "name": "data/2019/2019-04.parquet",
+   "size": 69917335
+  },
+  {
+   "name": "data/2019/2019-05.parquet",
+   "size": 75070848
+  },
+  {
+   "name": "data/2019/2019-06.parquet",
+   "size": 69604371
+  },
+  {
+   "name": "data/2019/2019-07.parquet",
+   "size": 71287189
+  },
+  {
+   "name": "data/2019/2019-08.parquet",
+   "size": 74414865
+  },
+  {
+   "name": "data/2019/2019-09.parquet",
+   "size": 73517670
+  },
+  {
+   "name": "data/2019/2019-10.parquet",
+   "size": 79942466
+  },
+  {
+   "name": "data/2019/2019-11.parquet",
+   "size": 70126832
+  },
+  {
+   "name": "data/2019/2019-12.parquet",
+   "size": 70348895
+  },
+  {
+   "name": "data/2020/2020-01.parquet",
+   "size": 77990259
+  },
+  {
+   "name": "data/2020/2020-02.parquet",
+   "size": 67778098
+  },
+  {
+   "name": "data/2020/2020-03.parquet",
+   "size": 76583987
+  },
+  {
+   "name": "data/2020/2020-04.parquet",
+   "size": 79822329
+  },
+  {
+   "name": "data/2020/2020-05.parquet",
+   "size": 90781690
+  },
+  {
+   "name": "data/2020/2020-06.parquet",
+   "size": 88961050
+  },
+  {
+   "name": "data/2020/2020-07.parquet",
+   "size": 88117581
+  },
+  {
+   "name": "data/2020/2020-08.parquet",
+   "size": 87808095
+  },
+  {
+   "name": "data/2020/2020-09.parquet",
+   "size": 84971487
+  },
+  {
+   "name": "data/2020/2020-10.parquet",
+   "size": 85585199
+  },
+  {
+   "name": "data/2020/2020-11.parquet",
+   "size": 83018791
+  },
+  {
+   "name": "data/2020/2020-12.parquet",
+   "size": 93113941
+  },
+  {
+   "name": "data/2021/2021-01.parquet",
+   "size": 105186307
+  },
+  {
+   "name": "data/2021/2021-02.parquet",
+   "size": 87581509
+  },
+  {
+   "name": "data/2021/2021-03.parquet",
+   "size": 98284950
+  },
+  {
+   "name": "data/2021/2021-04.parquet",
+   "size": 94515042
+  },
+  {
+   "name": "data/2021/2021-05.parquet",
+   "size": 95564989
+  },
+  {
+   "name": "data/2021/2021-06.parquet",
+   "size": 95647345
+  },
+  {
+   "name": "data/2021/2021-07.parquet",
+   "size": 91692325
+  },
+  {
+   "name": "data/2021/2021-08.parquet",
+   "size": 98978938
+  },
+  {
+   "name": "data/2021/2021-09.parquet",
+   "size": 93748197
+  },
+  {
+   "name": "data/2021/2021-10.parquet",
+   "size": 96285328
+  },
+  {
+   "name": "data/2021/2021-11.parquet",
+   "size": 95145275
+  },
+  {
+   "name": "data/2021/2021-12.parquet",
+   "size": 98789621
+  },
+  {
+   "name": "data/2022/2022-01.parquet",
+   "size": 112422633
+  },
+  {
+   "name": "data/2022/2022-02.parquet",
+   "size": 95570907
+  },
+  {
+   "name": "data/2022/2022-03.parquet",
+   "size": 100481135
+  },
+  {
+   "name": "data/2022/2022-04.parquet",
+   "size": 96729915
+  },
+  {
+   "name": "data/2022/2022-05.parquet",
+   "size": 97684923
+  },
+  {
+   "name": "data/2022/2022-06.parquet",
+   "size": 98846800
+  },
+  {
+   "name": "data/2022/2022-07.parquet",
+   "size": 97187777
+  },
+  {
+   "name": "data/2022/2022-08.parquet",
+   "size": 99937607
+  },
+  {
+   "name": "data/2022/2022-09.parquet",
+   "size": 99299730
+  },
+  {
+   "name": "data/2022/2022-10.parquet",
+   "size": 98948596
+  },
+  {
+   "name": "data/2022/2022-11.parquet",
+   "size": 103608598
+  },
+  {
+   "name": "data/2022/2022-12.parquet",
+   "size": 104025170
+  },
+  {
+   "name": "data/2023/2023-01.parquet",
+   "size": 107325939
+  },
+  {
+   "name": "data/2023/2023-02.parquet",
+   "size": 98342523
+  },
+  {
+   "name": "data/2023/2023-03.parquet",
+   "size": 106836122
+  },
+  {
+   "name": "data/2023/2023-04.parquet",
+   "size": 96481553
+  },
+  {
+   "name": "data/2023/2023-05.parquet",
+   "size": 97625160
+  },
+  {
+   "name": "data/2023/2023-06.parquet",
+   "size": 101335024
+  },
+  {
+   "name": "data/2023/2023-07.parquet",
+   "size": 105840738
+  },
+  {
+   "name": "data/2023/2023-08.parquet",
+   "size": 103234083
+  },
+  {
+   "name": "data/2023/2023-09.parquet",
+   "size": 96089585
+  },
+  {
+   "name": "data/2023/2023-10.parquet",
+   "size": 96016375
+  },
+  {
+   "name": "data/2023/2023-11.parquet",
+   "size": 94837929
+  },
+  {
+   "name": "data/2023/2023-12.parquet",
+   "size": 76865875
+  },
+  {
+   "name": "data/2024/2024-01.parquet",
+   "size": 54628644
+  },
+  {
+   "name": "data/2024/2024-02.parquet",
+   "size": 49674319
+  },
+  {
+   "name": "data/2024/2024-03.parquet",
+   "size": 46960585
+  },
+  {
+   "name": "data/2024/2024-04.parquet",
+   "size": 45760507
+  },
+  {
+   "name": "data/2024/2024-05.parquet",
+   "size": 45540598
+  },
+  {
+   "name": "data/2024/2024-06.parquet",
+   "size": 43077349
+  },
+  {
+   "name": "data/2024/2024-07.parquet",
+   "size": 40211898
+  },
+  {
+   "name": "data/2024/2024-08.parquet",
+   "size": 41423391
+  },
+  {
+   "name": "data/2024/2024-09.parquet",
+   "size": 41170033
+  },
+  {
+   "name": "data/2024/2024-10.parquet",
+   "size": 43546324
+  },
+  {
+   "name": "data/2024/2024-11.parquet",
+   "size": 38396249
+  },
+  {
+   "name": "data/2024/2024-12.parquet",
+   "size": 39748515
+  },
+  {
+   "name": "data/2025/2025-01.parquet",
+   "size": 46770830
+  },
+  {
+   "name": "data/2025/2025-02.parquet",
+   "size": 45154997
+  },
+  {
+   "name": "data/2025/2025-03.parquet",
+   "size": 45965967
+  },
+  {
+   "name": "data/2025/2025-04.parquet",
+   "size": 44487865
+  },
+  {
+   "name": "data/2025/2025-05.parquet",
+   "size": 42432428
+  },
+  {
+   "name": "data/2025/2025-06.parquet",
+   "size": 40244707
+  },
+  {
+   "name": "data/2025/2025-07.parquet",
+   "size": 46613161
+  },
+  {
+   "name": "data/2025/2025-08.parquet",
+   "size": 48616696
+  },
+  {
+   "name": "data/2025/2025-09.parquet",
+   "size": 49090162
+  },
+  {
+   "name": "data/2025/2025-10.parquet",
+   "size": 49497686
+  },
+  {
+   "name": "data/2025/2025-11.parquet",
+   "size": 46520346
+  },
+  {
+   "name": "data/2025/2025-12.parquet",
+   "size": 57302489
+  },
+  {
+   "name": "data/2026/2026-01.parquet",
+   "size": 101771492
+  },
+  {
+   "name": "data/2026/2026-02.parquet",
+   "size": 92692621
+  },
+  {
+   "name": "data/2026/2026-03.parquet",
+   "size": 162171298
+  },
+  {
+   "name": "data/2026/2026-04.parquet",
+   "size": 147432870
+  },
+  {
+   "name": "data/2026/2026-05.parquet",
+   "size": 148476358
+  },
+  {
+   "name": "data/2026/2026-06.parquet",
+   "size": 151615757
+  },
+  {
+   "name": "data/2026/2026-07.parquet",
+   "size": 150071886
+  },
+  {
+   "name": "data/2026/2026-08.parquet",
+   "size": 103240376
+  }
+ ],
+ "output": "hn_10m.tsv",
+ "md5": "56f1e848beddb945f097b3c39e83695c"
+}

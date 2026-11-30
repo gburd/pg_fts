@@ -48,14 +48,17 @@ one() {
 
 for ph in $PHASES; do case $ph in
 load)
-  log "load $(wc -l < "$CORPUS") rows from $CORPUS"
+  want=$(wc -l < "$CORPUS")
+  log "load $want rows from $CORPUS"
   q -c "CREATE EXTENSION IF NOT EXISTS pg_fts" -c "DROP TABLE IF EXISTS hn" \
     -c "CREATE TABLE hn (id bigint, content text)" \
-    -c "\\copy hn FROM '$CORPUS' WITH (FORMAT text)"
+    -c "\\copy hn FROM '$CORPUS' WITH (FORMAT text)" || { log "LOAD COPY FAILED"; exit 1; }
+  got=$(q -c 'SELECT count(*) FROM hn')
+  [ "$got" = "$want" ] || { log "LOAD ROW COUNT MISMATCH loaded=$got file=$want"; exit 1; }
   s=$(date +%s)
   q -c "ALTER TABLE hn ADD COLUMN d ftsdoc" -c "UPDATE hn SET d = to_ftsdoc('english', content)" \
-    -c "VACUUM (FREEZE, ANALYZE) hn"
-  log "load rows=$(q -c 'SELECT count(*) FROM hn') ftsdoc_s=$(( $(date +%s) - s )) heap=$(q -c "SELECT pg_size_pretty(pg_table_size('hn'))")" ;;
+    -c "VACUUM (FREEZE, ANALYZE) hn" || { log "LOAD ftsdoc/vacuum FAILED"; exit 1; }
+  log "load rows=$got ftsdoc_s=$(( $(date +%s) - s )) heap=$(q -c "SELECT pg_size_pretty(pg_table_size('hn'))")" ;;
 build)
   q -c "DROP INDEX IF EXISTS hn_d"
   r=$(one "SET maintenance_work_mem = '$MWM'; CREATE INDEX hn_d ON hn USING fts (d)")
@@ -69,18 +72,19 @@ check)
     [ "$a" = "$b" ] && [ "${a:-0}" -gt 0 ] || { log "CHECK FAILED for $t"; exit 1; }
   done ;;
 trace)
-  : > "$OUT/trace.tsv"
+  : > "$OUT/trace_results.tsv"
   n=0
   while IFS=$'\t' read -r band form sql; do
     n=$((n + 1))
     r=$(one "$sql")
-    printf '%s\t%s\t%s\t%s\n' "$n" "$band" "$form" "$(echo "$r" | cut -d' ' -f1-3 | tr ' ' '\t')" >> "$OUT/trace.tsv"
+    printf '%s\t%s\t%s\t%s\n' "$n" "$band" "$form" "$(echo "$r" | cut -d' ' -f1-3 | tr ' ' '\t')" >> "$OUT/trace_results.tsv"
     case $r in 0\ *) ;; *) echo "$n ${r#* * * }" >> "$OUT/trace_errors.txt" ;; esac
   done < "$TRACE"
-  log "trace $n statements; errors $(awk -F'\t' '$4 != 0' "$OUT/trace.tsv" | wc -l)"
+  log "trace $n statements; errors $(awk -F'\t' '$4 != 0' "$OUT/trace_results.tsv" | wc -l)"
   awk -F'\t' '{k=$2"/"$3; c[k]++; if ($4!=0) e[k]++; if ($6>m[k]) m[k]=$6} END {for (k in c) printf "  %-16s n=%d errors=%d max_peak_mib=%d\n", k, c[k], e[k], m[k]}' \
-    "$OUT/trace.tsv" | sort | tee -a "$OUT/run.log" ;;
+    "$OUT/trace_results.tsv" | sort | tee -a "$OUT/run.log" ;;
 conc)
+  find "$OUT" -maxdepth 1 -name 'conc_*.err' -delete; : > "$OUT/conc.txt"
   grep -P '\tfilter\t' "$TRACE" | cut -f3 > "$OUT/conc.sql"
   log "conc clients=$CLIENTS statements=$(wc -l < "$OUT/conc.sql")"
   for c in $(seq 1 "$CLIENTS"); do

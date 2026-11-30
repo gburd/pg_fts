@@ -1,0 +1,8 @@
+[25052.924632] oom-kill:constraint=CONSTRAINT_MEMCG,nodemask=(null),cpuset=/,mems_allowed=0,oom_memcg=/user.slice/user-1000.slice/user@1000.service/app.slice/run-p815008-i923474.scope,task_memcg=/user.slice/user-1000.slice/user@1000.service/app.slice/run-p815008-i923474.scope,task=postgres,pid=815011,uid=1000
+[25052.924643] Memory cgroup out of memory: Killed process 815011 (postgres) total-vm:68773776kB, anon-rss:884kB, file-rss:3572kB, shmem-rss:17402832kB, UID:1000 pgtables:107084kB oom_score_adj:0
+[25052.928418] postgres invoked oom-killer: gfp_mask=0xcc0(GFP_KERNEL), order=0, oom_score_adj=0
+[25052.928652] oom-kill:constraint=CONSTRAINT_MEMCG,nodemask=(null),cpuset=/,mems_allowed=0,oom_memcg=/user.slice/user-1000.slice/user@1000.service/app.slice/run-p815008-i923474.scope,task_memcg=/user.slice/user-1000.slice/user@1000.service/app.slice/run-p815008-i923474.scope,task=postgres,pid=815013,uid=1000
+[25052.928665] Memory cgroup out of memory: Killed process 815013 (postgres) total-vm:68773776kB, anon-rss:884kB, file-rss:3572kB, shmem-rss:17361164kB, UID:1000 pgtables:107072kB oom_score_adj:0
+[25052.930236] postgres invoked oom-killer: gfp_mask=0xcc0(GFP_KERNEL), order=0, oom_score_adj=0
+[25052.930538] oom-kill:constraint=CONSTRAINT_MEMCG,nodemask=(null),cpuset=/,mems_allowed=0,oom_memcg=/user.slice/user-1000.slice/user@1000.service/app.slice/run-p815008-i923474.scope,task_memcg=/user.slice/user-1000.slice/user@1000.service/app.slice/run-p815008-i923474.scope,task=postgres,pid=815239,uid=1000
+[25052.930573] Memory cgroup out of memory: Killed process 815239 (postgres) total-vm:69986132kB, anon-rss:1204244kB, file-rss:9672kB, shmem-rss:13076880kB, UID:1000 pgtables:110996kB oom_score_adj:0

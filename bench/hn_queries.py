@@ -24,6 +24,7 @@ prefix of the file is a fair sample.
 usage: hn_queries.py CORPUS.tsv N_QUERIES OUT.tsv [TABLE] [COLUMN]
 """
 
+import os
 import random
 import re
 import sys
@@ -47,13 +48,20 @@ def main():
     col = sys.argv[5] if len(sys.argv) > 5 else "d"
 
     # The held-out items: the last HELD_OUT lines (a corpus file is in id
-    # order, so these are the newest items of the tier).
-    with open(corpus, encoding="utf-8") as f:
-        tail = []
-        for line in f:
-            tail.append(line)
-            if len(tail) > HELD_OUT:
-                tail.pop(0)
+    # order, so these are the newest items of the tier).  Seek near the end
+    # and read only the tail, so a multi-GB corpus is not read whole.
+    size = os.path.getsize(corpus)
+    # ~2 KB per line is generous for HN; read a window that comfortably holds
+    # HELD_OUT lines, then keep the last HELD_OUT of them.
+    window = min(size, HELD_OUT * 4096)
+    with open(corpus, "rb") as fb:
+        fb.seek(size - window)
+        chunk = fb.read()
+    text = chunk.decode("utf-8", "ignore")
+    lines = text.split("\n")
+    if window < size:
+        lines = lines[1:]  # drop the partial first line
+    tail = [ln for ln in lines if ln][-HELD_OUT:]
     rng = random.Random(SEED)
     queries = []
     for line in tail:

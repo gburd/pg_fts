@@ -98,12 +98,19 @@ Checked on the smoke tier (PG 17.11, 1.18.1, 2026-11-23): load, build (1.8 s,
 failures.  A negative control (a syntax error and an oversized allocation
 injected into the trace) was counted as 2 errors with their messages.
 
+## Run
+
+The 1m/10m/150m runs are in `bench/RESULTS_HN_2026-11-30.md` (r6id.16xlarge,
+Fedora 45, PG 18.7, pg_fts 1.18.1): the 150M index builds in 877 s to 26 GB,
+index counts match the heap at every tier, the 4,000-statement trace has 0
+errors (the 1.18.0 wide-filter crash is fixed at field scale), and 8
+concurrent whole-corpus filters OOM a 64 GiB cgroup (the field report
+reproduced).  The full tier is covered by 150m (which replicates all ~46M
+usable items).
+
 ## Open
 
-- The `10m`, `full` and `150m` runs on EC2 (ROADMAP M5).  150m needs the host
-  the 59.7M-post Stack Overflow build needed or more (about 130-140 GB at
-  `maintenance_work_mem = 24GB`, ROADMAP M4): an r-class instance with 512 GB
-  and local NVMe.
-- Zishuo's trace, when he sends it, run unchanged alongside this one.
+- Zishuo's own 3,762-query trace, when he sends it, run unchanged alongside
+  this one, to match his 549/3,762 figure directly.
 - A relevance set for HN does not exist; this corpus is for scale, memory and
   latency, not NDCG.
