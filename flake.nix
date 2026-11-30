@@ -12,11 +12,13 @@
         pkgs = import nixpkgs { inherit system; };
 
         # PostgreSQL majors this extension supports and nixpkgs packages.
-        # PG 17 and 18 are the released, packaged targets; 19/20 devel are
-        # exercised in CI and on the buildfarm hosts, not from nixpkgs.
+        # PG 17, 18 and 19 are the released, packaged targets.  The `or`
+        # fallback keeps the flake evaluable on an older nixpkgs that has not
+        # yet packaged a major (it degrades to the newest it does have).
         pgVersions = {
           pg17 = pkgs.postgresql_17;
           pg18 = pkgs.postgresql_18 or pkgs.postgresql_17;
+          pg19 = pkgs.postgresql_19 or pkgs.postgresql_18 or pkgs.postgresql_17;
         };
 
         # nixpkgs' postgresql is built WITHOUT --enable-tap-tests and does not
@@ -254,6 +256,7 @@
         checks = packages // {
           installcheck-pg17 = checkFor pgVersions.pg17;
           installcheck-pg18 = checkFor pgVersions.pg18;
+          installcheck-pg19 = checkFor pgVersions.pg19;
           # TAP checks run t/*.pl (which the plain installcheck SKIPS: stock
           # nixpkgs PG is built without --enable-tap-tests and ships no perl
           # harness).  Each rebuilds PostgreSQL with --enable-tap-tests (a
@@ -264,9 +267,11 @@
           # an idiom the nixpkgs-shipped harness rejects under the build sandbox.
           tap-pg17 = tapCheckFor pgVersions.pg17;
           tap-pg18 = tapCheckFor pgVersions.pg18;
+          tap-pg19 = tapCheckFor pgVersions.pg19;
           # t/014 + t/015 against a -DPG_FTS_TEST_HOOKS build (ROADMAP I20, I8)
           tap-hooks-pg17 = tapCheckWith { pg = pgVersions.pg17; hooks = true; };
           tap-hooks-pg18 = tapCheckWith { pg = pgVersions.pg18; hooks = true; };
+          tap-hooks-pg19 = tapCheckWith { pg = pgVersions.pg19; hooks = true; };
         };
 
         devShells.default = pkgs.mkShell {
