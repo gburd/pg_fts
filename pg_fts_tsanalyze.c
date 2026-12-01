@@ -96,7 +96,7 @@ ftsdoc_from_parsed(ParsedText *prs, const uint32 *wpos, uint32 doclen, uint8 lab
 	if (nw == 0)
 	{
 		total = FTS_DOC_HDRSIZE;
-		doc = (FtsDoc) palloc0(total);
+		doc = (FtsDoc) palloc0(total);  /* alloc-ok: empty doc, total is the fixed header size */
 		SET_VARSIZE(doc, total);
 		doc->version = FTS_DOC_VERSION;
 		doc->flags = 0;
@@ -148,7 +148,7 @@ ftsdoc_from_parsed(ParsedText *prs, const uint32 *wpos, uint32 doclen, uint8 lab
 				 errmsg("ftsdoc document is too large"),
 				 errdetail("An ftsdoc value is limited to %zu bytes; this document needs %zu.",
 						   (Size) MaxAllocSize, total)));
-	doc = (FtsDoc) palloc0(total);
+	doc = (FtsDoc) palloc0(total);  /* alloc-ok: a preceding "total > MaxAllocSize" ereport caps one document */
 	SET_VARSIZE(doc, total);
 	doc->version = FTS_DOC_VERSION;
 	doc->flags = FTS_DOCF_POSITIONS;

@@ -192,7 +192,7 @@ fts_doc_build(uint32 nterms, char **terms, const int *lens, const uint32 *tfs,
 				 errmsg("ftsdoc document is too large"),
 				 errdetail("An ftsdoc value is limited to %zu bytes; this document needs %zu.",
 						   (Size) MaxAllocSize, total)));
-	doc = (FtsDoc) palloc0(total);
+	doc = (FtsDoc) palloc0(total);  /* alloc-ok: a preceding "total > MaxAllocSize" ereport caps one document */
 	SET_VARSIZE(doc, total);
 	doc->version = FTS_DOC_VERSION;
 	doc->flags = has_pos ? FTS_DOCF_POSITIONS : 0;

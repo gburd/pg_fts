@@ -121,14 +121,29 @@
        a higher BM25 score).  Used in <literal>ORDER BY</literal> to rank; the
        <literal>fts</literal> index answers this as an ordering scan.  The BM25
        order, with the index's corpus statistics, is produced only by that
-       ordering index scan.  In any other plan (a <literal>Seq Scan</literal>
-       or a <literal>Bitmap Heap Scan</literal> plus <literal>Sort</literal>),
-       and in a select list, <literal>&lt;=&gt;</literal> falls back to a
-       corpus-free score (every term weighted as if rare, the document's own
-       length as the average), and the order can differ.  If the order
-       matters, check the plan with <command>EXPLAIN</command>, or run the
-       query with <varname>enable_seqscan</varname> and
-       <varname>enable_bitmapscan</varname> off.
+       ordering index scan, and <literal>pg_fts</literal> keeps the planner on
+       it for <literal>ORDER BY d &lt;=&gt; q LIMIT k</literal>: if the planner
+       would otherwise choose a <literal>Bitmap Heap Scan</literal> plus
+       <literal>Sort</literal> (for example once the match set is small enough
+       that sorting it is cheap), a planner-stage rewrite converts that plan
+       back to the ordering index scan.  That rewrite runs from
+       <literal>pg_fts</literal>'s planner hook, which a backend installs when
+       it first loads the library; the very first ranked query in a brand-new
+       backend that has never touched <literal>pg_fts</literal> is therefore
+       planned before the hook and can still choose the <literal>Sort</literal>.
+       Add <literal>pg_fts</literal> to
+       <varname>shared_preload_libraries</varname> to install the hook at
+       startup and get the correct ranking on every query, including the first.
+       Outside that rewrite the bare operator cannot reach the corpus
+       statistics, so in a <literal>Seq Scan</literal>, in a plan forced away
+       from the index (<varname>enable_indexscan</varname> off), in an ORDER BY
+       written with the arguments commuted
+       (<literal>q &lt;=&gt; d</literal>), with <literal>DESC</literal>, or in a
+       select list, <literal>&lt;=&gt;</literal> falls back to a corpus-free
+       score (every term weighted as if rare, the document's own length as the
+       average), and the order can differ.  If the order matters there, check
+       the plan with <command>EXPLAIN</command>, or keep
+       <varname>enable_indexscan</varname> on.
       </entry>
      </row>
     </tbody>

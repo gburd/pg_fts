@@ -763,7 +763,7 @@ bm25_lookup_term(Relation index, const BM25SegMeta *seg,
 			int			np = bm25_decode_term(index, firstposting, firstoffset,
 										  df, &post, NULL, false, NULL, true,
 										  seg->doclenstart == InvalidBlockNumber);
-			ItemPointerData *tids = palloc(Max(np, 1) * sizeof(ItemPointerData));
+			ItemPointerData *tids = FTS_ALLOC_MAYBE_HUGE((Size) Max(np, 1) * sizeof(ItemPointerData));
 			int			n = 0;
 			int			i;
 
@@ -1771,7 +1771,7 @@ done:
 		int			nout = 0;
 		int			r;
 
-		tids = palloc(Max(total, 1) * sizeof(ItemPointerData));
+		tids = FTS_ALLOC_MAYBE_HUGE((Size) Max(total, 1) * sizeof(ItemPointerData));
 		pos = palloc0(Max(nruns, 1) * sizeof(int));
 		heap = palloc(Max(nruns, 1) * sizeof(int));
 
@@ -2709,7 +2709,7 @@ bm25_lookup_term_pos(Relation index, const BM25SegMeta *seg,
 			int			np = bm25_decode_term(index, firstposting, firstoffset,
 											  df, &post, NULL, true, &arena, false,
 										  seg->doclenstart == InvalidBlockNumber);
-			PosPosting *pp = (PosPosting *) palloc(Max(np, 1) * sizeof(PosPosting));
+			PosPosting *pp = (PosPosting *) FTS_ALLOC_MAYBE_HUGE((Size) Max(np, 1) * sizeof(PosPosting));
 			int			k;
 
 			for (k = 0; k < np; k++)

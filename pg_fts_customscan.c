@@ -241,6 +241,251 @@ fts_hint_indexscan(IndexScan *scan, Limit *limit, Oid ftsqueryoid)
 	lsecond(op->args) = repl;
 }
 
+/*
+ * Rewrite a wrong ranked plan into the correct ordering index scan (P1 fix,
+ * reported by txfs19260817, 2026-11-25).
+ *
+ * ORDER BY d <=> q ranks by BM25 only through the fts index's ordering scan,
+ * which reads the corpus statistics (each term's df, the average document
+ * length) from the index.  The bare <=> operator that a Sort node evaluates
+ * (fts_distance) has no corpus statistics -- it scores every term as if rare
+ * and uses the document's own length as the average -- so it ranks
+ * DIFFERENTLY.  When the planner costs a bitmap heap scan + Sort below the
+ * ordering scan, which it does once the match set is small enough that sorting
+ * it is cheap (e.g. LIMIT >= the match count), the query silently returns rows
+ * out of BM25 order.  No cost estimate can prevent this reliably: core's
+ * cost_index charges the per-tuple index-expression evaluation (a full detoast
+ * and analyze of the document) on top of whatever the AM returns, so the
+ * ordering scan can lose even when its own estimated cost is near zero.
+ *
+ * This pass runs on the finished plan and converts the one wrong shape back to
+ * the right one.  It matches, exactly,
+ *
+ *   Sort (one key, sorting the <=> distance)
+ *     -> Bitmap Heap Scan on relation R
+ *          -> Bitmap Index Scan on a bm25 index over R
+ *
+ * and returns an equivalent Index Scan (Order By: d <=> q) in its place, built
+ * entirely from nodes the planner already produced: the heap scan's target
+ * list, quals, scanrelid and plan costs; the bitmap index scan's index OID and
+ * index qual; the Sort key's <=> OpExpr as the index ORDER BY; and the Sort's
+ * own sort-operator OID as indexorderbyops.  Nothing is reconstructed from the
+ * catalog, so the result carries exactly the expressions the planner built.
+ * The caller splices it where the Sort was; the score-reuse and LIMIT-hint
+ * passes then run on it unchanged.
+ *
+ * It is deliberately narrow and returns NULL (leaving the planner's own,
+ * documented-fallback plan in place) on anything it does not fully recognise:
+ * more than one sort key, a parallel-aware subtree, a compound bitmap
+ * (BitmapAnd/BitmapOr, i.e. more than one index), a non-bm25 index, a sort key
+ * whose expression is not an OpExpr over that index, or a heap scan carrying a
+ * filter beyond the bitmap recheck.  Every bail leaves the plan untouched.
+ */
+struct fts_indexvar_ctx
+{
+	Node	   *indexedexpr;		/* match this subtree (the indexed key) */
+	Node	   *keyvar;			/* replace it with this INDEX_VAR Var */
+};
+
+/*
+ * Expression mutator: replace every subtree equal() to ctx->indexedexpr with
+ * ctx->keyvar.  Used to turn a table-Var qual/orderby into the INDEX_VAR form
+ * an Index Scan needs for a single-column (expression) index.
+ */
+static Node *
+fts_indexvar_mutator(Node *node, struct fts_indexvar_ctx *ctx)
+{
+	if (node == NULL)
+		return NULL;
+	if (equal(node, ctx->indexedexpr))
+		return (Node *) copyObject(ctx->keyvar);
+	return expression_tree_mutator(node, fts_indexvar_mutator, ctx);
+}
+
+static Node *
+fts_subst_indexvar(Node *expr, Node *indexedexpr, Node *keyvar)
+{
+	struct fts_indexvar_ctx ctx;
+
+	ctx.indexedexpr = indexedexpr;
+	ctx.keyvar = keyvar;
+	return fts_indexvar_mutator(expr, &ctx);
+}
+
+static Node *
+fts_sort_key_expr(Sort *sort, AttrNumber *resno_out)
+{
+	/* The single sort key's expression, taken from the child target list by the
+	 * Sort's sortColIdx.  NULL unless there is exactly one key. */
+	AttrNumber	col;
+	ListCell   *lc;
+
+	if (sort->numCols != 1)
+		return NULL;
+	col = sort->sortColIdx[0];
+	foreach(lc, sort->plan.lefttree->targetlist)
+	{
+		TargetEntry *tle = (TargetEntry *) lfirst(lc);
+
+		if (tle->resno == col)
+		{
+			if (resno_out)
+				*resno_out = col;
+			return (Node *) tle->expr;
+		}
+	}
+	return NULL;
+}
+
+static IndexScan *
+fts_rewrite_sort_to_ordering(Sort *sort)
+{
+	Plan	   *child = sort->plan.lefttree;
+	BitmapHeapScan *bhs;
+	BitmapIndexScan *bis;
+	Node	   *keyexpr;
+	OpExpr	   *keyop;
+	IndexScan  *iscan;
+
+	/* exactly one sort key, over a Bitmap Heap Scan */
+	if (child == NULL || !IsA(child, BitmapHeapScan))
+		return NULL;
+	bhs = (BitmapHeapScan *) child;
+
+	/* the heap scan reads one index directly (its child is a Bitmap Index
+	 * Scan, not a BitmapAnd/BitmapOr over several), and carries no filter
+	 * beyond the bitmap recheck -- a Filter would be dropped by the rewrite */
+	if (bhs->scan.plan.lefttree == NULL ||
+		!IsA(bhs->scan.plan.lefttree, BitmapIndexScan) ||
+		bhs->scan.plan.qual != NIL)
+		return NULL;
+	bis = (BitmapIndexScan *) bhs->scan.plan.lefttree;
+
+	/* never touch a parallel-aware subtree: the ordering scan's batching is not
+	 * parallel-aware, and splicing one under a Gather would be wrong */
+	if (sort->plan.parallel_aware || bhs->scan.plan.parallel_aware ||
+		bis->scan.plan.parallel_aware)
+		return NULL;
+
+	/* the index must be a bm25 index (its AM's amgettuple is bm25_gettuple) */
+	{
+		Relation	irel = index_open(bis->indexid, NoLock);
+		bool		isfts = (irel->rd_indam != NULL &&
+							 irel->rd_indam->amgettuple == bm25_gettuple);
+
+		index_close(irel, NoLock);
+		if (!isfts)
+			return NULL;
+	}
+
+	/* the sort key is an OpExpr (the <=> distance); take it and the Sort's own
+	 * sort operator so indexorderbyops matches what the planner would build */
+	keyexpr = fts_sort_key_expr(sort, NULL);
+	if (keyexpr == NULL || !IsA(keyexpr, OpExpr) ||
+		list_length(((OpExpr *) keyexpr)->args) != 2)
+		return NULL;
+	keyop = (OpExpr *) keyexpr;
+
+	/*
+	 * The ordering scan emits tuples only in ASCENDING distance (most relevant
+	 * first) with non-null distances, i.e. NULLS LAST, and bm25_gettuple sets
+	 * xs_recheckorderby = false so the executor trusts that order.  Rewrite only
+	 * an ascending sort: require the sort operator to be float8 `<` (the
+	 * float_ops less-than, the operator create_indexscan_plan would place in
+	 * indexorderbyops for this ORDER BY) and NULLS LAST.  A DESC ranked query
+	 * (sort operator float8 `>`) or NULLS FIRST wants the opposite order, which
+	 * the ordering scan cannot produce; leave it as the planner's Sort.
+	 */
+	if (sort->sortOperators[0] != Float8LessOperator || sort->nullsFirst[0])
+		return NULL;
+	/*
+	 * Build the index ORDER BY and index qual in the INDEX_VAR form an Index
+	 * Scan requires: each reference to the indexed key expression (the left
+	 * argument of the @@@ condition, e.g. to_ftsdoc(body), or a plain column
+	 * Var) becomes a Var with varno = INDEX_VAR, varattno = 1 (fts indexes are
+	 * single-column).  This is the single-key case of what
+	 * fix_indexqual_references does during normal index-scan planning; the
+	 * IndexOptInfo it uses is gone post-planning, so do the one substitution by
+	 * hand.  indexqualorig / indexorderbyorig keep the original table-Var form,
+	 * which the AM recheck path expects.  The key expression is the left side
+	 * of the bitmap index scan's ORIGINAL qual (indexqualorig), the indexed
+	 * expression as written against the table; bail unless it is the single @@@
+	 * OpExpr the fts opclass produces and the sort key keys on the same side.
+	 */
+	{
+		Node	   *keyvar;
+		OpExpr	   *origqual;
+		Node	   *indexedexpr;
+
+		if (list_length(bis->indexqualorig) != 1 ||
+			!IsA(linitial(bis->indexqualorig), OpExpr) ||
+			list_length(((OpExpr *) linitial(bis->indexqualorig))->args) != 2)
+			return NULL;
+		origqual = (OpExpr *) linitial(bis->indexqualorig);
+		indexedexpr = (Node *) linitial(origqual->args);
+		/*
+		 * The sort key must rank by the indexed expression on its LEFT side, the
+		 * form the README and the ordering scan use (ftsdoc <=> ftsquery).  The
+		 * declared commutator (ftsquery <=> ftsdoc) puts the ftsdoc on the right;
+		 * bail on it rather than build an orderby the AM would read backwards.  A
+		 * commuted ranked query keeps the planner's Sort (the documented
+		 * corpus-free fallback), same as before this rewrite existed.
+		 */
+		if (!equal(linitial(keyop->args), indexedexpr))
+			return NULL;
+
+		keyvar = (Node *) makeVar(INDEX_VAR, 1, exprType(indexedexpr),
+								  exprTypmod(indexedexpr),
+								  exprCollation(indexedexpr), 0);
+
+		iscan = makeNode(IndexScan);
+		iscan->scan.plan.targetlist = bhs->scan.plan.targetlist;
+		iscan->scan.plan.qual = NIL;
+		iscan->scan.plan.lefttree = NULL;
+		iscan->scan.plan.righttree = NULL;
+		iscan->scan.plan.initPlan = bhs->scan.plan.initPlan;
+		iscan->scan.plan.extParam = bhs->scan.plan.extParam;
+		iscan->scan.plan.allParam = bhs->scan.plan.allParam;
+		iscan->scan.plan.startup_cost = bhs->scan.plan.startup_cost;
+		iscan->scan.plan.total_cost = sort->plan.total_cost;
+		iscan->scan.plan.plan_rows = bhs->scan.plan.plan_rows;
+		iscan->scan.plan.plan_width = bhs->scan.plan.plan_width;
+		iscan->scan.plan.parallel_aware = false;
+		iscan->scan.plan.parallel_safe = bhs->scan.plan.parallel_safe;
+		iscan->scan.scanrelid = bhs->scan.scanrelid;
+		iscan->indexid = bis->indexid;
+		iscan->indexqual =
+			list_make1(fts_subst_indexvar((Node *) copyObject(origqual),
+									  indexedexpr, keyvar));
+		iscan->indexqualorig = list_make1(copyObject(origqual));
+		iscan->indexorderby =
+			list_make1(fts_subst_indexvar((Node *) copyObject(keyop),
+									  indexedexpr, keyvar));
+		iscan->indexorderbyorig = list_make1(copyObject(keyop));
+		iscan->indexorderbyops = list_make1_oid(sort->sortOperators[0]);
+		iscan->indexorderdir = ForwardScanDirection;
+	}
+	return iscan;
+}
+
+/*
+ * If *slot points at a Sort that fts_rewrite_sort_to_ordering recognises,
+ * replace it in place with the equivalent ordering Index Scan.  A no-op for
+ * every other node.  The pattern match guarantees the Sort's output is
+ * row-for-row the same set the Index Scan returns, now in true BM25 order.
+ */
+static void
+fts_try_rewrite_child(Plan **slot)
+{
+	IndexScan  *iscan;
+
+	if (slot == NULL || *slot == NULL || !IsA(*slot, Sort))
+		return;
+	iscan = fts_rewrite_sort_to_ordering((Sort *) *slot);
+	if (iscan != NULL)
+		*slot = (Plan *) iscan;
+}
+
 static void
 fts_hint_walk(Plan *plan, Oid ftsqueryoid, Oid distfn)
 {
@@ -248,6 +493,18 @@ fts_hint_walk(Plan *plan, Oid ftsqueryoid, Oid distfn)
 
 	if (plan == NULL)
 		return;
+
+	/*
+	 * Before recursing, replace any child that is the wrong ranked plan (a Sort
+	 * over a bm25 bitmap scan) with the correct ordering index scan.  The slot
+	 * is rewritten in place so the parent points at the new Index Scan, and the
+	 * score-reuse / LIMIT-hint passes below then see it like any other bm25
+	 * ordering scan.  Done per child slot because a Sort can hang off either
+	 * subtree or a list member (Append, MergeAppend, SubqueryScan, CustomScan).
+	 */
+	fts_try_rewrite_child(&plan->lefttree);
+	fts_try_rewrite_child(&plan->righttree);
+
 	if (IsA(plan, IndexScan) && ((IndexScan *) plan)->indexorderbyorig != NIL &&
 		fts_is_bm25_indexscan((IndexScan *) plan) && OidIsValid(distfn))
 		fts_reuse_distance((IndexScan *) plan, distfn);
@@ -260,18 +517,28 @@ fts_hint_walk(Plan *plan, Oid ftsqueryoid, Oid distfn)
 	{
 		case T_Append:
 			foreach(lc, ((Append *) plan)->appendplans)
+			{
+				fts_try_rewrite_child((Plan **) &lfirst(lc));
 				fts_hint_walk(lfirst(lc), ftsqueryoid, distfn);
+			}
 			break;
 		case T_MergeAppend:
 			foreach(lc, ((MergeAppend *) plan)->mergeplans)
+			{
+				fts_try_rewrite_child((Plan **) &lfirst(lc));
 				fts_hint_walk(lfirst(lc), ftsqueryoid, distfn);
+			}
 			break;
 		case T_SubqueryScan:
+			fts_try_rewrite_child(&((SubqueryScan *) plan)->subplan);
 			fts_hint_walk(((SubqueryScan *) plan)->subplan, ftsqueryoid, distfn);
 			break;
 		case T_CustomScan:
 			foreach(lc, ((CustomScan *) plan)->custom_plans)
+			{
+				fts_try_rewrite_child((Plan **) &lfirst(lc));
 				fts_hint_walk(lfirst(lc), ftsqueryoid, distfn);
+			}
 			break;
 		default:
 			break;
@@ -309,6 +576,14 @@ fts_planner(Query *parse, const char *query_string, int cursorOptions,
 		/* fts_current_distance() exists from 1.9.0's SQL; on an older installed
 		 * extension version it is absent and score reuse is simply skipped */
 		Oid			distfn = fts_lookup_current_distance_fn();
+
+		/* A ranked query with no LIMIT and no enclosing node leaves the Sort as
+		 * the top plan node, which fts_hint_walk only ever sees as a parent, never
+		 * as a child slot it can replace.  Offer the root (and each subplan root)
+		 * to the rewrite here so a bare `... ORDER BY d <=> q` ranks correctly too. */
+		fts_try_rewrite_child(&stmt->planTree);
+		foreach(lc, stmt->subplans)
+			fts_try_rewrite_child((Plan **) &lfirst(lc));
 
 		fts_hint_walk(stmt->planTree, ftsqueryoid, distfn);
 		foreach(lc, stmt->subplans)

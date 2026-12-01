@@ -37,7 +37,13 @@ FILES="pg_fts_am.c pg_fts_am_scan.c pg_fts_trgm_index.c pg_fts_doc.c pg_fts_anal
 # large corpus pushes past MaxAllocSize (the 1.18.1 "invalid memory alloc
 # request size" field crash).  `captids`/`runcap` are the growable TID buffers;
 # `matches` and a lone `n`/`cap` inside a set-op are the match-set sizes.
-SCALE='df|gdf|sumtf|nterms|nout|ndocs|nposts|maxdocids|maxaccs|naccs|npos|maxpos|maxposts|parena_cap|ocap|sumdoclen|maxraw|doclen|ndistinct|captids|runcap|matches'
+# plain palloc of a decoded posting list's np (= a term's df) or the merged
+# `total` of several such lists is the same class the 1.18.1 fix missed in the
+# ranked/phrase callers of bm25_decode_term: bm25_decode_term itself guards its
+# df-scaled buffers, but a caller that pallocs np/total ItemPointerData or
+# PosPosting entries overruns MaxAllocSize on a common phrase term at corpus
+# scale (the 575/3762 single-client failures, txfs19260817 2026-11-25).
+SCALE='df|gdf|sumtf|nterms|nout|ndocs|nposts|maxdocids|maxaccs|naccs|np|npos|maxpos|maxposts|parena_cap|ocap|sumdoclen|maxraw|doclen|ndistinct|captids|runcap|matches|total'
 
 fail=0
 for f in $FILES; do

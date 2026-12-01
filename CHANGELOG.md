@@ -2,6 +2,89 @@
 
 All notable changes to pg_fts are documented here.
 
+## 1.18.2 - 2026-12-01
+
+A patch release.  Ranked queries (`ORDER BY d <=> q LIMIT k`) now return rows
+in BM25 order even when the planner would otherwise choose a bitmap heap scan
+plus `Sort`, and a ranked query that contains a phrase no longer raises
+`invalid memory alloc request size`.  No SQL object changes, no on-disk format
+change (the metapage version is unchanged), no scoring change, no REINDEX
+(`ALTER EXTENSION pg_fts UPDATE TO '1.18.2'`).
+
+### Fixed
+
+- **A ranked query returned rows out of BM25 order when the planner chose a
+  bitmap heap scan plus `Sort`** (reported by txfs19260817, 2026-11-25; the
+  README's own ranked example hit it).  `ORDER BY d <=> q` ranks by BM25 only
+  through the index's ordering scan, which reads the index's corpus statistics
+  (each term's document frequency and the average document length).  The bare
+  `<=>` operator that a `Sort` node evaluates (`fts_distance`) has no corpus
+  statistics: it scores every term as if rare and uses the document's own
+  length as the average, so it ranks differently.  Once the match set is small
+  enough that sorting it is cheap (for example at a `LIMIT` at or past the match
+  count), the planner costed the `Sort` plan below the ordering scan and chose
+  it, silently returning a different order.  No cost estimate prevents this
+  reliably: core's `cost_index` charges the per-tuple index-expression
+  evaluation (a full detoast and analyze of the document) on top of whatever the
+  access method returns, so the ordering scan can lose even priced near zero.
+  The planner hook now rewrites that one plan shape -- a `Sort` on the `<=>`
+  distance directly over a bitmap heap scan of a bm25 index -- back to the
+  equivalent ordering index scan, which ranks correctly.  The rewrite is narrow
+  and leaves every other plan untouched.  Forced away from the index
+  (`enable_indexscan` off), written with the arguments commuted (`q <=> d`),
+  with `DESC`, or in a select list, `<=>` still falls back to the corpus-free
+  score, as documented.
+
+  Known limitation: the rewrite runs from the planner hook a backend installs
+  when it first loads the library, so the very FIRST ranked query in a
+  brand-new backend that has never touched pg_fts is planned before the hook
+  and can still choose the `Sort` (wrong order); every query after loads the
+  hook and ranks correctly.  To get the correct ranking on every query,
+  including the first, add `pg_fts` to `shared_preload_libraries` (verified to
+  install the hook at startup).  Reproduction: a fresh connection whose first
+  statement is `... ORDER BY d <=> q LIMIT k` at a LIMIT past the match count,
+  without preload, plans a `Sort`; the same query as the second statement, or
+  with preload, plans the ordering index scan.
+
+- **A ranked query containing a phrase raised `invalid memory alloc request
+  size` on a large corpus** (reported by txfs19260817, 2026-11-25; 575 of 3,762
+  queries failed with one client).  These queries are `ORDER BY <=> LIMIT k`
+  conjunctions or disjunctions that contain a phrase (for example `'don' <->
+  't'`).  `bm25_decode_term` already routes its own document-frequency-scaled
+  buffers through the huge-safe allocation path, but three of its callers in the
+  scan then re-copied the decoded postings with a plain `palloc` sized to the
+  term's document frequency: the term's TID buffer, the k-way merge output, and
+  the position-decode `PosPosting` buffer.  `PosPosting` is wider than a TID, so
+  a common phrase term at corpus scale crossed `MaxAllocSize` and raised the
+  error.  All three now use the huge-safe path, and `ci/check-alloc.sh` covers
+  the `np` and `total` match-set drivers it was previously blind to.  This
+  removes the hard failure; the residual peak memory of a whole-corpus collect
+  (single-client it is fine; eight concurrent wide or phrase queries still
+  exceed a 64 GiB container) stays a known issue (ROADMAP I35, I37).
+
+### Testing
+
+- **New regression `ranked_plan_order`** runs the README ranked query UNFORCED
+  at a `LIMIT` past the match count and asserts the plan is the ordering index
+  scan and the output is in BM25 order.  Every existing ranked test forced the
+  index scan with `enable_bitmapscan`/`enable_seqscan` off, so none exercised
+  the plan the planner actually picks; this one does, and fails on the unfixed
+  code.
+- **New regression `ranked_phrase_mem`** exercises the ranked phrase/position
+  decode path over a `positions = on` index with scattered deletes, asserting
+  the result matches the heap recheck as a set and in order.
+
+### Corrected
+
+- The 1.18.1 entry below describes the field report's corpus as a
+  "150M-document HackerNews index".  The reporter (txfs19260817) corrected this
+  on 2026-11-25: the corpus is TIN v1.0.6's Stack Exchange corpus from
+  PlanetScale's public benchmarker repository (CC BY-SA content), the same
+  corpus ParadeDB and TIN use, not HackerNews.  The 1.18.1 fix and its
+  description are otherwise accurate.  (pg_fts's own scale harness,
+  `bench/RESULTS_HN_2026-11-30.md`, does use a HackerNews corpus; that is a
+  separate run and its label is correct.)
+
 ## 1.18.1 - 2026-11-23
 
 A patch release.  A wide boolean `@@@` filter over a large corpus no longer
