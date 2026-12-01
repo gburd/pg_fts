@@ -416,6 +416,9 @@ fts_rewrite_sort_to_ordering(Sort *sort)
 		Node	   *keyvar;
 		OpExpr	   *origqual;
 		Node	   *indexedexpr;
+		OpExpr	   *orderby;
+		Node	   *keyother;
+		bool		ftsdoc_on_left;
 
 		if (list_length(bis->indexqualorig) != 1 ||
 			!IsA(linitial(bis->indexqualorig), OpExpr) ||
@@ -423,20 +426,62 @@ fts_rewrite_sort_to_ordering(Sort *sort)
 			return NULL;
 		origqual = (OpExpr *) linitial(bis->indexqualorig);
 		indexedexpr = (Node *) linitial(origqual->args);
+
 		/*
-		 * The sort key must rank by the indexed expression on its LEFT side, the
-		 * form the README and the ordering scan use (ftsdoc <=> ftsquery).  The
-		 * declared commutator (ftsquery <=> ftsdoc) puts the ftsdoc on the right;
-		 * bail on it rather than build an orderby the AM would read backwards.  A
-		 * commuted ranked query keeps the planner's Sort (the documented
-		 * corpus-free fallback), same as before this rewrite existed.
+		 * The sort key must rank by the SAME indexed expression the @@@
+		 * condition keys on.  <=> has a commutator, so the ftsdoc side may be
+		 * either argument: the README form (ftsdoc <=> ftsquery) has it on the
+		 * left, the commuted spelling (ftsquery <=> ftsdoc) on the right.  Accept
+		 * whichever matches; bail if neither does (a different ORDER BY, not this
+		 * index's).  keyother is the ftsquery side.
 		 */
-		if (!equal(linitial(keyop->args), indexedexpr))
+		if (equal(linitial(keyop->args), indexedexpr))
+		{
+			ftsdoc_on_left = true;
+			keyother = (Node *) lsecond(keyop->args);
+		}
+		else if (equal(lsecond(keyop->args), indexedexpr))
+		{
+			ftsdoc_on_left = false;
+			keyother = (Node *) linitial(keyop->args);
+		}
+		else
 			return NULL;
 
 		keyvar = (Node *) makeVar(INDEX_VAR, 1, exprType(indexedexpr),
 								  exprTypmod(indexedexpr),
 								  exprCollation(indexedexpr), 0);
+
+		/*
+		 * Build the index ORDER BY in the canonical ordering-scan form, the
+		 * indexed side first: (INDEX_VAR <=> ftsquery).  The planner normalises a
+		 * commuted sort key to this form too, so emit the operator whose LEFT
+		 * input type is the indexed (ftsdoc) type: the sort key's own operator
+		 * when the ftsdoc was already on the left, otherwise its commutator.
+		 * indexorderbyorig keeps the sort key's original (table-Var) expression
+		 * for the AM's recheck, exactly as the sort key was written.
+		 */
+		orderby = makeNode(OpExpr);
+		if (ftsdoc_on_left)
+		{
+			orderby->opno = keyop->opno;
+			orderby->opfuncid = keyop->opfuncid;
+		}
+		else
+		{
+			Oid			com = get_commutator(keyop->opno);
+
+			if (!OidIsValid(com))
+				return NULL;
+			orderby->opno = com;
+			orderby->opfuncid = get_opcode(com);
+		}
+		orderby->opresulttype = keyop->opresulttype;
+		orderby->opretset = keyop->opretset;
+		orderby->opcollid = keyop->opcollid;
+		orderby->inputcollid = keyop->inputcollid;
+		orderby->args = list_make2(keyvar, copyObject(keyother));
+		orderby->location = keyop->location;
 
 		iscan = makeNode(IndexScan);
 		iscan->scan.plan.targetlist = bhs->scan.plan.targetlist;
@@ -458,9 +503,7 @@ fts_rewrite_sort_to_ordering(Sort *sort)
 			list_make1(fts_subst_indexvar((Node *) copyObject(origqual),
 									  indexedexpr, keyvar));
 		iscan->indexqualorig = list_make1(copyObject(origqual));
-		iscan->indexorderby =
-			list_make1(fts_subst_indexvar((Node *) copyObject(keyop),
-									  indexedexpr, keyvar));
+		iscan->indexorderby = list_make1(orderby);
 		iscan->indexorderbyorig = list_make1(copyObject(keyop));
 		iscan->indexorderbyops = list_make1_oid(sort->sortOperators[0]);
 		iscan->indexorderdir = ForwardScanDirection;

@@ -2,6 +2,31 @@
 
 All notable changes to pg_fts are documented here.
 
+## 1.18.3 - 2026-12-01
+
+A patch release.  The commuted spelling of the ranked `ORDER BY` now returns
+rows in BM25 order, closing the remaining half of the 1.18.2 fix.  No SQL
+object changes, no on-disk format change (the metapage version is unchanged),
+no scoring change, no REINDEX (`ALTER EXTENSION pg_fts UPDATE TO '1.18.3'`).
+
+### Fixed
+
+- **A ranked query written with the arguments commuted (`q <=> d`) returned
+  rows out of BM25 order** (reported by txfs19260817, 2026-11-25; the same
+  defect 1.18.2 fixed for the canonical `d <=> q` spelling).  `<=>` has a
+  declared commutator, so `ORDER BY to_ftsquery(...) <=> to_ftsdoc(body)` is a
+  valid ranked query that the index answers as an ordering scan; but 1.18.2's
+  planner-stage rewrite recognised only the `ftsdoc <=> ftsquery` spelling and
+  left the commuted one as the planner's bitmap heap scan plus `Sort`, which
+  ranks by the corpus-free fallback and so out of BM25 order.  The rewrite now
+  accepts either argument order: it builds the index ORDER BY in the canonical
+  indexed-side-first form, using the sort key's operator when the indexed side
+  is already on the left and its commutator otherwise, so both spellings plan
+  as the ordering index scan and rank identically.  A `DESC` commuted query is
+  still left as the planner's `Sort` (the ordering scan emits only ascending
+  distance), as for the canonical spelling.  The same first-query caveat and
+  `shared_preload_libraries` remedy documented in 1.18.2 apply.
+
 ## 1.18.2 - 2026-12-01
 
 A patch release.  Ranked queries (`ORDER BY d <=> q LIMIT k`) now return rows

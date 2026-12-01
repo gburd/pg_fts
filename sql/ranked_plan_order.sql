@@ -63,6 +63,16 @@ SELECT (SELECT array_agg(id ORDER BY n) FROM planner_order)
      = (SELECT array_agg(id ORDER BY n) FROM forced_order) AS planner_order_is_bm25_order,
        (SELECT count(*) FROM planner_order) = (SELECT count(*) FROM forced_order) AS same_row_count;
 
+-- The commuted spelling (ftsquery <=> ftsdoc, the declared commutator) is the
+-- same ranked query and must rank the same way.  Its planner-chosen order must
+-- equal the canonical ftsdoc <=> ftsquery order.
+CREATE TEMP TABLE commuted_order AS
+  SELECT id, row_number() OVER () n FROM
+    (SELECT id FROM rpo WHERE to_ftsdoc('simple', body) @@@ to_ftsquery('simple', 'alpha | beta')
+      ORDER BY to_ftsquery('simple', 'alpha | beta') <=> to_ftsdoc('simple', body) LIMIT 1000) s;
+SELECT (SELECT array_agg(id ORDER BY n) FROM commuted_order)
+     = (SELECT array_agg(id ORDER BY n) FROM forced_order) AS commuted_order_is_bm25_order;
+
 -- A DESC ranked query (least relevant first) must NOT be rewritten: the
 -- ordering scan emits only ascending distance, so the rewrite would corrupt a
 -- DESC order.  The planner keeps its Sort and returns the correct descending

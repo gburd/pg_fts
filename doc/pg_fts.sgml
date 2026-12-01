@@ -134,15 +134,16 @@
        Add <literal>pg_fts</literal> to
        <varname>shared_preload_libraries</varname> to install the hook at
        startup and get the correct ranking on every query, including the first.
-       Outside that rewrite the bare operator cannot reach the corpus
-       statistics, so in a <literal>Seq Scan</literal>, in a plan forced away
-       from the index (<varname>enable_indexscan</varname> off), in an ORDER BY
-       written with the arguments commuted
-       (<literal>q &lt;=&gt; d</literal>), with <literal>DESC</literal>, or in a
-       select list, <literal>&lt;=&gt;</literal> falls back to a corpus-free
-       score (every term weighted as if rare, the document's own length as the
-       average), and the order can differ.  If the order matters there, check
-       the plan with <command>EXPLAIN</command>, or keep
+       The rewrite handles both argument orders
+       (<literal>d &lt;=&gt; q</literal> and the commuted
+       <literal>q &lt;=&gt; d</literal>).  Outside the rewrite the bare operator
+       cannot reach the corpus statistics, so in a <literal>Seq Scan</literal>,
+       in a plan forced away from the index
+       (<varname>enable_indexscan</varname> off), with <literal>DESC</literal>,
+       or in a select list, <literal>&lt;=&gt;</literal> falls back to a
+       corpus-free score (every term weighted as if rare, the document's own
+       length as the average), and the order can differ.  If the order matters
+       there, check the plan with <command>EXPLAIN</command>, or keep
        <varname>enable_indexscan</varname> on.
       </entry>
      </row>
