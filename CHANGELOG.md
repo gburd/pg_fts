@@ -2,6 +2,62 @@
 
 All notable changes to pg_fts are documented here.
 
+## 1.18.4 - 2026-12-02
+
+A patch release.  A phrase or NEAR filter over a common-term candidate set no
+longer holds per-backend memory proportional to the candidate count, so eight
+concurrent such filters no longer exhaust a container.  Adds one GUC
+(`pg_fts.phrase_pos_budget_mb`); no SQL object changes, no on-disk format
+change, no scoring change, no REINDEX (`ALTER EXTENSION pg_fts UPDATE TO
+'1.18.4'`).
+
+### Fixed
+
+- **A phrase/NEAR filter accumulated one analyzed document per candidate in
+  per-query memory, OOMing a container under concurrency** (reported by
+  txfs19260817; 150M Stack Exchange corpus, eight clients, 64 GiB).  A
+  positions=off phrase is evaluated as AND for candidates and the heap recheck
+  (`bm25_recheck_exact`) enforces adjacency; the ranked `<=>` scan
+  (`bm25_order_split`) scores its candidates the same way.  Both loops called
+  `FormIndexDatum` (which evaluates the indexed `to_ftsdoc(column)` expression)
+  and detoasted the result in the executor's per-QUERY memory context, which is
+  not reset until the scan ends.  A common-term phrase (`'one' <-> 'machine'`,
+  each term in millions of documents) has hundreds of thousands of candidates,
+  each a document tens of kilobytes once analyzed, so the per-backend private
+  memory grew to about 1.5 GB for one query and the repeated large allocations
+  left the process arena that size even after they were freed; eight concurrent
+  such queries exhausted the container.  Both loops now evaluate and detoast in
+  the per-tuple context (freed each iteration, the pattern a core index build
+  and the existing count-recheck loop use) and periodically return freed memory
+  to the operating system.  Measured at 150M: the worst phrase filter's private
+  peak dropped from 1488 MiB to 157 MiB, and eight concurrent clients running
+  2,000 filter statements each completed with no failures and no OOM (16,000 of
+  16,000) in a 64 GiB container with 30 GB shared buffers, where the previous
+  release failed 15,904 of 16,000.
+
+  (The earlier "about 26 GB per backend" figure for this query was `VmHWM`,
+  which counts the shared buffer pool a backend touches as well as its private
+  memory; the shared pool is shared across backends and capped by
+  `shared_buffers`, so the private memory above is what drives the concurrent
+  OOM.)
+
+### Added
+
+- **`pg_fts.phrase_pos_budget_mb`** (default 256).  A positions=on index
+  answers a phrase/NEAR filter from the stored token positions, decoding every
+  phrase term's full positional posting list for a segment; a common-term
+  phrase makes that decode large.  When a segment's estimated positional decode
+  exceeds this budget, the phrase is evaluated as AND for candidates and the
+  heap recheck enforces adjacency (identical results, the bounded path above),
+  per segment.  0 disables the cap.
+
+### Testing
+
+- **New regression `phrase_pos_budget`** asserts the positional fast path and
+  the budget-forced heap-recheck fallback return identical results across
+  phrase, NEAR, phrase-in-boolean and NOT shapes, with tombstones and pending
+  rows, including under a 1 MB budget that forces the fallback.
+
 ## 1.18.3 - 2026-12-01
 
 A patch release.  The commuted spelling of the ranked `ORDER BY` now returns

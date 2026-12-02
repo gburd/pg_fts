@@ -50,6 +50,25 @@ static TidSet bm25_universe_bounded(Relation index, BlockNumber dictstart,
 static uint8 *bm25_read_blob(Relation index, BlockNumber blk, Size len);
 
 /*
+ * Return freed heap memory to the OS (I37).  A recheck or ranked-scoring loop
+ * over a large candidate set churns through one detoasted ftsdoc per candidate
+ * (tens of KB each); each is freed per tuple, but glibc keeps freed chunks in
+ * the process arena, so RSS climbs to the churn high-water mark even though
+ * live palloc stays small.  Under concurrency that retained-but-free memory is
+ * what OOMs the container (txfs19260817).  malloc_trim releases the arena's
+ * free top back to the kernel.  glibc-only (the deployment target); a no-op
+ * elsewhere.  Called at the end of the churning loops, not per tuple (trim is
+ * not free).
+ */
+static inline void
+bm25_release_freed_memory(void)
+{
+#ifdef __GLIBC__
+	malloc_trim(0);
+#endif
+}
+
+/*
  * EOF-tolerant page read for the scan's directory-following chain walks.
  *
  * A scan reads the segment directory (metapage + per-segment chain heads) under
@@ -2235,6 +2254,17 @@ bm25_order_split(Relation index, FtsQuery where, FtsQuery order, ScoredTid **out
 		ExecClearTuple(slot);
 		if (table_index_fetch_tuple(fetch, &tid, snap, slot, &call_again, &all_dead))
 		{
+			/*
+			 * Evaluate the index expression and detoast in the per-tuple context
+			 * so each candidate's ftsdoc is freed by the ResetExprContext below.
+			 * FormIndexDatum otherwise allocates in estate's per-QUERY context
+			 * (not reset until this scan ends), so scoring a large candidate set
+			 * accumulated one ftsdoc per row and OOMed under concurrency (the
+			 * same leak as bm25_recheck_exact; ROADMAP I37).  Scalars written to
+			 * the pre-allocated res[] are unaffected by the context switch.
+			 */
+			MemoryContext oldctx = MemoryContextSwitchTo(GetPerTupleMemoryContext(estate));
+
 			FormIndexDatum(indexInfo, slot, estate, values, isnull);
 			if (!isnull[0])
 			{
@@ -2264,8 +2294,11 @@ bm25_order_split(Relation index, FtsQuery where, FtsQuery order, ScoredTid **out
 					n++;
 				}
 			}
+			MemoryContextSwitchTo(oldctx);
 		}
 		ResetExprContext(econtext);
+		if ((i & 0x3FFF) == 0x3FFF)
+			bm25_release_freed_memory();
 	}
 	table_index_fetch_end(fetch);
 	ExecDropSingleTupleTableSlot(slot);
@@ -3154,6 +3187,42 @@ fuzzy_funnel_ok(FtsQuery q)
 	return ok;
 }
 
+/*
+ * Estimate the transient memory (bytes) a positional phrase/NEAR decode would
+ * take for one segment, to decide whether to use the positional fast path or
+ * fall back to the bounded heap recheck (I37).  bm25_lookup_term_pos decodes,
+ * for each phrase term, the term's full df-length posting list: a BM25Posting
+ * array, a PosPosting array, and a position arena of roughly Sum(tf) uint32s.
+ * We do not know Sum(tf) without decoding, so bound it by the term's df times
+ * a small positions-per-document factor; the dominant and reliably-known term
+ * is df itself.  Charge a fixed per-posting cost plus the position estimate.
+ * Reads only the dictionary (bm25_lookup_df), never a posting list.
+ */
+static Size
+bm25_phrase_pos_decode_estimate(Relation index, const BM25SegMeta *sg,
+								const BM25CollectCtx *ctx)
+{
+	FtsQuery	q = ctx->query;
+	Size		bytes = 0;
+	int			t;
+
+	/* per decoded posting: BM25Posting + PosPosting + a small positions arena.
+	 * sizeof(BM25Posting)+sizeof(PosPosting) is ~40-56 B; add ~8 positions x 4 B
+	 * as a conservative average.  The constant need not be exact -- it only sets
+	 * where a common-word phrase trips the budget. */
+	const Size	per_posting = sizeof(BM25Posting) + sizeof(PosPosting) + 32;
+
+	for (t = 0; t < ctx->npterm; t++)
+	{
+		FtsQueryItem *it = &q->items[ctx->pterm[t]];
+		uint32		df = bm25_lookup_df(index, sg, FTS_QUERY_ITEMTEXT(q, it),
+									   it->termlen);
+
+		bytes += (Size) df * per_posting;
+	}
+	return bytes;
+}
+
 static void
 bm25_collect_segment(Relation index, BM25SegMeta *sg, uint32 s, BM25CollectCtx *ctx)
 {
@@ -3282,9 +3351,38 @@ bm25_collect_segment(Relation index, BM25SegMeta *sg, uint32 s, BM25CollectCtx *
 		 * or one document's overflowed its buffer) to the span evaluator,
 		 * which settles every document it can and leaves only the rest to the
 		 * heap recheck.
+		 *
+		 * Memory guard (I37): decoding every phrase term's full positional
+		 * posting list costs O(sum df) and a common-word phrase can take tens of
+		 * GB per backend.  When this segment's estimated positional decode
+		 * exceeds pg_fts.phrase_pos_budget_mb, skip the positional path for this
+		 * segment and evaluate the phrase as AND for candidates with
+		 * need_recheck = true, so the heap recheck enforces adjacency exactly --
+		 * identical results, memory bounded per document (the same path a
+		 * positions=off index always takes).  The decision is per segment, so a
+		 * query mixing a small and a huge segment still uses positions where it
+		 * is cheap.
 		 */
 		int			seg_start = ctx->nptids;
 		int			useg_start = ctx->nutids;
+		Size		budget = (Size) pg_fts_phrase_pos_budget_mb * 1024 * 1024;
+
+		if (budget > 0 &&
+			bm25_phrase_pos_decode_estimate(index, sg, ctx) > budget)
+		{
+			TidSet		result = bm25_eval_query(index, sg, query);
+
+			if (result.n > 0)
+			{
+				bm25_filter_tombstoned_seg(ctx->seg_tombs, s, &result);
+				if (result.n > 0)
+				{
+					ctx->need_recheck = true;	/* heap recheck enforces adjacency */
+					ctx->acc = tidset_or(ctx->acc, result);
+				}
+			}
+			return;
+		}
 
 		if (ctx->use_pos_span ||
 			!bm25_phrase_eval_seg(index, sg, query, ctx->pterm, ctx->pstep,
@@ -3868,6 +3966,7 @@ bm25_recheck_exact(Relation index, FtsQuery query, TidSet *set)
 		ItemPointerData tid = set->tids[i];
 		bool		call_again = false;
 		bool		all_dead = false;
+		MemoryContext oldcxt;
 
 		CHECK_FOR_INTERRUPTS();	/* per candidate; no index buffer lock held (heap fetch self-manages) */
 		ExecClearTuple(slot);
@@ -3876,6 +3975,18 @@ bm25_recheck_exact(Relation index, FtsQuery query, TidSet *set)
 		{
 			FtsDoc		doc;
 
+			/*
+			 * Evaluate the index expression (to_ftsdoc(column)) and detoast the
+			 * result in the per-tuple context so both are freed by the
+			 * ResetExprContext below.  FormIndexDatum otherwise allocates in
+			 * estate's per-QUERY context, which is not reset until the whole
+			 * recheck ends: a phrase/NEAR filter over a common-term candidate set
+			 * (hundreds of thousands of rows, each ftsdoc tens of KB) then
+			 * accumulated tens of GB per backend and OOMed a container under
+			 * concurrency (txfs19260817, ROADMAP I37).  This is the per-tuple
+			 * context pattern a core index build uses around FormIndexDatum.
+			 */
+			oldcxt = MemoryContextSwitchTo(GetPerTupleMemoryContext(estate));
 			FormIndexDatum(indexInfo, slot, estate, values, isnull);
 			if (!isnull[0])
 			{
@@ -3883,8 +3994,13 @@ bm25_recheck_exact(Relation index, FtsQuery query, TidSet *set)
 				if (fts_doc_matches(doc, query))
 					set->tids[keep++] = set->tids[i];
 			}
+			MemoryContextSwitchTo(oldcxt);
 		}
 		ResetExprContext(econtext);
+		/* return the churned per-candidate ftsdoc memory to the OS periodically,
+		 * so RSS tracks the (small) live set, not the candidate-count high-water */
+		if ((i & 0x3FFF) == 0x3FFF)
+			bm25_release_freed_memory();
 	}
 
 	table_index_fetch_end(fetch);

@@ -1183,6 +1183,13 @@ _PG_init(void)
 							64, 0, 1024,
 							PGC_USERSET, GUC_UNIT_MB, NULL, NULL, NULL);
 
+	DefineCustomIntVariable("pg_fts.phrase_pos_budget_mb",
+							"Per-segment memory budget (MB) for decoding a positional phrase/NEAR filter's posting lists; above it the segment falls back to the heap recheck.",
+							"A positional phrase decodes every phrase term's full position list for a segment at once, so a common-word phrase can take tens of GB. When a segment's estimated positional decode exceeds this, the phrase is evaluated as AND for candidates and the heap recheck enforces adjacency (identical results, bounded memory); 0 disables the cap.",
+							&pg_fts_phrase_pos_budget_mb,
+							256, 0, INT_MAX,
+							PGC_USERSET, GUC_UNIT_MB, NULL, NULL, NULL);
+
 	DefineCustomIntVariable("pg_fts.pending_flush_threshold",
 							"Pending documents past which an insert flushes the pending list into a segment; 0 disables.",
 							"Ranked scans read every pending document, so a long pending list slows them in proportion. The insert that finds the list at this length flushes it (other inserters do not wait); 0 leaves flushing to VACUUM and fts_merge only.",

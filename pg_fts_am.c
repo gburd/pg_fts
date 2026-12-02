@@ -40,6 +40,9 @@
 #include "pg_fts_am.h"
 #include "pg_fts_sm.h"			/* namespaced sparsemap (tombstones, trigrams) */
 #include <math.h>
+#ifdef __GLIBC__
+#include <malloc.h>			/* malloc_trim: return churned arena to the OS (I37) */
+#endif
 #include "access/genam.h"
 #include "access/generic_xlog.h"
 #include "access/transam.h"		/* ReadNextTransactionId (recycle gate) */
@@ -2890,6 +2893,20 @@ bm25_doclendir_cache(Relation index, const BM25MetaPageData *meta)
  * through the page-directory cursor, the 1.8 behaviour).  Defined here,
  * registered in _PG_init (pg_fts_customscan.c). */
 int			pg_fts_doclen_cache_mb = 64;
+
+/*
+ * I37 (1.18.4): a positional phrase/NEAR filter decodes every phrase term's
+ * full positional posting list for a segment at once (bm25_lookup_term_pos),
+ * so its transient memory is O(sum of the terms' df times positions-per-doc),
+ * not O(matches).  A common-word phrase (each term in millions of documents)
+ * then takes tens of GB per backend, and eight concurrent such queries OOM a
+ * container (txfs19260817, 150M corpus).  When a segment's estimated positional
+ * decode would exceed this budget (MB), the positional fast path is skipped for
+ * that segment: the phrase is evaluated as AND for candidates and the heap
+ * recheck enforces adjacency exactly (the same correct, bounded path a
+ * positions=off index always uses), so memory stays bounded.  0 disables the
+ * cap (always decode positionally).  Defined here, registered in _PG_init. */
+int			pg_fts_phrase_pos_budget_mb = 256;
 
 /*
  * I12 (1.14.0): pending documents past which an insert flushes the pending list
