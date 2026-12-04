@@ -1,4 +1,4 @@
-CREATE EXTENSION pg_fts VERSION '1.18.4';
+CREATE EXTENSION pg_fts VERSION '1.18.5';
 
 -- ftsdoc: analysis, output shows terms with term frequencies
 SELECT to_ftsdoc('The quick brown fox, the QUICK fox!');
@@ -2455,6 +2455,25 @@ SELECT 'a &'::ftsquery;                   -- trailing operator
 SELECT '& a'::ftsquery;                   -- leading operator
 SELECT 'a & & b'::ftsquery;               -- double operator
 SELECT '(a'::ftsquery;                    -- unbalanced paren
+-- A parse failure raises at ERROR, which the server logs by default; the
+-- message must NOT echo the input, so a user's search words do not reach the
+-- server log or backups (reported 2026-12-04).  Assert the message and detail
+-- of a failing parse omit a distinctive input token and that the detail gives
+-- the character position instead.
+DO $$
+DECLARE msg text; det text;
+BEGIN
+  BEGIN
+    PERFORM to_ftsquery('english', 'secretword.example/leak/');
+    RAISE EXCEPTION 'expected a parse error';
+  EXCEPTION WHEN syntax_error THEN
+    GET STACKED DIAGNOSTICS msg = MESSAGE_TEXT, det = PG_EXCEPTION_DETAIL;
+    IF msg ~ 'secretword' OR det ~ 'secretword' THEN
+      RAISE EXCEPTION 'input text leaked into the ftsquery parse error';
+    END IF;
+    RAISE NOTICE 'ftsquery parse error omits input: msg=%, detail=%', msg, det;
+  END;
+END $$;
 -- NEAR default k (no ,k) and multi-term phrase
 SELECT to_ftsdoc('a b c') @@@ 'NEAR(a c)'::ftsquery AS near_default;
 SELECT to_ftsdoc('x a b c y') @@@ '"a b c"'::ftsquery AS phrase3;

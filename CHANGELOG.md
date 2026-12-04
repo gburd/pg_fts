@@ -2,6 +2,36 @@
 
 All notable changes to pg_fts are documented here.
 
+## 1.18.5 - 2026-12-04
+
+A patch release.  A failed ftsquery parse no longer writes the query text to
+the error message (and so to the server log).  C-only; no SQL object changes,
+no on-disk format change, no scoring change, no REINDEX (`ALTER EXTENSION
+pg_fts UPDATE TO '1.18.5'`).
+
+### Fixed
+
+- **An ftsquery parse failure echoed the input verbatim in the error message,
+  so a user's search text reached the server log** (reported 2026-12-04).
+  `to_ftsquery()` and the `ftsquery` input function raised `syntax error in
+  ftsquery: "<the whole query text>"`; that ERROR goes to the server log under
+  the default `log_min_messages = warning`, and the text is in the message
+  itself, so `log_parameter_max_length` does not suppress it.  On a deployment
+  that keeps the log (and ships it in physical backups), a search that failed
+  to parse was retained for the log's lifetime.  The message is now generic
+  (`syntax error in ftsquery`) with the failure position in the detail
+  (`Parse failed at character N.`) and no input text.  (The failing SQL
+  statement itself is still subject to the server's own
+  `log_min_error_statement` / `log_parameter_max_length`, which a bind
+  parameter governs; this change removes the one place pg_fts put the text into
+  the message regardless of those settings.)
+
+### Testing
+
+- A privacy assertion in the `pg_fts` regression: a parse of a distinctive
+  sensitive-looking input must leave that token out of both the error message
+  and its detail.
+
 ## 1.18.4 - 2026-12-02
 
 A patch release.  A phrase or NEAR filter over a common-term candidate set no

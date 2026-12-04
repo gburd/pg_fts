@@ -1,4 +1,4 @@
-CREATE EXTENSION pg_fts VERSION '1.18.4';
+CREATE EXTENSION pg_fts VERSION '1.18.5';
 -- ftsdoc: analysis, output shows terms with term frequencies
 SELECT to_ftsdoc('The quick brown fox, the QUICK fox!');
                      to_ftsdoc                     
@@ -69,13 +69,15 @@ SELECT 'QUICK'::ftsquery;                     -- folding
 
 -- syntax errors
 SELECT 'quick &'::ftsquery;                   -- dangling operator
-ERROR:  syntax error in ftsquery: "quick &"
+ERROR:  syntax error in ftsquery
 LINE 1: SELECT 'quick &'::ftsquery;
                ^
+DETAIL:  Parse failed at character 8.
 SELECT '(quick'::ftsquery;                     -- unbalanced paren
-ERROR:  syntax error in ftsquery: "(quick"
+ERROR:  syntax error in ftsquery
 LINE 1: SELECT '(quick'::ftsquery;
                ^
+DETAIL:  Parse failed at character 7.
 -- @@@ match operator
 SELECT to_ftsdoc('the quick brown fox') @@@ 'quick'::ftsquery;         -- t
  ?column? 
@@ -206,7 +208,8 @@ SELECT to_ftsquery('   ')::text AS whitespace_only;   -- empty query
 (1 row)
 
 SELECT to_ftsquery('a & & b');           -- double operator -> error
-ERROR:  syntax error in ftsquery: "a & & b"
+ERROR:  syntax error in ftsquery
+DETAIL:  Parse failed at character 8.
 SELECT to_ftsquery('a | b & c');         -- precedence: & binds tighter than |
      to_ftsquery     
 ---------------------
@@ -1687,9 +1690,10 @@ SELECT to_ftsdoc('the quick brown red fox jumps') @@@ 'NEAR(quick fox, 3) & jump
 
 -- malformed NEAR errors (single term); NEAR without k defaults to 10
 SELECT 'NEAR(onlyone, 2)'::ftsquery;
-ERROR:  syntax error in ftsquery: "NEAR(onlyone, 2)"
+ERROR:  syntax error in ftsquery
 LINE 1: SELECT 'NEAR(onlyone, 2)'::ftsquery;
                ^
+DETAIL:  Parse failed at character 17.
 SELECT to_ftsdoc('a b c') @@@ 'NEAR(a c)'::ftsquery AS near_default_k;
  near_default_k 
 ----------------
@@ -4571,53 +4575,85 @@ SELECT to_ftsdoc('bite big dog') @@@ '"big dog" w/5 bite'::ftsquery AS phrase_wi
 
 -- malformed queries must ERROR (each is its own statement so the .out records it)
 SELECT '"unterminated'::ftsquery;         -- unterminated quote
-ERROR:  syntax error in ftsquery: ""unterminated"
+ERROR:  syntax error in ftsquery
 LINE 1: SELECT '"unterminated'::ftsquery;
                ^
+DETAIL:  Parse failed at character 14.
 SELECT '/unterminated'::ftsquery;         -- unterminated regex
-ERROR:  syntax error in ftsquery: "/unterminated"
+ERROR:  syntax error in ftsquery
 LINE 1: SELECT '/unterminated'::ftsquery;
                ^
+DETAIL:  Parse failed at character 14.
 SELECT '""'::ftsquery;                    -- empty phrase
-ERROR:  syntax error in ftsquery: """"
+ERROR:  syntax error in ftsquery
 LINE 1: SELECT '""'::ftsquery;
                ^
+DETAIL:  Parse failed at character 3.
 SELECT 'NEAR(only)'::ftsquery;            -- NEAR needs >= 2 terms
-ERROR:  syntax error in ftsquery: "NEAR(only)"
+ERROR:  syntax error in ftsquery
 LINE 1: SELECT 'NEAR(only)'::ftsquery;
                ^
+DETAIL:  Parse failed at character 11.
 SELECT 'NEAR(a b, 0)'::ftsquery;          -- NEAR k must be >= 1
-ERROR:  syntax error in ftsquery: "NEAR(a b, 0)"
+ERROR:  syntax error in ftsquery
 LINE 1: SELECT 'NEAR(a b, 0)'::ftsquery;
                ^
+DETAIL:  Parse failed at character 13.
 SELECT 'a w/0 b'::ftsquery;               -- distance must be positive
-ERROR:  syntax error in ftsquery: "a w/0 b"
+ERROR:  syntax error in ftsquery
 LINE 1: SELECT 'a w/0 b'::ftsquery;
                ^
+DETAIL:  Parse failed at character 8.
 SELECT 'a w/99999999999999999999 b'::ftsquery; -- distance cannot overflow
-ERROR:  syntax error in ftsquery: "a w/99999999999999999999 b"
+ERROR:  syntax error in ftsquery
 LINE 1: SELECT 'a w/99999999999999999999 b'::ftsquery;
                ^
+DETAIL:  Parse failed at character 27.
 SELECT '(dog AND canine) w/5 bite'::ftsquery; -- AND has no positions: explicit error
-ERROR:  syntax error in ftsquery: "(dog AND canine) w/5 bite"
+ERROR:  syntax error in ftsquery
 LINE 1: SELECT '(dog AND canine) w/5 bite'::ftsquery;
                ^
+DETAIL:  Parse failed at character 26.
 SELECT 'a &'::ftsquery;                   -- trailing operator
-ERROR:  syntax error in ftsquery: "a &"
+ERROR:  syntax error in ftsquery
 LINE 1: SELECT 'a &'::ftsquery;
                ^
+DETAIL:  Parse failed at character 4.
 SELECT '& a'::ftsquery;                   -- leading operator
-ERROR:  syntax error in ftsquery: "& a"
+ERROR:  syntax error in ftsquery
 LINE 1: SELECT '& a'::ftsquery;
                ^
+DETAIL:  Parse failed at character 4.
 SELECT 'a & & b'::ftsquery;               -- double operator
-ERROR:  syntax error in ftsquery: "a & & b"
+ERROR:  syntax error in ftsquery
 LINE 1: SELECT 'a & & b'::ftsquery;
                ^
+DETAIL:  Parse failed at character 8.
 SELECT '(a'::ftsquery;                    -- unbalanced paren
-ERROR:  syntax error in ftsquery: "(a"
+ERROR:  syntax error in ftsquery
 LINE 1: SELECT '(a'::ftsquery;
                ^
+DETAIL:  Parse failed at character 3.
+-- A parse failure raises at ERROR, which the server logs by default; the
+-- message must NOT echo the input, so a user's search words do not reach the
+-- server log or backups (reported 2026-12-04).  Assert the message and detail
+-- of a failing parse omit a distinctive input token and that the detail gives
+-- the character position instead.
+DO $$
+DECLARE msg text; det text;
+BEGIN
+  BEGIN
+    PERFORM to_ftsquery('english', 'secretword.example/leak/');
+    RAISE EXCEPTION 'expected a parse error';
+  EXCEPTION WHEN syntax_error THEN
+    GET STACKED DIAGNOSTICS msg = MESSAGE_TEXT, det = PG_EXCEPTION_DETAIL;
+    IF msg ~ 'secretword' OR det ~ 'secretword' THEN
+      RAISE EXCEPTION 'input text leaked into the ftsquery parse error';
+    END IF;
+    RAISE NOTICE 'ftsquery parse error omits input: msg=%, detail=%', msg, det;
+  END;
+END $$;
+NOTICE:  ftsquery parse error omits input: msg=syntax error in ftsquery, detail=Parse failed at character 25.
 -- NEAR default k (no ,k) and multi-term phrase
 SELECT to_ftsdoc('a b c') @@@ 'NEAR(a c)'::ftsquery AS near_default;
  near_default 
@@ -5998,7 +6034,8 @@ SELECT to_ftsquery('english','vac:A*');       -- prefix and weight
 (1 row)
 
 SELECT to_ftsquery('english','vac:A~1');      -- error
-ERROR:  syntax error in ftsquery: "vac:A~1"
+ERROR:  syntax error in ftsquery
+DETAIL:  Parse failed at character 8.
 -- index-path parity: field restriction through the fts index == seqscan truth,
 -- for count(*), fts_count, and a scan.
 CREATE TABLE zmsg (id serial, subject text, body text, d ftsdoc);

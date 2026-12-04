@@ -1009,9 +1009,28 @@ fts_parse_query_cfg(const char *str, int len, Oid cfgId)
 	}
 
 	if (st.error)
+	{
+		/*
+		 * Do NOT put the query text in the message: an ftsquery parse failure
+		 * raises at ERROR, and with the server's default log_min_messages the
+		 * message goes to the server log, so the input (a user's search words,
+		 * which may be sensitive) would be written to the log and the physical
+		 * backups that include it.  Report only the character position of the
+		 * failure in DETAIL, which locates the problem without echoing the
+		 * input.  st.pos is the parser cursor where the error was detected;
+		 * clamp to a 1-based offset within the input.  (reported 2026-12-04.)
+		 */
+		int			errpos = st.pos;
+
+		if (errpos < 0)
+			errpos = 0;
+		if (errpos > len)
+			errpos = len;
 		ereport(ERROR,
 				(errcode(ERRCODE_SYNTAX_ERROR),
-				 errmsg("syntax error in ftsquery: \"%.*s\"", len, str)));
+				 errmsg("syntax error in ftsquery"),
+				 errdetail("Parse failed at character %d.", errpos + 1)));
+	}
 
 	/*
 	 * Normalize plain terms through the text-search config so they match the
