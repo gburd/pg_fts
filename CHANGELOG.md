@@ -2,6 +2,39 @@
 
 All notable changes to pg_fts are documented here.
 
+## 1.18.6 - 2026-12-06
+
+A patch release.  It re-vendors the sparsemap C source with the three fixes
+made after sparsemap 5.9.0.  No SQL object changes, no on-disk format change
+(the serialized sparsemap wire format is unchanged, version 2), no scoring
+change, no REINDEX (`ALTER EXTENSION pg_fts UPDATE TO '1.18.6'`).
+
+### Changed
+
+- **sparsemap 5.9.0 -> 5.9.0 + the post-5.9.0 C fixes** (`vendor/sm.c`):
+  upstream's three commits after the 5.9.0 tag (sparsemap `wip/c-runfast`,
+  commit `2f157f5`), verbatim plus pg_fts's symbol prefix; `vendor/sm.h` is
+  unchanged (the fixes add no public API, and every new function is static).
+  The three:
+  - `sm_split` now completes or leaves both maps unchanged: it used to mutate
+    one map before checking the other had room, so a short buffer on either
+    side left members in both maps or neither (both still valid).  It now
+    snapshots both maps and restores them on `ENOSPC`.
+  - `sm_rank` now counts a `NONE` slot's 64 positions instead of skipping it,
+    so a rank over a chunk that holds a `NONE` slot is correct.
+  - a fused word-by-word run decomposition for the paired cardinality counts
+    (a performance change, with its own upstream test).
+
+  pg_fts does not call `sm_split`, `sm_rank`, or the cardinality functions (it
+  uses `sm_contains`/`sm_contains_many`, the `sm_add*_grow` build path, the
+  `sm_next_member` cursor, and the open/validate/free lifecycle), so none of
+  these changes alters a path pg_fts exercises today; the re-vendor keeps the
+  embedded copy in step with upstream.  Checked here: the full regression and
+  isolation suites, the TAP tests (the tombstone cursor at scale) on PG 17, 18
+  and 19, the serialized-blob fuzzer, and the CBMC `smcursor` harness -- whose
+  layout check confirms `vendor/sm.c` writes the same on-disk bytes as before,
+  so existing indexes read back unchanged.
+
 ## 1.18.5 - 2026-12-04
 
 A patch release.  A failed ftsquery parse no longer writes the query text to
