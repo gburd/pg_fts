@@ -2,6 +2,52 @@
 
 All notable changes to pg_fts are documented here.
 
+## 1.18.7 - 2026-12-12
+
+A patch release.  It re-vendors sparsemap at its 5.10.0 release.  1.18.6
+carried the three C fixes made on sparsemap's branch after the 5.9.0 tag;
+those commits are now part of the tagged 5.10.0, so this moves the embedded
+copy onto the release.  No SQL object changes, no on-disk format change (the
+serialized sparsemap wire format is unchanged, version 2), no scoring change,
+no REINDEX (`ALTER EXTENSION pg_fts UPDATE TO '1.18.7'`).
+
+### Changed
+
+- **sparsemap 5.9.0 (+ post-5.9.0 fixes) -> 5.10.0** (`vendor/sm.c`,
+  `vendor/sm.h`): upstream 5.10.0 verbatim plus pg_fts's symbol prefix.  The
+  `sm.h` diff is version macros and documentation only: no function signature
+  changed, no struct layout changed, and the public-symbol prefix list is the
+  same, so the vendoring needs no pg_fts edit beyond the source swap.  Beyond
+  the three fixes 1.18.6 already shipped (the `sm_split` ENOSPC atomicity, the
+  `sm_rank`/`sm_scan` NONE-slot count, and the fused cardinality counts),
+  5.10.0 hardens the readers: `sm_open`, `sm_open_copy` and `sm_deserialize`
+  rewrite the older in-chunk shapes they used to reject (an all-zero or
+  all-one MIXED word, a NONE slot below a data slot, an RLE capacity that is
+  not a multiple of 2048) to the one canonical form before validating, and
+  `sm_validate` states that canonical form.  It also adds a Zig port and a
+  cross-implementation differential test suite, neither of which pg_fts
+  builds or links.
+
+  pg_fts reads sparsemap blobs through `sm_open` (`bm25_sm_open_checked`) and
+  tests membership with `sm_contains`/`sm_contains_many`; it does not call
+  `sm_split`, `sm_rank`, or the set-algebra and cardinality functions.  One
+  5.10.0 read-path change could in principle matter: `sm_open` now splits an
+  RLE run longer than `0x7FFFF800` bits (about 2.1 billion) in two, needing 16
+  more bytes, and returns `ENOSPC` (an empty map) when the buffer has no room
+  for that.  A pg_fts sparsemap stores document ids as `block * 291 + offset`,
+  so a run that long would need 2.1 billion consecutive document ids with no
+  gap; the per-block offset stride and the sparse nature of a tombstone set
+  make a run anywhere near that length impossible, and `bm25_sm_open_checked`
+  would raise `ERRCODE_DATA_CORRUPTED` (not return a wrong answer) if one ever
+  did.  Verified by a differential harness that builds pg_fts-realistic blobs
+  (dense, sparse, 10%- and 90%-tombstoned, and document ids past 2^31; up to
+  252k members and 116 KB) with sparsemap 5.9.0 and reopens the exact bytes
+  under 5.10.0: every blob validates, keeps its byte size, and returns the
+  identical member set, so existing on-disk indexes read back unchanged.
+  Checked here as well: the full regression and isolation suites, the TAP
+  tests on PG 17, 18 and 19, the serialized-blob fuzzer, and the CBMC
+  `smcursor` harness.
+
 ## 1.18.6 - 2026-12-06
 
 A patch release.  It re-vendors the sparsemap C source with the three fixes
