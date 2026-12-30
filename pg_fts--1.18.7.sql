@@ -80,7 +80,7 @@ CREATE TYPE ftsquery (
 CREATE FUNCTION to_ftsdoc(text)
 RETURNS ftsdoc
 AS 'MODULE_PATHNAME'
-LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
+LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE COST 100;
 
 CREATE FUNCTION to_ftsquery(text)
 RETURNS ftsquery
@@ -93,7 +93,7 @@ LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
 CREATE FUNCTION to_ftsdoc(regconfig, text)
 RETURNS ftsdoc
 AS 'MODULE_PATHNAME', 'to_ftsdoc_byid'
-LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
+LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE COST 100;
 
 -- Build an ftsdoc directly from an existing tsvector (no re-analysis of source
 -- text): the adoption on-ramp for a table that already materializes a tsvector
@@ -414,7 +414,7 @@ REVOKE ALL ON FUNCTION fts_anomalous_docs(regclass, int, int) FROM PUBLIC;
 CREATE FUNCTION to_ftsdoc(regconfig, text, "char")
 RETURNS ftsdoc
 AS 'MODULE_PATHNAME', 'to_ftsdoc_byid_weight'
-LANGUAGE C IMMUTABLE PARALLEL SAFE;
+LANGUAGE C IMMUTABLE PARALLEL SAFE COST 100;
 
 CREATE FUNCTION setftsweight(ftsdoc, "char")
 RETURNS ftsdoc

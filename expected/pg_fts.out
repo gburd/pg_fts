@@ -2951,15 +2951,13 @@ EXPLAIN (COSTS OFF) SELECT count(*) FROM cnt
 -- an extra qual disables the pushdown (falls back to Aggregate over a scan)
 EXPLAIN (COSTS OFF) SELECT count(*) FROM cnt
   WHERE to_ftsdoc('english',body) @@@ to_ftsquery('english','common') AND id > 5;
-                                          QUERY PLAN                                          
-----------------------------------------------------------------------------------------------
+                                       QUERY PLAN                                       
+----------------------------------------------------------------------------------------
  Aggregate
-   ->  Bitmap Heap Scan on cnt
-         Recheck Cond: (to_ftsdoc('english'::regconfig, body) @@@ '''common'''::ftsquery)
+   ->  Index Scan using cnt_bm25 on cnt
+         Index Cond: (to_ftsdoc('english'::regconfig, body) @@@ '''common'''::ftsquery)
          Filter: (id > 5)
-         ->  Bitmap Index Scan on cnt_bm25
-               Index Cond: (to_ftsdoc('english'::regconfig, body) @@@ '''common'''::ftsquery)
-(6 rows)
+(4 rows)
 
 RESET enable_seqscan;
 DROP TABLE cnt;

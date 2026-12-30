@@ -144,6 +144,7 @@ typedef BM25ScanOpaqueData *BM25ScanOpaque;
 /* last <=> distance returned by an ordering scan in this backend (see
  * fts_reuse_distance in pg_fts_customscan.c) */
 double		fts_current_distance_value = 0.0;
+bool		fts_current_distance_isnull = false;
 
 /*
  * IDF for index-side scoring: the SAME formula and clamping as the heap-side
@@ -2069,6 +2070,13 @@ bm25_rescan(IndexScanDesc scan, ScanKey scankey, int nscankeys,
 	 *  - NULL ORDER BY argument: every distance is NULL; the WHERE rows are
 	 *    returned with NULL distances, as GiST does.
 	 */
+	/* bm25_costestimate prices such a scan out; never answer it wrongly */
+	if (scan->numberOfOrderBys > 1)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("an fts index scan cannot order by more than one <=> expression"),
+				 errhint("Leave enable_seqscan, enable_bitmapscan or enable_sort on for this query.")));
+
 	so->queryValid = false;
 	so->keysRecheck = false;
 	so->orderNull = false;
@@ -2186,21 +2194,76 @@ cmp_scored_dist(const void *a, const void *b)
 	return ItemPointerCompare((ItemPointer) &x->tid, (ItemPointer) &y->tid);
 }
 
+/*
+ * Load what scoring `q` needs from the index: average length and one idf per
+ * term.  Allocates in the current context; the result points into q.  Repeats
+ * if a merge replaced the segments while their dictionaries were being read.
+ */
+static void
+bm25_rank_stats(Relation index, FtsQuery q, FtsRankStats *rs)
+{
+	BM25MetaPageData meta;
+	uint32		s;
+
+	rs->nterms = fts_query_terms(q, &rs->terms, &rs->lens);
+	for (;;)
+	{
+		CHECK_FOR_INTERRUPTS();
+		bm25_read_meta(index, &meta);
+		rs->idf = bm25_rank_idf(index, &meta, rs->terms, rs->lens, rs->nterms,
+								Max(meta.ndocs, 1.0));
+		if (bm25_read_meta_generation(index) == meta.generation)
+			break;
+		pfree(rs->idf);
+	}
+	rs->avgdl = meta.ndocs > 0 && meta.sumdoclen > 0 ? meta.sumdoclen / meta.ndocs : 1.0;	/* as fts_bm25_score */
+	rs->quantize = false;
+	for (s = 0; s < meta.nsegments; s++)
+		if (meta.segs[s].doclenstart != InvalidBlockNumber)
+			rs->quantize = true;
+}
+
+void
+bm25_rank_stats_oid(Oid indexoid, FtsQuery q, FtsRankStats *rs)
+{
+	Relation	index = index_open(indexoid, AccessShareLock);
+
+	bm25_rank_stats(index, q, rs);
+	index_close(index, AccessShareLock);
+}
+
+double
+bm25_rank_doc(const FtsRankStats *rs, FtsDoc doc)
+{
+	const double k1 = 1.2,
+				b = 0.75;
+	double		dl = rs->quantize
+		? (double) fts_byte_to_doclen(fts_doclen_to_byte(doc->doclen))
+		: (double) doc->doclen;
+	double		score = 0.0;
+	int			t;
+
+	for (t = 0; t < rs->nterms; t++)
+	{
+		FtsTermEntry *e = fts_doc_lookup(doc, rs->terms[t], rs->lens[t]);
+
+		if (e != NULL && rs->idf[t] > 0.0)
+		{
+			double		tf = (double) e->tf;
+
+			score += rs->idf[t] * (k1 + 1.0) * tf /
+				(tf + k1 * (1.0 - b) + k1 * b / rs->avgdl * dl);
+		}
+	}
+	return score;
+}
+
 static int
 bm25_order_split(Relation index, FtsQuery where, FtsQuery order, ScoredTid **out)
 {
 	TidSet		matches;
 	bool		recheck;
-	BM25MetaPageData meta;
-	const char **terms = NULL;
-	int		   *lens = NULL;
-	int			nterms = 0;
-	double	   *idf = NULL;
-	double		N,
-				avgdl,
-				k1 = 1.2,
-				b = 0.75;
-	bool		quantize = false;
+	FtsRankStats rs = {0};
 	Relation	heap;
 	IndexInfo  *indexInfo;
 	EState	   *estate;
@@ -2210,7 +2273,6 @@ bm25_order_split(Relation index, FtsQuery where, FtsQuery order, ScoredTid **out
 	Snapshot	snap = GetActiveSnapshot();
 	ScoredTid  *res;
 	int			i,
-				t,
 				n = 0;
 
 	*out = NULL;
@@ -2218,17 +2280,8 @@ bm25_order_split(Relation index, FtsQuery where, FtsQuery order, ScoredTid **out
 	if (matches.n == 0)
 		return 0;
 
-	bm25_read_meta(index, &meta);
-	N = meta.ndocs < 1.0 ? 1.0 : meta.ndocs;
-	avgdl = meta.ndocs > 0 && meta.sumdoclen > 0 ? meta.sumdoclen / meta.ndocs : 1.0;	/* as fts_bm25_score */
-	for (i = 0; i < (int) meta.nsegments; i++)
-		if (meta.segs[i].doclenstart != InvalidBlockNumber)
-			quantize = true;	/* v4: the index scores the quantized length */
 	if (order != NULL)
-	{
-		nterms = fts_query_terms(order, &terms, &lens);
-		idf = bm25_rank_idf(index, &meta, terms, lens, nterms, N);
-	}
+		bm25_rank_stats(index, order, &rs);
 
 	res = (ScoredTid *) FTS_ALLOC_MAYBE_HUGE((Size) matches.n * sizeof(ScoredTid));
 	heap = table_open(index->rd_index->indrelid, AccessShareLock);
@@ -2272,25 +2325,8 @@ bm25_order_split(Relation index, FtsQuery where, FtsQuery order, ScoredTid **out
 
 				if (!recheck || fts_doc_matches(doc, where))
 				{
-					double		score = 0.0;
-					double		dl = (double) doc->doclen;
-
-					if (quantize)
-						dl = (double) fts_byte_to_doclen(fts_doclen_to_byte(doc->doclen));
-					for (t = 0; t < nterms; t++)
-					{
-						FtsTermEntry *e = fts_doc_lookup(doc, terms[t], lens[t]);
-
-						if (e != NULL && idf[t] > 0.0)
-						{
-							double		tf = (double) e->tf;
-
-							score += idf[t] * (k1 + 1.0) * tf /
-								(tf + k1 * (1.0 - b) + k1 * b / avgdl * dl);
-						}
-					}
 					res[n].tid = tid;
-					res[n].score = 1.0 / (1.0 + score);
+					res[n].score = 1.0 / (1.0 + bm25_rank_doc(&rs, doc));
 					n++;
 				}
 			}
@@ -2462,6 +2498,7 @@ bm25_gettuple(IndexScanDesc scan, ScanDirection dir)
 		/* the planner may have replaced the target-list copy of this same
 		 * <=> expression with fts_current_distance(); see pg_fts_customscan.c */
 		fts_current_distance_value = dist.value;
+		fts_current_distance_isnull = dist.isnull;
 	}
 	so->ordpos++;
 	return true;

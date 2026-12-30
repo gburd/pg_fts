@@ -276,5 +276,20 @@ extern bool pg_fts_bestfirst;
 extern void bm25_maint_xact_reset(XactEvent event, void *arg);
 extern bool pg_fts_lazy_phrase;
 extern double fts_current_distance_value;	/* set by bm25_gettuple, read by fts_current_distance() */
+extern bool fts_current_distance_isnull;
+
+/* An index's statistics for one query, to score documents outside a scan. */
+typedef struct FtsRankStats
+{
+	double		avgdl;
+	bool		quantize;		/* score the quantized length, as the index does */
+	int			nterms;
+	const char **terms;			/* point into the query */
+	int		   *lens;
+	double	   *idf;
+} FtsRankStats;
+
+extern void bm25_rank_stats_oid(Oid indexoid, FtsQuery q, FtsRankStats *rs);
+extern double bm25_rank_doc(const FtsRankStats *rs, FtsDoc doc);
 
 #endif							/* PG_FTS_H */

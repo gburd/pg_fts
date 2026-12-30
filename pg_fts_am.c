@@ -8622,7 +8622,16 @@ bm25_costestimate(PlannerInfo *root, IndexPath *path, double loop_count,
 			ntuples * (cpu_index_tuple_cost + cpu_operator_cost) +
 			0.25 * costs.numIndexPages * costs.spc_random_page_cost;
 	}
-	else
+	if (list_length(path->indexorderbys) > 1)
+	{
+		/* The scan orders by one <=> only.  The planner offers two or more
+		 * anyway, so make sure a Sort always wins. */
+		*indexStartupCost = *indexTotalCost = 1.0e13;
+#if PG_VERSION_NUM >= 180000
+		path->path.disabled_nodes++;
+#endif
+	}
+	else if (path->indexorderbys == NIL)
 	{
 		/*
 		 * Plain @@@ scan: the generic estimate (selectivity from clause

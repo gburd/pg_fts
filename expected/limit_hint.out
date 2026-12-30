@@ -317,7 +317,7 @@ EXPLAIN (COSTS OFF) SELECT id FROM lhp WHERE d @@@ to_ftsquery('simple','rare')
 --------------------------------------------------------
  Limit
    ->  Merge Append
-         Sort Key: ((lhp.d <=> '''rare'''::ftsquery))
+         Sort Key: (fts_current_distance())
          ->  Index Scan using lhp1_d_idx on lhp1 lhp_1
                Index Cond: (d @@@ '''rare'''::ftsquery)
                Order By: (d <=> '''rare'''::ftsquery)

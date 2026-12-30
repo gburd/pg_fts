@@ -21,14 +21,12 @@ SET enable_seqscan = off;
 SET enable_bitmapscan = on;
 SET enable_indexscan = on;
 EXPLAIN (COSTS OFF) SELECT count(*) FROM (SELECT id FROM ss WHERE to_ftsdoc(body) @@@ to_ftsquery('quick & fox')) q;
-                                    QUERY PLAN                                     
------------------------------------------------------------------------------------
+                                 QUERY PLAN                                  
+-----------------------------------------------------------------------------
  Aggregate
-   ->  Bitmap Heap Scan on ss
-         Recheck Cond: (to_ftsdoc(body) @@@ '(''quick'' & ''fox'')'::ftsquery)
-         ->  Bitmap Index Scan on ss_fts
-               Index Cond: (to_ftsdoc(body) @@@ '(''quick'' & ''fox'')'::ftsquery)
-(5 rows)
+   ->  Index Scan using ss_fts on ss
+         Index Cond: (to_ftsdoc(body) @@@ '(''quick'' & ''fox'')'::ftsquery)
+(3 rows)
 
 SELECT count(*) FROM (SELECT id FROM ss WHERE to_ftsdoc(body) @@@ to_ftsquery('quick & fox')) q;
  count 
@@ -221,11 +219,11 @@ SELECT pg_stat_reset();
 (1 row)
 
 EXPLAIN (COSTS OFF) SELECT id FROM ss ORDER BY to_ftsdoc(body) <=> to_ftsquery('quick fox') LIMIT 5;
-                                 QUERY PLAN                                  
------------------------------------------------------------------------------
+                                                   QUERY PLAN                                                    
+-----------------------------------------------------------------------------------------------------------------
  Limit
    ->  Sort
-         Sort Key: ((to_ftsdoc(body) <=> '(''quick'' & ''fox'')'::ftsquery))
+         Sort Key: (public.fts_distance(to_ftsdoc(body), '(''quick'' & ''fox'')'::ftsquery, 'ss_fts'::regclass))
          ->  Seq Scan on ss
 (4 rows)
 
