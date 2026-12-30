@@ -376,6 +376,12 @@ fts_doc_parse_canonical(const char *in)
 		{
 			uint32		k;
 
+			/* an earlier term without positions would be read past the array */
+			if (!has_pos && nterms > 0)
+				ereport(ERROR,
+						(errcode(ERRCODE_INVALID_TEXT_REPRESENTATION),
+						 errmsg("malformed ftsdoc literal"),
+						 errdetail("positions must be given for every term or none.")));
 			has_pos = true;
 			p++;
 			for (k = 0; k < tf; k++)
