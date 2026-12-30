@@ -560,6 +560,7 @@ static void bm25_add_segment_with_room(Relation index, const BM25SegMeta *seg,
 									   BM25PendingClear *pc);
 static void bm25_free_page(Relation index, BlockNumber blk);
 static bool bm25_page_recyclable(Relation index, Page page);
+static bool bm25_page_is_free(Page page);
 
 /*
  * Memory budget for the in-memory build state before it is flushed to a
@@ -1487,11 +1488,13 @@ bm25_new_buffer(Relation index)
 		{
 			if (!bm25_page_recyclable(index, BufferGetPage(buffer)))
 			{
-				/* a scan may still reference this just-freed page; leave it in
-				 * the FSM for a later allocation once its horizon passes */
-				LockBuffer(buffer, BUFFER_LOCK_UNLOCK);
-				ReleaseBuffer(buffer);
-				RecordFreeIndexPage(index, blk);
+				/* a scan may still reference this just-freed page: leave it in
+				 * the FSM for a later allocation once its horizon passes.  A
+				 * live page (an inserter took it after the list was gathered,
+				 * or the FSM is stale after a crash) must leave the FSM. */
+				if (!bm25_page_is_free(BufferGetPage(buffer)))
+					RecordUsedIndexPage(index, blk);
+				UnlockReleaseBuffer(buffer);
 				continue;
 			}
 			RecordUsedIndexPage(index, blk);
@@ -1514,13 +1517,19 @@ bm25_new_buffer(Relation index)
 		{
 			if (!bm25_page_recyclable(index, BufferGetPage(buffer)))
 			{
+				/* a live page that the FSM listed (stale after a crash):
+				 * GetFreeIndexPage has just taken it off, so leave it off */
+				if (!bm25_page_is_free(BufferGetPage(buffer)))
+				{
+					UnlockReleaseBuffer(buffer);
+					continue;
+				}
 				/* not yet safe to reuse (a concurrent scan could still be
-				 * reading it); re-record so it is handed out later, and try the
-				 * next free page.  Terminates: extension is the backstop when no
-				 * currently-recyclable free page exists. */
-				LockBuffer(buffer, BUFFER_LOCK_UNLOCK);
-				ReleaseBuffer(buffer);
+				 * reading it): re-record it for later, and extend.  Under the
+				 * page lock, or a merge could take the page in between and it
+				 * would be live and listed as free. */
 				RecordFreeIndexPage(index, blk);
+				UnlockReleaseBuffer(buffer);
 				break;
 			}
 			return buffer;		/* got it */
@@ -5019,6 +5028,18 @@ bm25_free_page(Relation index, BlockNumber blk)
 }
 
 /*
+ * Is this page free, whatever its horizon?  The page itself is the authority:
+ * the FSM is a hint that is not WAL-logged, so after a crash or on a promoted
+ * standby it can list live pages as free and miss freed ones.  `page` must be
+ * pinned + locked.
+ */
+static bool
+bm25_page_is_free(Page page)
+{
+	return PageIsNew(page) || (BM25PageGetOpaque(page)->flags & BM25_FREED) != 0;
+}
+
+/*
  * May a page fetched from the free list be reused now?  True if it was not
  * gated by this mechanism (old-format free page, or a brand-new page), or if
  * its free-XID stamp is old enough that no in-progress scan can still hold a
@@ -5060,11 +5081,10 @@ bm25_page_recyclable(Relation index, Page page)
 	 * self-deadlock on its buffer lock at row 1,184 of a 5,000-row churn round.
 	 *
 	 * Cost of the stricter rule: a page freed by a build older than the FREED
-	 * flag is no longer reusable via the free list.  It is still reclaimed by
-	 * bm25_truncate_free_tail when it sits in the tail, which is where old
-	 * frees accumulate.  Safety over that corner.
+	 * flag looks live, so it is neither reused nor truncated until a REINDEX.
+	 * Safety over that corner.
 	 */
-	if (!(op->flags & BM25_FREED))
+	if (!bm25_page_is_free(page))
 		return false;
 
 	if ((bm25_alloc.lowfree != NULL || bm25_alloc.extend_only) &&
@@ -6097,21 +6117,46 @@ bm25_truncate_lock(Relation index, bool *took)
 	return true;
 }
 
-/* The start of the contiguous run of free blocks at the end of the file
- * (nblocks if there is none).  Reads the FSM only; cancel-safe. */
+/*
+ * The start of the contiguous run of free blocks at the end of the file
+ * (nblocks if there is none), looking no further down than `floor`.  Reads the
+ * pages, not the FSM: truncating on the FSM's word cut live pages off after a
+ * crash (see bm25_page_is_free).  With `yield`, stops early when another session
+ * waits for our lock; what was read so far is still a free tail.
+ */
 static BlockNumber
-bm25_free_tail_start(Relation index, BlockNumber nblocks, BlockNumber floor)
+bm25_free_tail_start(Relation index, BlockNumber nblocks, BlockNumber floor,
+					 bool yield)
 {
 	BlockNumber truncpoint = nblocks;
-	BlockNumber blk;
+	BlockNumber prefetched = nblocks;
 
-	for (blk = nblocks; blk > floor; blk--)
+	while (truncpoint > floor)
 	{
+		BlockNumber blk = truncpoint - 1;
+		Buffer		buf;
+		bool		isfree;
+
 		CHECK_FOR_INTERRUPTS();
-		if (GetRecordedFreeSpace(index, blk - 1) >= BLCKSZ / 2)
-			truncpoint = blk - 1;	/* free -> part of the truncatable tail */
-		else
-			break;				/* first live block from the end; stop */
+		/* reading backwards defeats the kernel's read-ahead: ask for each
+		 * aligned run of 32 blocks in ascending order, as heap VACUUM does */
+		if (blk < prefetched)
+		{
+			BlockNumber p;
+
+			if (yield && LockHasWaitersRelation(index, AccessExclusiveLock))
+				break;
+			prefetched = Max(blk & ~((BlockNumber) 31), floor);
+			for (p = prefetched; p < blk; p++)
+				PrefetchBuffer(index, MAIN_FORKNUM, p);
+		}
+		buf = bm25_readbuf(index, blk);
+		LockBuffer(buf, BUFFER_LOCK_SHARE);
+		isfree = bm25_page_is_free(BufferGetPage(buf));
+		UnlockReleaseBuffer(buf);
+		if (!isfree)
+			break;
+		truncpoint = blk;
 	}
 	return truncpoint;
 }
@@ -6126,14 +6171,16 @@ bm25_truncate_free_tail_to(Relation index, BlockNumber floor)
 	BlockNumber truncpoint;
 	bool		took;
 
-	/* unlocked look first: most calls find no free tail and take no lock */
-	if (bm25_free_tail_start(index, nblocks, floor) >= nblocks)
+	/* unlocked look at the last block first: most calls find it live and take
+	 * no lock */
+	if (nblocks <= floor ||
+		bm25_free_tail_start(index, nblocks, nblocks - 1, false) >= nblocks)
 		return nblocks;
 	if (!bm25_truncate_lock(index, &took))
 		return nblocks;
-	/* recompute under the lock: the file and the FSM may have moved */
+	/* the file may have grown, and the tail been reused, before the lock */
 	nblocks = RelationGetNumberOfBlocks(index);
-	truncpoint = bm25_free_tail_start(index, nblocks, floor);
+	truncpoint = bm25_free_tail_start(index, nblocks, floor, took);
 	if (truncpoint < nblocks)
 	{
 		FreeSpaceMapVacuumRange(index, truncpoint, nblocks);
