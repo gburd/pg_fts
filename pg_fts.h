@@ -200,7 +200,24 @@ extern FtsDoc fts_doc_build(uint32 nterms, char **terms, const int *lens,
 							const uint32 *tfs, bool has_pos,
 							const uint32 *positions, uint64 doclen,
 							const char *errctx);
-extern char *fts_normalize_term(Oid cfgId, const char *term, int len, int *outlen);
+/* One lexeme a text search configuration makes of a query word. */
+typedef struct FtsLexeme
+{
+	char	   *term;
+	int			len;
+	uint32		pos;			/* 1-based position within the word */
+	uint16		variant;		/* lexemes at one position: alternatives differ */
+} FtsLexeme;
+
+typedef struct FtsLexemes
+{
+	FtsLexeme  *lex;
+	int			n;
+	uint32		npos;			/* positions the word takes, stopwords included */
+} FtsLexemes;
+
+extern FtsLexemes fts_normalize_term(Oid cfgId, const char *term, int len);
+extern char *fts_dict_fold(const char *term, int len, int *outlen);
 
 /* pg_fts_query.c -- parse query text into an ftsquery */
 extern FtsQuery fts_parse_query(const char *str, int len);

@@ -2435,7 +2435,7 @@ SELECT '(dog OR canine) w/10 bite'::ftsquery::text::ftsquery::text = '(dog OR ca
 SELECT $$'and' p/5 'or'$$::ftsquery::text AS literal_keywords;
 SELECT to_ftsquery('"w/5 dog"')::text::ftsquery::text = to_ftsquery('"w/5 dog"')::text AS proximity_word_in_phrase;
 SELECT to_ftsquery('NEAR(w/5 dog, 10)')::text::ftsquery::text = to_ftsquery('NEAR(w/5 dog, 10)')::text AS proximity_word_in_near;
-SELECT to_ftsquery('w/5a')::text = to_ftsquery($$'w/5a'$$)::text AS proximity_prefix_word;
+SELECT to_ftsquery('simple', 'w/5a')::text = to_ftsquery('simple', $$'w/5a'$$)::text AS proximity_prefix_word;
 SELECT to_ftsquery('O''Brien')::text = to_ftsquery('O Brien')::text AS apostrophe_word;
 SELECT to_ftsquery('"attorney''s fees"')::text = to_ftsquery('"attorney s fees"')::text AS apostrophe_phrase;
 -- empty input -> empty query

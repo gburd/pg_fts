@@ -94,6 +94,14 @@ tokenize_and_mark(const char *src, int len, FtsQuery q,
 		folded = fold_token(src + tokstart, toklen, &foldedlen);
 		matched = query_has_term(q, folded, foldedlen);
 		pfree(folded);
+		if (!matched)
+		{
+			/* a query made with a configuration has its dictionaries' folding,
+			 * which differs for non-ASCII letters in a C-locale database */
+			folded = fts_dict_fold(src + tokstart, toklen, &foldedlen);
+			matched = query_has_term(q, folded, foldedlen);
+			pfree(folded);
+		}
 
 		sink(ctx, src, tokstart, i, matched);
 	}

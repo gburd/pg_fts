@@ -13,9 +13,12 @@
  *	  unary   := ('!' | 'NOT' | '-') unary | primary
  *
  *	  '-' is negation only in PREFIX position; between two word characters it is part
- *	  of the term ('pkg-config'), as are '.' and '/'.  See is_term_infix_byte.
+ *	  of the word ('pkg-config'), as are '.' and '/'.  See is_term_infix_byte.
  *	  primary := '(' expr ')' | term
- *	  term    := run of token bytes (folded like the analyzer)
+ *	  term    := run of token bytes, or a quoted 'literal'
+ *
+ * A word can stand for several stored terms, or none.  Once the query is parsed,
+ * expand_words() replaces each word with what the document analyzer makes of it.
  *
  * The parser emits a postfix (RPN) item list, the same shape tsquery uses, so
  * evaluation is a simple stack machine.  Supported: AND, OR, NOT, parenthesised
@@ -49,8 +52,10 @@ typedef struct ParsedItem
 	uint8		op;				/* FtsQueryOp when type == FTS_QI_OPR */
 	uint16		flags;			/* FTS_QF_* for VAL items */
 	uint32		distance;		/* FTS_OP_PHRASE gap */
-	char	   *term;			/* palloc'd folded term when type == FTS_QI_VAL */
+	char	   *term;			/* palloc'd term text when type == FTS_QI_VAL */
 	int			termlen;
+	bool		quoted;			/* written as a quoted 'literal' */
+	bool		spans;			/* inside an operand of a proximity operator */
 } ParsedItem;
 
 /* Token kinds returned by the lexer. */
@@ -72,7 +77,7 @@ typedef enum
 typedef struct Token
 {
 	TokKind		kind;
-	char	   *term;			/* folded term text for TOK_TERM */
+	char	   *term;			/* term text for TOK_TERM (see lex_text) */
 	int			termlen;
 	bool		prefix;			/* TOK_TERM followed by '*' */
 	int			fuzzy_k;		/* TOK_TERM followed by ~k (0 = not fuzzy) */
@@ -80,6 +85,7 @@ typedef struct Token
 	uint32		weightmask;		/* TOK_TERM followed by :ABCD -> label mask (0 = none) */
 	uint32		distance;		/* TOK_PROX distance */
 	uint8		op;				/* TOK_PROX operator */
+	bool		quoted;			/* TOK_TERM was a quoted 'literal' */
 } Token;
 
 #define FTS_MAX_PROX_DISTANCE UINT32_MAX
@@ -89,11 +95,13 @@ typedef struct ParseState
 	const char *buf;
 	int			len;
 	int			pos;
+	Oid			cfgId;			/* text search configuration, or InvalidOid */
 	ParsedItem *items;
 	int			nitems;
 	int			maxitems;
 	bool		error;
 	bool		no_literal;		/* no later ' can open a quoted term */
+	int			no_address;		/* no address starts before this offset */
 	bool		have_peeked;	/* is peeked valid? */
 	Token		peeked;			/* one-token lookahead cache */
 } ParseState;
@@ -130,7 +138,10 @@ parse_distance(const char *s, int len, uint32 *distance)
  *   'a-b' 'a' 'b' 'c/d' 'e.f' 'g' 'h' 'i' 'j'
  * -- so '-', '/' and '.' are kept inside a token (PostgreSQL classifies them
  * asciihword / file / file) while '_' and '+' SPLIT.  The query lexer has to agree
- * with that or a token the user typed can never match the token we stored.
+ * with that or a token the user typed can never match the token we stored.  The
+ * built-in analyzer does split there, so without a configuration expand_words()
+ * splits the word again; lexing it whole keeps its '-' and '/' from being read as
+ * operators, and its parts from being read as keywords.
  *
  * A trailing separator is deliberately not included by this rule, because it is not
  * between two word characters: `c++` and `notepad++` lex to 'c' / 'notepad', which is
@@ -178,7 +189,67 @@ emit_dist(ParseState *st, uint8 type, uint8 op, char *term, int termlen,
 	st->items[st->nitems].distance = distance;
 	st->items[st->nitems].term = term;
 	st->items[st->nitems].termlen = termlen;
+	st->items[st->nitems].quoted = false;
+	st->items[st->nitems].spans = false;
 	st->nitems++;
+}
+
+/*
+ * The text of a term.  The built-in analyzer's folding is applied here.  With a
+ * configuration the text is kept as written: its dictionaries do the folding, and
+ * must see what they see in a document.
+ */
+static char *
+lex_text(ParseState *st, const char *src, int len, int *outlen)
+{
+	if (!OidIsValid(st->cfgId))
+		return fold_token(src, len, outlen);
+	*outlen = len;
+	return pnstrdup(src, len);
+}
+
+/*
+ * Length of the address (user@example.com or scheme://host/path) at st->pos, or 0
+ * if there is none.  A text search configuration can store one as a single term,
+ * so expand_words() has to see it whole.
+ */
+static int
+address_len(ParseState *st)
+{
+	const char *s = st->buf;
+	int			p = st->pos;
+	bool		found = false;
+	bool		scheme = false;
+
+	if (p < st->no_address)
+		return 0;
+	while (p < st->len)
+	{
+		if (is_token_byte((unsigned char) s[p]))
+			p++;
+		else if ((is_term_infix_byte((unsigned char) s[p]) || s[p] == '@') &&
+				 p + 1 < st->len && is_token_byte((unsigned char) s[p + 1]))
+			found |= (s[p++] == '@');
+		else if (p + 3 < st->len && memcmp(s + p, "://", 3) == 0 &&
+				 is_token_byte((unsigned char) s[p + 3]))
+		{
+			found = scheme = true;
+			p += 3;
+		}
+		else
+			break;
+	}
+	if (scheme && p < st->len && s[p] == '/' &&
+		(p + 1 == st->len || s[p + 1] == ' ' || s[p + 1] == ')'))
+		p++;
+	/* a prefix or fuzzy term is matched as written, so leave it in parts */
+	if (p < st->len && (s[p] == '*' || s[p] == '~' ||
+						(s[p] == ':' && p + 1 < st->len && s[p + 1] == '*')))
+	{
+		st->no_address = p;
+		return 0;
+	}
+	return found ? p - st->pos : 0;
 }
 
 /* Suffixes are valid on both bare terms and quoted output terms. */
@@ -407,7 +478,8 @@ lex_raw(ParseState *st)
 						return tok;
 					}
 					tok.kind = TOK_TERM;
-					tok.term = fold_token(literal, n, &tok.termlen);
+					tok.term = lex_text(st, literal, n, &tok.termlen);
+					tok.quoted = true;
 					lex_term_suffix(st, &tok);
 					return tok;
 				}
@@ -451,11 +523,18 @@ lex_raw(ParseState *st)
 	/*
 	 * A term: a run of token bytes, which may contain '-', '.' or '/' provided each
 	 * one is flanked by token bytes (see is_term_infix_byte).  That keeps
-	 * 'pkg-config', 'foo/bar' and 'python3.14' whole, exactly as the document
-	 * analyzer stores them, while a trailing or leading separator still terminates
-	 * the term.
+	 * 'pkg-config', 'foo/bar' and 'python3.14' whole, while a trailing or leading
+	 * separator still terminates the term.
 	 */
 	start = st->pos;
+	if (OidIsValid(st->cfgId) && (flen = address_len(st)) > 0)
+	{
+		st->pos += flen;
+		tok.kind = TOK_TERM;
+		tok.term = lex_text(st, st->buf + start, flen, &tok.termlen);
+		lex_term_suffix(st, &tok);
+		return tok;
+	}
 	while (st->pos < st->len)
 	{
 		unsigned char ch = (unsigned char) st->buf[st->pos];
@@ -475,8 +554,9 @@ lex_raw(ParseState *st)
 	}
 	flen = st->pos - start;
 
-	/* fold identically to the document analyzer; folded length may differ from
-	 * the raw run under Unicode lowercasing, so keyword checks use flen after. */
+	/* fold for the keyword checks; the folded length may differ from the raw run
+	 * under Unicode lowercasing, so they use flen after */
+	tok.term = lex_text(st, st->buf + start, flen, &tok.termlen);
 	folded = fold_token(st->buf + start, flen, &flen);
 	if (flen >= 3 && (folded[0] == 'w' || folded[0] == 'p') &&
 		folded[1] == '/' && folded[2] >= '0' && folded[2] <= '9')
@@ -495,8 +575,6 @@ lex_raw(ParseState *st)
 		}
 	}
 	tok.kind = TOK_TERM;
-	tok.term = folded;
-	tok.termlen = flen;
 	lex_term_suffix(st, &tok);
 	if (tok.prefix || tok.fuzzy_k > 0 || tok.weightmask != 0)
 		return tok;
@@ -605,6 +683,7 @@ emit_term(ParseState *st, const Token *tok)
 		distance = tok->weightmask;
 	}
 	emit_dist(st, FTS_QI_VAL, 0, tok->term, tok->termlen, flags, distance);
+	st->items[st->nitems - 1].quoted = tok->quoted;
 }
 
 /* primary := '(' expr ')' | '"' term+ '"' | term */
@@ -653,6 +732,7 @@ parse_primary(ParseState *st)
 			emit_term(st, &p);
 			if (st->error)
 				return;
+			st->items[st->nitems - 1].spans = true;
 			if (nterms > 0)
 				emit_dist(st, FTS_QI_OPR, FTS_OP_EXACT, NULL, 0, 0, 1);
 			nterms++;
@@ -693,6 +773,7 @@ parse_primary(ParseState *st)
 			emit_term(st, &p);
 			if (st->error)
 				return;
+			st->items[st->nitems - 1].spans = true;
 			nterms++;
 		}
 		/* optional ", k" (k defaults to 10 like FTS5 when omitted) */
@@ -778,6 +859,7 @@ parse_proximity(ParseState *st)
 		/* OR and proximity retain matching spans; AND/NOT do not. */
 		for (i = start; i < st->nitems; i++)
 		{
+			st->items[i].spans = true;
 			if (st->items[i].type != FTS_QI_OPR)
 				continue;
 			if (st->items[i].op == FTS_OP_AND ||
@@ -840,15 +922,17 @@ parse_or(ParseState *st)
 }
 
 /*
- * Stopword-aware query normalization.
+ * Word expansion.
  *
- * to_ftsdoc() drops configuration stopwords from the document, so a query term
- * that is a stopword can never match a stored lexeme.  Standard PostgreSQL FTS
- * drops stopwords from BOTH sides (to_tsquery('english','the & x') -> 'x'), so
- * a stopword conjunct must be ELIDED from the query, not left as an
- * unsatisfiable term (which silently zeroes an AND).  We do that here by
- * building a small tree from the parsed RPN, marking each plain term that
- * normalizes away (fts_normalize_term returns NULL) as empty, and simplifying:
+ * A word of the query stands for the terms the document analyzer makes of it:
+ * one, several ('pkg-config' is stored as 'pkg-config', 'pkg' and 'config'), or
+ * none (a stopword).  As in to_tsquery(), terms at different positions are all
+ * required and so are the terms of one variant of a word, while variants of the
+ * same word are alternatives.  An operand of a proximity operator needs spans, so
+ * there the terms become exact steps with the distances the document has.
+ *
+ * A word without terms can never match, so it must be ELIDED, not left as an
+ * unsatisfiable term (which would silently zero an AND):
  *
  *   X & empty -> X      empty & X -> X       (AND drops the stopword side)
  *   X | empty -> X      empty | X -> X       (OR likewise; matches to_tsquery)
@@ -862,136 +946,338 @@ parse_or(ParseState *st)
  *
  * A query that reduces entirely to empty yields a 0-item ftsquery, which
  * matches nothing -- consistent with to_tsquery('english','the') = '' @@ ... .
- * Prefix/fuzzy/regex terms are never stopwords (matched literally), so they are
- * never marked empty.
+ *
+ * The rewrite runs over the postfix list with a stack of operands, not over a
+ * tree, because a long query is thousands of levels deep.
  */
-typedef struct QNode
+
+/* What one word expands to; whole and parts differ only for an address. */
+typedef struct Expansion
 {
-	bool		empty;			/* subtree elided (all-stopword) */
-	int			item;			/* index into items[] for a VAL leaf, else -1 */
-	uint8		op;				/* FTS_OP_* for an internal node */
-	uint32		distance;		/* phrase gap */
-	struct QNode *left;
-	struct QNode *right;		/* NULL for NOT (unary, uses left) */
-} QNode;
+	bool		used;			/* false: the item stays a single term */
+	FtsLexemes	whole;
+	FtsLexemes	parts;
+} Expansion;
 
-/* Pop the RPN in items[0..n) into a tree.  *pos walks from the end. */
-static QNode *
-qnode_build(ParsedItem *items, int *pos)
+/* An operand of the rewritten query: a run of its postfix items. */
+typedef struct Operand
 {
-	QNode	   *n;
+	bool		empty;			/* elided, has no items */
+	int			start;			/* first item */
+	int			first;			/* a chain of exact steps: end of its first step;
+								 * anything else: -1 */
+	uint64		leftgap;		/* stopword positions removed before it */
+	uint64		rightgap;		/* and after it */
+} Operand;
 
-	check_stack_depth();
-	if (*pos < 0)
-		return NULL;
-	n = (QNode *) palloc0(sizeof(QNode));
-	n->item = -1;
-	if (items[*pos].type == FTS_QI_VAL)
-	{
-		n->item = *pos;
-		(*pos)--;
-		return n;
-	}
-	n->op = items[*pos].op;
-	n->distance = items[*pos].distance;
-	(*pos)--;
-	if (n->op == FTS_OP_NOT)
-		n->left = qnode_build(items, pos);		/* unary */
-	else
-	{
-		n->right = qnode_build(items, pos);		/* RPN top is the right operand */
-		n->left = qnode_build(items, pos);
-	}
-	return n;
-}
-
-/* Simplify a tree in place, folding away empty (stopword) subtrees. */
-static QNode *
-qnode_simplify(QNode *n, uint64 *leftgap, uint64 *rightgap)
-{
-	uint64		ll,
-				lr,
-				rl,
-				rr;
-
-	check_stack_depth();
-	*leftgap = *rightgap = 0;
-	if (n == NULL)
-		return NULL;
-	if (n->item >= 0)
-		return n;					/* leaf: emptiness marked by the caller */
-	n->left = qnode_simplify(n->left, &ll, &lr);
-	n->right = qnode_simplify(n->right, &rl, &rr);
-	if (n->op == FTS_OP_NOT)
-	{
-		if (n->left == NULL || n->left->empty)
-			n->empty = true;
-		*leftgap = ll;
-		*rightgap = lr;
-		return n;
-	}
-	{
-		bool		le = (n->left == NULL || n->left->empty);
-		bool		re = (n->right == NULL || n->right->empty);
-		bool		exact = (n->op == FTS_OP_EXACT);
-
-		if (le && re)
-		{
-			n->empty = true;
-			*leftgap = *rightgap = exact ? ll + n->distance + rl : Max(ll, rl);
-			return n;
-		}
-		if (le)
-		{
-			*leftgap = exact ? ll + n->distance + rl : rl;
-			*rightgap = rr;
-			return n->right;
-		}
-		if (re)
-		{
-			*leftgap = ll;
-			*rightgap = exact ? lr + n->distance + rr : lr;
-			return n->left;
-		}
-		if (exact)
-		{
-			uint64		distance = n->distance + lr + rl;
-
-			if (distance > FTS_MAX_PROX_DISTANCE)
-				ereport(ERROR,
-						(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
-						 errmsg("ftsquery phrase distance exceeds %u", FTS_MAX_PROX_DISTANCE)));
-			n->distance = (uint32) distance;
-			*leftgap = ll;
-			*rightgap = rr;
-		}
-		return n;
-	}
-}
-
-/* Flatten a simplified tree back into RPN in out[]; advances *k. */
+/* Append the terms of a word, which share src's modifiers. */
 static void
-qnode_flatten(QNode *n, ParsedItem *src, ParsedItem *out, int *k)
+emit_lexemes(ParseState *out, const ParsedItem *src, const FtsLexemes *lx, Operand *o)
 {
-	check_stack_depth();
-	if (n == NULL || n->empty)
-		return;
-	if (n->item >= 0)
+	uint8		all = src->spans ? FTS_OP_EXACT : FTS_OP_AND;
+	uint32		lastpos = 0;
+	int			i = 0;
+
+	while (i < lx->n)
 	{
-		out[*k] = src[n->item];
-		(*k)++;
+		uint32		pos = lx->lex[i].pos;
+		int			nvariants = 0;
+
+		while (i < lx->n && lx->lex[i].pos == pos)
+		{
+			uint16		variant = lx->lex[i].variant;
+			int			nterms = 0;
+
+			for (; i < lx->n && lx->lex[i].pos == pos &&
+				 lx->lex[i].variant == variant; i++)
+			{
+				/* only the end of a word can be cut short */
+				emit_dist(out, FTS_QI_VAL, 0, lx->lex[i].term, lx->lex[i].len,
+						  i < lx->n - 1 ? src->flags & ~FTS_QF_PREFIX : src->flags,
+						  src->distance);
+				if (nterms++ > 0)
+					emit(out, FTS_QI_OPR, all, NULL, 0, 0);	/* EXACT: same position */
+			}
+			if (nvariants++ > 0)
+				emit(out, FTS_QI_OPR, FTS_OP_OR, NULL, 0, 0);
+		}
+		if (lastpos == 0)
+			o->first = (src->spans && i < lx->n) ? out->nitems : -1;
+		else
+			emit_dist(out, FTS_QI_OPR, all, NULL, 0, 0, src->spans ? pos - lastpos : 0);
+		lastpos = pos;
+	}
+	o->leftgap = lx->lex[0].pos - 1;
+	o->rightgap = lx->npos - lastpos;
+}
+
+/*
+ * Does a document that has all the terms in `parts` always have those in `whole`
+ * too?  At the same positions, if that matters.
+ */
+static bool
+lexemes_cover(const FtsLexemes *parts, const FtsLexemes *whole, bool positions)
+{
+	int			i,
+				j;
+
+	if (positions && parts->n != whole->n)
+		return false;
+	for (i = 0; i < whole->n; i++)
+	{
+		const FtsLexeme *w = &whole->lex[i];
+
+		for (j = 0; j < parts->n; j++)
+			if (parts->lex[j].len == w->len &&
+				(!positions || parts->lex[j].pos == w->pos) &&
+				memcmp(parts->lex[j].term, w->term, w->len) == 0)
+				break;
+		if (j == parts->n)
+			return false;
+	}
+	return true;
+}
+
+/* Append what a word expands to. */
+static void
+emit_expansion(ParseState *out, const ParsedItem *src, const Expansion *e, Operand *o)
+{
+	bool		parts = e->parts.n > 0 &&
+		!lexemes_cover(&e->parts, &e->whole, src->spans);
+
+	if (parts)
+		emit_lexemes(out, src, &e->parts, o);
+	if (e->whole.n > 0)
+		emit_lexemes(out, src, &e->whole, o);
+	if (parts && e->whole.n > 0)
+	{
+		/* an address also matches a document that has its parts as words */
+		emit(out, FTS_QI_OPR, FTS_OP_OR, NULL, 0, 0);
+		o->first = -1;
+		o->leftgap = o->rightgap = 0;
+	}
+	if (out->nitems == o->start)
+	{
+		o->empty = true;
+		o->leftgap = o->rightgap = Max(e->whole.npos, 1) - 1;
+	}
+}
+
+/* Join operands a and b, the last two in out, with a binary operator. */
+static void
+join_operands(ParseState *out, const ParsedItem *op, Operand *a, const Operand *b)
+{
+	bool		exact = (op->op == FTS_OP_EXACT);
+	uint64		distance;
+
+	if (a->empty && b->empty)
+	{
+		a->leftgap = exact ? a->leftgap + op->distance + b->leftgap :
+			Max(a->leftgap, b->leftgap);
+		a->rightgap = a->leftgap;
 		return;
 	}
-	qnode_flatten(n->left, src, out, k);
-	if (n->op != FTS_OP_NOT)
-		qnode_flatten(n->right, src, out, k);
-	out[*k].type = FTS_QI_OPR;
-	out[*k].op = n->op;
-	out[*k].flags = 0;
-	out[*k].distance = n->distance;
-	out[*k].term = NULL;
-	out[*k].termlen = 0;
-	(*k)++;
+	if (a->empty)
+	{
+		uint64		before = exact ? a->leftgap + op->distance : 0;
+
+		*a = *b;
+		a->leftgap += before;
+		return;
+	}
+	if (b->empty)
+	{
+		if (exact)
+			a->rightgap += op->distance + b->rightgap;
+		return;
+	}
+
+	if (!exact)
+	{
+		emit_dist(out, FTS_QI_OPR, op->op, NULL, 0, 0, op->distance);
+		a->first = -1;
+		a->leftgap = a->rightgap = 0;
+		return;
+	}
+	distance = op->distance + a->rightgap + b->leftgap;
+	if (distance > FTS_MAX_PROX_DISTANCE)
+		ereport(ERROR,
+				(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+				 errmsg("ftsquery phrase distance exceeds %u", FTS_MAX_PROX_DISTANCE)));
+	emit_dist(out, FTS_QI_OPR, FTS_OP_EXACT, NULL, 0, 0, (uint32) distance);
+	if (b->first >= 0)
+	{
+		/*
+		 * Write a <d> (b <e> c) as (a <d> b) <e> c.  It means the same, since an
+		 * exact distance runs from the end of the left match to the start of the
+		 * right one, and the index's fast phrase evaluators take only
+		 * left-deep chains.
+		 */
+		ParsedItem	last = out->items[out->nitems - 1];
+
+		memmove(&out->items[b->first + 1], &out->items[b->first],
+				(out->nitems - 1 - b->first) * sizeof(ParsedItem));
+		out->items[b->first] = last;
+	}
+	if (a->first < 0)
+		a->first = b->start;
+	a->rightgap = b->rightgap;
+}
+
+/* Rewrite the parsed query with every word replaced by its terms. */
+static void
+rewrite_query(ParseState *st, const Expansion *exp)
+{
+	ParseState	out = *st;
+	Operand    *stack = (Operand *) palloc(sizeof(Operand) * st->nitems);
+	int			top = 0;
+	int			i;
+
+	out.items = NULL;
+	out.nitems = out.maxitems = 0;
+	for (i = 0; i < st->nitems; i++)
+	{
+		const ParsedItem *it = &st->items[i];
+
+		CHECK_FOR_INTERRUPTS();
+		if (it->type == FTS_QI_VAL)
+		{
+			Operand    *o = &stack[top++];
+
+			*o = (Operand) {.start = out.nitems, .first = -1};
+			if (exp[i].used)
+				emit_expansion(&out, it, &exp[i], o);
+			else
+				emit_dist(&out, it->type, 0, it->term, it->termlen, it->flags,
+						  it->distance);
+		}
+		else if (it->op == FTS_OP_NOT)
+		{
+			if (!stack[top - 1].empty)
+				emit(&out, FTS_QI_OPR, FTS_OP_NOT, NULL, 0, 0);
+			stack[top - 1].first = -1;
+		}
+		else
+		{
+			top--;
+			join_operands(&out, it, &stack[top - 1], &stack[top]);
+		}
+	}
+	pfree(stack);
+	st->items = out.items;
+	st->nitems = out.nitems;
+}
+
+/* Append `more`, which follows `lx` in the text. */
+static void
+lexemes_append(FtsLexemes *lx, const FtsLexemes *more)
+{
+	int			i;
+
+	if (more->n > 0)
+	{
+		Size		sz = (lx->n + more->n) * sizeof(FtsLexeme);
+
+		lx->lex = lx->lex ? repalloc(lx->lex, sz) : palloc(sz);
+	}
+	for (i = 0; i < more->n; i++)
+	{
+		lx->lex[lx->n] = more->lex[i];
+		lx->lex[lx->n++].pos += lx->npos;
+	}
+	lx->npos += more->npos;
+}
+
+/*
+ * What the document analyzer makes of a word: the configuration's lexemes, or
+ * without one the runs of token bytes.  With address set, the word is first cut
+ * into the parts an address is made of.
+ */
+static FtsLexemes
+word_lexemes(Oid cfgId, const char *s, int len, bool address)
+{
+	FtsLexemes	result = {NULL, 0, 0};
+	int			i = 0;
+
+	if (OidIsValid(cfgId) && !address)
+		return fts_normalize_term(cfgId, s, len);
+	while (i < len)
+	{
+		int			start = i;
+		FtsLexemes	part;
+		FtsLexeme	one;
+
+		while (i < len && (is_token_byte((unsigned char) s[i]) ||
+						   (address && is_term_infix_byte((unsigned char) s[i]) &&
+							i > start)))
+			i++;
+		if (i > start)
+		{
+			if (address)
+				part = fts_normalize_term(cfgId, s + start, i - start);
+			else
+			{
+				one.term = pnstrdup(s + start, i - start);
+				one.len = i - start;
+				one.pos = 1;
+				one.variant = 0;
+				part.lex = &one;
+				part.n = part.npos = 1;
+			}
+			lexemes_append(&result, &part);
+		}
+		else
+			i++;
+	}
+	return result;
+}
+
+/* Replace every word of the parsed query by its terms. */
+static void
+expand_words(ParseState *st)
+{
+	Expansion  *exp = (Expansion *) palloc0(sizeof(Expansion) * Max(st->nitems, 1));
+	bool		any = false;
+	int			i;
+
+	for (i = 0; i < st->nitems; i++)
+	{
+		ParsedItem *it = &st->items[i];
+		FtsLexemes	lx;
+
+		CHECK_FOR_INTERRUPTS();
+		if (it->type != FTS_QI_VAL || (it->flags & FTS_QF_REGEX))
+			continue;
+		if (OidIsValid(st->cfgId) &&
+			(it->flags & (FTS_QF_PREFIX | FTS_QF_FUZZY)))
+		{
+			/* compared with the stored lexemes as written, but for case */
+			it->term = fts_dict_fold(it->term, it->termlen, &it->termlen);
+			continue;
+		}
+		/* without a configuration a quoted literal is one term, as ftsquery_out
+		 * writes it, and a fuzzy one is matched as written */
+		if (!OidIsValid(st->cfgId) &&
+			(it->quoted || (it->flags & FTS_QF_FUZZY)))
+			continue;
+
+		lx = word_lexemes(st->cfgId, it->term, it->termlen, false);
+		if (OidIsValid(st->cfgId) && !it->quoted &&
+			(memchr(it->term, '@', it->termlen) || memchr(it->term, ':', it->termlen)))
+			exp[i].parts = word_lexemes(st->cfgId, it->term, it->termlen, true);
+		if (lx.n == 1 && lx.npos == 1 && exp[i].parts.n == 0)
+		{
+			it->term = lx.lex[0].term;
+			it->termlen = lx.lex[0].len;
+			continue;
+		}
+		exp[i].whole = lx;
+		exp[i].used = any = true;
+	}
+
+	if (any)
+		rewrite_query(st, exp);
+	pfree(exp);
 }
 
 /*
@@ -999,11 +1285,12 @@ qnode_flatten(QNode *n, ParsedItem *src, ParsedItem *out, int *k)
  * Raises an error on malformed input.  An input with no terms yields a valid
  * empty query (matches nothing).
  *
- * If cfgId is a valid text-search config, each plain term is normalized through
+ * If cfgId is a valid text-search config, each plain word is normalized through
  * that config (stemming, case, stopwords) so it matches the same lexemes the
  * document index stores.  Prefix (term*), fuzzy (term~k) and regex (/re/) terms
  * are left literal -- they are matched against raw stored lexemes, not stemmed.
- * cfgId == InvalidOid keeps the raw folded term (the simple analyzer path).
+ * With cfgId == InvalidOid words are split and folded as the built-in analyzer
+ * does.
  */
 FtsQuery
 fts_parse_query_cfg(const char *str, int len, Oid cfgId)
@@ -1020,11 +1307,13 @@ fts_parse_query_cfg(const char *str, int len, Oid cfgId)
 	st.buf = str;
 	st.len = len;
 	st.pos = 0;
+	st.cfgId = cfgId;
 	st.items = NULL;
 	st.nitems = 0;
 	st.maxitems = 0;
 	st.error = false;
 	st.no_literal = false;
+	st.no_address = 0;
 	st.have_peeked = false;
 
 	/* Only parse if there is at least one token; else empty query. */
@@ -1059,79 +1348,7 @@ fts_parse_query_cfg(const char *str, int len, Oid cfgId)
 				 errdetail("Parse failed at character %d.", errpos + 1)));
 	}
 
-	/*
-	 * Normalize plain terms through the text-search config so they match the
-	 * document index's stemmed lexemes.  Prefix/fuzzy/regex terms stay literal.
-	 */
-	if (OidIsValid(cfgId))
-	{
-		bool	   *stopword = (bool *) palloc0(sizeof(bool) * Max(st.nitems, 1));
-		bool		any_stop = false;
-
-		for (i = 0; i < st.nitems; i++)
-		{
-			if (st.items[i].type == FTS_QI_VAL &&
-				!(st.items[i].flags & (FTS_QF_PREFIX | FTS_QF_FUZZY | FTS_QF_REGEX)))
-			{
-				int			nlen;
-				char	   *norm = fts_normalize_term(cfgId, st.items[i].term,
-														 st.items[i].termlen, &nlen);
-
-				if (norm != NULL)
-				{
-					st.items[i].term = norm;
-					st.items[i].termlen = nlen;
-				}
-				else
-				{
-					/* stopword: mark for elision so it does not zero an AND */
-					stopword[i] = true;
-					any_stop = true;
-				}
-			}
-		}
-
-		/*
-		 * Elide stopword terms: build the RPN into a tree, mark stopword leaves
-		 * empty, simplify (drop empty operands + their operators), flatten back.
-		 */
-		if (any_stop && st.nitems > 0)
-		{
-			int			pos = st.nitems - 1;
-			QNode	   *root = qnode_build(st.items, &pos);
-			QNode	  **stack = (QNode **) palloc(sizeof(QNode *) * st.nitems);
-			int			sp = 0;
-			uint64		leftgap,
-						rightgap;
-
-			if (root)
-				stack[sp++] = root;
-			while (sp > 0)
-			{
-				QNode	   *nd = stack[--sp];
-
-				if (nd->item >= 0)
-					nd->empty = stopword[nd->item];
-				else
-				{
-					if (nd->left)
-						stack[sp++] = nd->left;
-					if (nd->right)
-						stack[sp++] = nd->right;
-				}
-			}
-			root = qnode_simplify(root, &leftgap, &rightgap);
-			{
-				ParsedItem *out = (ParsedItem *) palloc(sizeof(ParsedItem) * st.nitems);
-				int			k = 0;
-
-				qnode_flatten(root, st.items, out, &k);
-				for (i = 0; i < k; i++)
-					st.items[i] = out[i];
-				st.nitems = k;
-			}
-		}
-	}
+	expand_words(&st);
 
 	for (i = 0; i < st.nitems; i++)
 		if (st.items[i].type == FTS_QI_VAL)

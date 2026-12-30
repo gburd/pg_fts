@@ -4539,7 +4539,7 @@ SELECT to_ftsquery('NEAR(w/5 dog, 10)')::text::ftsquery::text = to_ftsquery('NEA
  t
 (1 row)
 
-SELECT to_ftsquery('w/5a')::text = to_ftsquery($$'w/5a'$$)::text AS proximity_prefix_word;
+SELECT to_ftsquery('simple', 'w/5a')::text = to_ftsquery('simple', $$'w/5a'$$)::text AS proximity_prefix_word;
  proximity_prefix_word 
 -----------------------
  t
@@ -6219,15 +6219,15 @@ SELECT $$'quick':1$$::ftsdoc @@@ 'quick:D'::ftsquery AS nopos_zone_D_no_longer_m
 -- word; '_' and '+' split), so a query token can actually match a stored token.
 -- ---------------------------------------------------------------------------
 SELECT to_ftsquery('simple', 'pkg' || chr(45) || 'config')::text AS hyphen_is_literal;
- hyphen_is_literal 
--------------------
- 'pkg-config'
+          hyphen_is_literal          
+-------------------------------------
+ (('pkg-config' & 'pkg') & 'config')
 (1 row)
 
 SELECT to_ftsquery('simple', 'install' || chr(45) || 'info')::text AS hyphen_is_literal2;
- hyphen_is_literal2 
---------------------
- 'install-info'
+           hyphen_is_literal2            
+-----------------------------------------
+ (('install-info' & 'install') & 'info')
 (1 row)
 
 SELECT to_ftsquery('simple', 'foo/bar')::text AS slash_is_literal;
