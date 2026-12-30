@@ -557,7 +557,7 @@ to_ftsdoc_from_tsvector(PG_FUNCTION_ARGS)
 
 	if (n == 0)
 	{
-		doc = fts_doc_build(0, NULL, NULL, NULL, false, NULL, "ftsdoc");
+		doc = fts_doc_build(0, NULL, NULL, NULL, false, NULL, 0, "ftsdoc");
 		PG_FREE_IF_COPY(tsv, 0);
 		PG_RETURN_FTSDOC(doc);
 	}
@@ -604,7 +604,7 @@ to_ftsdoc_from_tsvector(PG_FUNCTION_ARGS)
 		}
 	}
 
-	doc = fts_doc_build((uint32) n, terms, lens, tfs, has_pos, positions,
+	doc = fts_doc_build((uint32) n, terms, lens, tfs, has_pos, positions, npos,
 						"ftsdoc");
 	PG_FREE_IF_COPY(tsv, 0);
 	PG_RETURN_FTSDOC(doc);

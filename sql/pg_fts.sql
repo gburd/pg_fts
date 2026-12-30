@@ -1913,7 +1913,7 @@ SELECT ftsdoc_out('the quick brown fox'::ftsdoc) AS bare_cast_still_analyzes;
 SELECT $$'ok':1 'unterminated:1$$::ftsdoc;             -- ERROR: unterminated quoted term
 SELECT $$'ok':1 'a':0$$::ftsdoc;                       -- ERROR: tf must be >= 1
 SELECT $$'b':1@2 'a':1@1$$::ftsdoc;                    -- ERROR: terms not sorted
-SELECT $$'a':2@5,5$$::ftsdoc;                          -- ERROR: positions not ascending
+SELECT $$'a':2@5,4$$::ftsdoc;                          -- ERROR: positions not ascending
 SELECT $$'a':2@1$$::ftsdoc;                            -- ERROR: fewer positions than tf
 
 DROP TABLE rt2;

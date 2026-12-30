@@ -198,7 +198,8 @@ extern bool pg_fts_test_cache_build_error;
 #endif
 extern FtsDoc fts_doc_build(uint32 nterms, char **terms, const int *lens,
 							const uint32 *tfs, bool has_pos,
-							const uint32 *positions, const char *errctx);
+							const uint32 *positions, uint64 doclen,
+							const char *errctx);
 extern char *fts_normalize_term(Oid cfgId, const char *term, int len, int *outlen);
 
 /* pg_fts_query.c -- parse query text into an ftsquery */

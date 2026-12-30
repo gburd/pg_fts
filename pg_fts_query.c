@@ -37,6 +37,7 @@
 #include "pg_fts.h"
 #include "lib/stringinfo.h"
 #include "libpq/pqformat.h"
+#include "mb/pg_wchar.h"
 #include "miscadmin.h"
 #include "utils/builtins.h"
 
@@ -1409,6 +1410,10 @@ ftsquery_recv(PG_FUNCTION_ARGS)
 						(errcode(ERRCODE_INVALID_BINARY_REPRESENTATION),
 						 errmsg("invalid ftsquery term length")));
 			t = pq_getmsgbytes(buf, lens[i]);
+			if (!pg_verifymbstr(t, lens[i], true))
+				ereport(ERROR,
+						(errcode(ERRCODE_CHARACTER_NOT_IN_REPERTOIRE),
+						 errmsg("invalid ftsquery: term is not valid in the database encoding")));
 			terms[i] = (char *) palloc(lens[i]);
 			memcpy(terms[i], t, lens[i]);
 			textbytes += lens[i];

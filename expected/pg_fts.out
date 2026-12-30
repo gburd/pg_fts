@@ -3606,9 +3606,9 @@ SELECT $$'b':1@2 'a':1@1$$::ftsdoc;                    -- ERROR: terms not sorte
 ERROR:  invalid ftsdoc: terms must be sorted and distinct
 LINE 1: SELECT $$'b':1@2 'a':1@1$$::ftsdoc;
                ^
-SELECT $$'a':2@5,5$$::ftsdoc;                          -- ERROR: positions not ascending
+SELECT $$'a':2@5,4$$::ftsdoc;                          -- ERROR: positions not ascending
 ERROR:  invalid ftsdoc: positions must be ascending within a term
-LINE 1: SELECT $$'a':2@5,5$$::ftsdoc;
+LINE 1: SELECT $$'a':2@5,4$$::ftsdoc;
                ^
 SELECT $$'a':2@1$$::ftsdoc;                            -- ERROR: fewer positions than tf
 ERROR:  malformed ftsdoc literal
@@ -4698,6 +4698,8 @@ SELECT to_ftsdoc('fox fox fox')::text AS tf3;
 
 -- a token longer than the 2047-char limit is dropped with a notice
 SELECT ftsdoc_length(to_ftsdoc('short ' || repeat('x', 3000))) AS long_token_dropped;
+NOTICE:  word is too long to be indexed
+DETAIL:  Words longer than 2047 characters are ignored.
  long_token_dropped 
 --------------------
                   2
