@@ -805,6 +805,14 @@ bm25_build_callback(Relation index, ItemPointer tid, Datum *values,
  */
 #define BM25_OFFSET_FACTOR ((uint64) MaxHeapTuplesPerPage)
 
+/*
+ * Offsets run from 1 to MaxHeapTuplesPerPage inclusive, so block b owns docids
+ * b*factor+1 .. (b+1)*factor: subtract 1 before dividing, or the last offset
+ * decodes as offset 0 of the next block.
+ */
+#define BM25_DOCID_BLOCK(d) ((BlockNumber) (((d) - 1) / BM25_OFFSET_FACTOR))
+#define BM25_DOCID_OFFSET(d) ((OffsetNumber) (((d) - 1) % BM25_OFFSET_FACTOR + 1))
+
 static inline uint64
 bm25_tid_to_docid(ItemPointer tid)
 {
@@ -815,8 +823,8 @@ bm25_tid_to_docid(ItemPointer tid)
 static inline void
 bm25_docid_to_tid(uint64 docid, ItemPointer tid)
 {
-	BlockNumber blk = (BlockNumber) (docid / BM25_OFFSET_FACTOR);
-	OffsetNumber off = (OffsetNumber) (docid % BM25_OFFSET_FACTOR);
+	BlockNumber blk = BM25_DOCID_BLOCK(docid);
+	OffsetNumber off = BM25_DOCID_OFFSET(docid);
 
 	ItemPointerSet(tid, blk, off);
 }
@@ -2992,16 +3000,16 @@ bm25_doclen_slots_from(const BM25Doclens *dp, Size budget,
 
 	if (d.n == 0)
 		return false;
-	minblk = (BlockNumber) (d.docids[0] / BM25_OFFSET_FACTOR);
-	maxblk = (BlockNumber) (d.docids[d.n - 1] / BM25_OFFSET_FACTOR);
+	minblk = BM25_DOCID_BLOCK(d.docids[0]);
+	maxblk = BM25_DOCID_BLOCK(d.docids[d.n - 1]);
 	nblk = maxblk - minblk + 1;
 	/* pass 1: max offset per heap block -> base[] prefix sums */
 	base = (uint32 *) FTS_ALLOC_MAYBE_HUGE((Size) (nblk + 1) * sizeof(uint32));
 	memset(base, 0, (Size) (nblk + 1) * sizeof(uint32));
 	for (j = 0; j < d.n; j++)
 	{
-		uint32		bi = (uint32) (d.docids[j] / BM25_OFFSET_FACTOR) - minblk;
-		uint32		off = (uint32) (d.docids[j] % BM25_OFFSET_FACTOR);
+		uint32		bi = BM25_DOCID_BLOCK(d.docids[j]) - minblk;
+		uint32		off = BM25_DOCID_OFFSET(d.docids[j]);
 
 		if (off > base[bi + 1])
 			base[bi + 1] = off;	/* temporarily: max offset of block bi */
@@ -3020,8 +3028,8 @@ bm25_doclen_slots_from(const BM25Doclens *dp, Size budget,
 	memset(byt, 0, Max(nslot, 1));
 	for (j = 0; j < d.n; j++)
 	{
-		uint32		bi = (uint32) (d.docids[j] / BM25_OFFSET_FACTOR) - minblk;
-		uint32		off = (uint32) (d.docids[j] % BM25_OFFSET_FACTOR);
+		uint32		bi = BM25_DOCID_BLOCK(d.docids[j]) - minblk;
+		uint32		off = BM25_DOCID_OFFSET(d.docids[j]);
 
 		if (off >= 1)
 			byt[base[bi] + off - 1] = d.bytes[j];
@@ -3608,8 +3616,8 @@ bm25_doclen_cursor_lookup(BM25DoclenCursor *c, uint64 docid)
 	 * = 0 takes effect immediately in a session whose cache is already built. */
 	if (c->slot_nblk > 0 && pg_fts_doclen_cache_mb > 0)
 	{
-		uint64		bi = docid / BM25_OFFSET_FACTOR;
-		uint32		off = (uint32) (docid % BM25_OFFSET_FACTOR);
+		uint64		bi = BM25_DOCID_BLOCK(docid);
+		uint32		off = BM25_DOCID_OFFSET(docid);
 		uint32		idx;
 
 		if (bi < c->slot_minblk || bi - c->slot_minblk >= c->slot_nblk || off == 0)
@@ -4783,8 +4791,8 @@ bm25_merge_segments_streaming(Relation index, const BM25SegMeta *chosen,
 				{
 					/* the C1 slot lookup (bm25_doclen_cursor_lookup's fast path) */
 					uint64		dv = bm25_tid_to_docid(&post[k].tid);
-					uint64		bi = dv / BM25_OFFSET_FACTOR;
-					uint32		off = (uint32) (dv % BM25_OFFSET_FACTOR);
+					uint64		bi = BM25_DOCID_BLOCK(dv);
+					uint32		off = BM25_DOCID_OFFSET(dv);
 
 					doclen = 0;
 					if (bi >= s->slot_minblk && bi - s->slot_minblk < s->slot_nblk && off >= 1)
