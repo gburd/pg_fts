@@ -4082,7 +4082,10 @@ bm25_write_segment(Relation index, BM25BuildState *bs, BM25SegMeta *seg)
  * hit the old hard error here.)
  *
  * A pending flush passes pc: its documents are already in the totals, and the
- * sealed pages leave the pending list in the same update (see below).
+ * sealed pages leave the pending list in the same update (see below).  Such a
+ * flush can produce a segment with no terms (every document was empty), which
+ * gets no directory entry: merges cannot combine it with anything, so entries
+ * like that would fill the directory for good.
  */
 static bool
 bm25_meta_add_segment(Relation index, const BM25SegMeta *seg, BM25PendingClear *pc)
@@ -4097,14 +4100,17 @@ bm25_meta_add_segment(Relation index, const BM25SegMeta *seg, BM25PendingClear *
 	page = GenericXLogRegisterBuffer(state, buf, 0);
 	bm25_meta_upcast_page(page);	/* v3 -> v4 in-place before any struct write */
 	m = BM25PageGetMeta(page);
-	if (m->nsegments >= BM25_MAX_SEGMENTS)
+	if (seg->dictstart != InvalidBlockNumber)
 	{
-		GenericXLogAbort(state);
-		UnlockReleaseBuffer(buf);
-		return false;			/* directory full: caller merges + retries */
+		if (m->nsegments >= BM25_MAX_SEGMENTS)
+		{
+			GenericXLogAbort(state);
+			UnlockReleaseBuffer(buf);
+			return false;		/* directory full: caller merges + retries */
+		}
+		m->segs[m->nsegments] = *seg;
+		m->nsegments++;
 	}
-	m->segs[m->nsegments] = *seg;
-	m->nsegments++;
 	m->generation++;			/* directory changed: invalidate concurrent scan snapshots */
 	if (pc == NULL)
 	{
@@ -5441,7 +5447,8 @@ bm25_merge_selected(Relation index, const uint32 *sel, uint32 nsel)
 			for (j = 0; j < m->nsegments; j++)
 				if (!consumed[j])
 					kept[nkept++] = m->segs[j];
-			kept[nkept++] = newseg;	/* append the merged segment */
+			if (newseg.dictstart != InvalidBlockNumber)	/* else every document was dead */
+				kept[nkept++] = newseg;	/* append the merged segment */
 			memcpy(m->segs, kept, nkept * sizeof(BM25SegMeta));
 			m->nsegments = nkept;
 			m->generation++;	/* directory changed: invalidate concurrent scan snapshots */
@@ -5691,7 +5698,7 @@ bm25_merge_all_parallel(Relation index, int request)
 		}
 		/* append each merged group's new segment */
 		for (g = 0; g < ngroups; g++)
-			if (ms->outvalid[g])
+			if (ms->outvalid[g] && ms->outseg[g].dictstart != InvalidBlockNumber)
 				kept[nkept++] = ms->outseg[g];
 
 		memcpy(m->segs, kept, nkept * sizeof(BM25SegMeta));
@@ -5713,14 +5720,57 @@ bm25_merge_all_parallel(Relation index, int request)
 	return true;
 }
 
+/*
+ * Drop directory entries for segments with no terms; true if there were any.
+ * Releases before 1.18.8 published one for each flush of only empty documents
+ * and for each merge of only dead ones.  They own no pages, and merges skip
+ * them, so 128 of them left no slot that a merge could free.  Removing an entry
+ * shifts the ones after it, and bulkdelete addresses entries by position, so
+ * the caller must hold the maintenance lock.
+ */
+static bool
+bm25_drop_empty_segments(Relation index)
+{
+	Buffer		mb = bm25_readbuf(index, BM25_METAPAGE_BLKNO);
+	BM25MetaPageData meta;
+	GenericXLogState *state;
+	Page		mp;
+	BM25MetaPageData *m;
+	uint32		nkept = 0;
+	uint32		i;
+
+	bm25_assert_merge_serialized(index);
+	LockBuffer(mb, BUFFER_LOCK_EXCLUSIVE);
+	bm25_meta_from_page(BufferGetPage(mb), &meta);
+	for (i = 0; i < meta.nsegments; i++)
+		if (meta.segs[i].dictstart != InvalidBlockNumber)
+			meta.segs[nkept++] = meta.segs[i];
+	if (nkept == meta.nsegments)
+	{
+		UnlockReleaseBuffer(mb);
+		return false;
+	}
+	state = GenericXLogStart(index);
+	mp = GenericXLogRegisterBuffer(state, mb, 0);
+	bm25_meta_upcast_page(mp);	/* v3 -> v4 before struct write */
+	m = BM25PageGetMeta(mp);
+	memcpy(m->segs, meta.segs, nkept * sizeof(BM25SegMeta));
+	m->nsegments = nkept;
+	m->generation++;			/* directory changed: invalidate concurrent scan snapshots */
+	GenericXLogFinish(state);
+	UnlockReleaseBuffer(mb);
+	return true;
+}
+
 static bool
 bm25_merge_all(Relation index, bool try_parallel)
 {
-	bool		didwork = false;
+	bool		didwork;
 	int			guard;
 	BM25AllocCtx prev_alloc;
 
 	bm25_assert_merge_serialized(index);
+	didwork = bm25_drop_empty_segments(index);
 
 	/*
 	 * Try a parallel merge first (unless already inside a parallel operation,
@@ -6257,7 +6307,7 @@ bm25_vacuum_compact(Relation index)
 	BlockNumber startblocks;
 	BlockNumber nblocks;
 	BlockNumber prevblocks;
-	bool		didwork = false;
+	bool		didwork;
 	bool		expunge;
 	int			pass;
 
@@ -6302,6 +6352,7 @@ bm25_vacuum_compact(Relation index)
 	 */
 	startblocks = RelationGetNumberOfBlocks(index);
 	prevblocks = startblocks;
+	didwork = bm25_drop_empty_segments(index);
 
 	/*
 	 * Tombstones on a compacted index (ROADMAP I25).  An index that is one
@@ -6457,6 +6508,7 @@ bm25_merge_segments(Relation index)
 	BM25AllocCtx prev_alloc;
 
 	bm25_assert_merge_serialized(index);
+	(void) bm25_drop_empty_segments(index);
 
 	/*
 	 * Leveled (HanoiDB/LSM) compaction: each pass, assign every live segment a
