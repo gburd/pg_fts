@@ -99,11 +99,11 @@
  * millions of JSON-log lines) can exceed 1 GB, especially when the final merge
  * concatenates a term's postings across several segments before dedup.
  *
- * Note: this only lifts the *byte-size* ceiling (>1 GB). The element
- * counts (nposts/npos, int) still cap at INT_MAX (~2.1 G postings/positions
- * per term); a single term that common would overflow the int counters (and
- * their doubling) first. Not hit even at 20M diverse docs; widen these counts
- * to int64 if a term ever approaches that df. */
+ * Note: this only lifts the *byte-size* ceiling (>1 GB).  A term's postings
+ * are counted in an int whose capacity doubles, so past 2^30 postings of one
+ * term in one segment the allocation fails; widen nposts/maxposts to int64 if
+ * a term ever approaches that df.  Its positions are capped instead: see
+ * bt_append_posting. */
 #define FTS_ALLOC_MAYBE_HUGE(sz) \
 	(((Size) (sz)) > MaxAllocSize \
 	 ? MemoryContextAllocHuge(CurrentMemoryContext, (sz)) \
@@ -516,13 +516,21 @@ bt_append_posting(BM25BuildState *bs, BuildTerm *bt, ItemPointer tid,
 	 * (checked between tuples in bm25_build_callback), which flushes before the
 	 * arena grows unbounded -- so this never materializes the whole corpus'
 	 * positions in one array.
+	 *
+	 * A merge has no such budget, and a very common word can pass INT_MAX
+	 * positions, more than bm25_decode_term can index in one term.  From there
+	 * on store none: phrases then recheck those documents in the heap.
 	 */
-	if (bs->want_positions && pos != NULL && npos == (int) tf && tf > 0)
+	if (bs->want_positions && pos != NULL && npos == (int) tf && tf > 0 &&
+		(int64) bt->npos + tf <= PG_INT32_MAX)
 	{
 		if (bt->npos + (int) tf > bt->maxpos)
 		{
-			while (bt->npos + (int) tf > bt->maxpos)
-				bt->maxpos *= 2;
+			int64		newmax = bt->maxpos;
+
+			while (bt->npos + (int) tf > newmax)
+				newmax *= 2;
+			bt->maxpos = (int) Min(newmax, PG_INT32_MAX);
 			bt->positions = (uint32 *) FTS_REALLOC_MAYBE_HUGE(bt->positions,
 												bt->maxpos * sizeof(uint32));
 		}
@@ -533,10 +541,11 @@ bt_append_posting(BM25BuildState *bs, BuildTerm *bt, ItemPointer tid,
 	}
 	else if (bt->posoff != NULL)
 	{
-		/* want positions but this posting has none (tf==0, or a source block
-		 * dropped them on a prior write): record an empty run + zero count so
-		 * posoff stays aligned with the posting index and the writer knows this
-		 * posting stores no positions (it will drop the block's positions). */
+		/* want positions but this posting has none (tf==0, a source block
+		 * dropped them on a prior write, or the term is full): record an empty
+		 * run + zero count so posoff stays aligned with the posting index and
+		 * the writer knows this posting stores no positions (it will drop the
+		 * block's positions). */
 		bt->posoff[bt->nposts] = (uint32) bt->npos;
 		bt->poscnt[bt->nposts] = 0;
 	}
@@ -1209,7 +1218,8 @@ bm25_decode_term(Relation index, BlockNumber firstblk, uint32 firstoff,
 					unsigned int pw = pstream[0];	/* FOR width byte */
 					Size		need;
 
-					if (sumtf < 0)
+					/* no writer stores more than INT_MAX positions of a term */
+					if (sumtf < 0 || sumtf > PG_INT32_MAX - parena_n)
 						need = MaxAllocSize + 1;	/* overflow -> force reject */
 					else
 						need = (pw == 0) ? 1
@@ -1243,7 +1253,8 @@ bm25_decode_term(Relation index, BlockNumber firstblk, uint32 firstoff,
 				 * likewise huge-safe (accumulated across the term's blocks). */
 				if (parena_n + sumtf > parena_cap)
 				{
-					parena_cap = Max(parena_cap * 2, parena_n + sumtf);
+					parena_cap = (int) Min(Max((int64) parena_cap * 2, parena_n + sumtf),
+										   PG_INT32_MAX);
 					parena = parena == NULL
 						? (uint32 *) FTS_ALLOC_MAYBE_HUGE((Size) parena_cap * sizeof(uint32))
 						: (uint32 *) FTS_REALLOC_MAYBE_HUGE(parena, (Size) parena_cap * sizeof(uint32));
