@@ -378,6 +378,15 @@ make_termkey(TermKey *k, const char *term, int len)
 static void bt_append_posting(BM25BuildState *bs, BuildTerm *bt, ItemPointer tid,
 							  uint32 tf, uint32 doclen, const uint32 *pos, int npos);
 
+/*
+ * The longest term whose dictionary entry fits an empty dictionary page (8140
+ * bytes with 8 kB blocks).  Its dictionary-index entry has a smaller header, so
+ * that fits too.
+ */
+#define BM25_MAX_TERM_LEN \
+	((int) (BLCKSZ - MAXALIGN(SizeOfPageHeaderData) - \
+			MAXALIGN(sizeof(BM25PageOpaqueData)) - sizeof(BM25DictEntry)))
+
 static void
 add_posting(BM25BuildState *bs, const char *term, int len,
 			ItemPointer tid, uint32 tf, uint32 doclen,
@@ -388,6 +397,24 @@ add_posting(BM25BuildState *bs, const char *term, int len,
 	bool		found;
 	BuildTerm  *bt = NULL;
 	int			idx;
+
+	/*
+	 * Every term a build, insert, flush or merge writes passes through here
+	 * before the page it goes to exists.  A pending-list document cannot fail
+	 * this (a term that fits a pending page fits a dictionary page), so it never
+	 * blocks a flush.  The message must not quote the term: it is user data and
+	 * would reach the server log.
+	 */
+	StaticAssertStmt(offsetof(BM25DictIndexEntry, term) <= sizeof(BM25DictEntry),
+					 "BM25_MAX_TERM_LEN does not bound the dictionary-index entry");
+	if (len > BM25_MAX_TERM_LEN)
+		ereport(ERROR,
+				(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+				 errmsg("word is too long for an fts index (%d bytes, maximum %d)",
+						len, BM25_MAX_TERM_LEN),
+				 errdetail("The word is in the row at ctid (%u,%u).",
+						   ItemPointerGetBlockNumberNoCheck(tid),
+						   ItemPointerGetOffsetNumberNoCheck(tid))));
 
 	make_termkey(&key, term, len);
 	entry = (TermHashEntry *) hash_search(build_ht, &key, HASH_ENTER, &found);
