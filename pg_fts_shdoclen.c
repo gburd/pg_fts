@@ -136,6 +136,22 @@ static int	shdl_nrefs = 0;
 static int	shdl_caprefs = 0;
 static bool shdl_callback_registered = false;
 
+/*
+ * Per-backend: every copy this backend has mapped.  A mapping outlives the
+ * scans that use it, for reuse, and the memory of a replaced copy is not given
+ * back until the last backend unmaps it, so each shdl_get unmaps the copies
+ * that have left the table.
+ */
+typedef struct BM25ShDoclenMap
+{
+	int			slot;
+	dsm_handle	handle;
+} BM25ShDoclenMap;
+
+static BM25ShDoclenMap *shdl_maps = NULL;
+static int	shdl_nmaps = 0;
+static int	shdl_capmaps = 0;
+
 #if PG_VERSION_NUM >= 190000
 static void
 shdl_init_control(void *ptr, void *arg)
@@ -377,7 +393,8 @@ shdl_retire_segment(Relation index, const BM25SegMeta *seg)
  * Resource-release callback: drop this backend's references owned by the
  * owner being released (end of the scan's transaction or portal; also runs on
  * ERROR and FATAL exits, so a reference is never leaked by an aborted scan).
- * The mapping itself stays (pinned per backend) for reuse by later queries.
+ * The mapping itself stays (pinned per backend) for reuse by later queries; see
+ * shdl_unmap_replaced.
  */
 static void
 shdl_release_callback(ResourceReleasePhase phase, bool isCommit, bool isTopLevel,
@@ -401,7 +418,8 @@ shdl_release_callback(ResourceReleasePhase phase, bool isCommit, bool isTopLevel
 	shdl_nrefs = keep;
 }
 
-/* Make room for one more reference (may ERROR; call before taking it). */
+/* Make room for one more reference and one more mapping (may ERROR; call before
+ * taking either). */
 static void
 shdl_reserve_ref(void)
 {
@@ -420,6 +438,66 @@ shdl_reserve_ref(void)
 															  ncap * sizeof(BM25ShDoclenRef)));
 		shdl_caprefs = ncap;
 	}
+	if (shdl_nmaps >= shdl_capmaps)
+	{
+		int			ncap = Max(shdl_capmaps * 2, 16);
+
+		shdl_maps = (BM25ShDoclenMap *) (shdl_maps
+										 ? repalloc(shdl_maps, ncap * sizeof(BM25ShDoclenMap))
+										 : MemoryContextAlloc(TopMemoryContext,
+															  ncap * sizeof(BM25ShDoclenMap)));
+		shdl_capmaps = ncap;
+	}
+}
+
+/* Record a mapping this backend has just made (room was reserved). */
+static void
+shdl_remember_map(int slot, dsm_handle handle)
+{
+	Assert(shdl_nmaps < shdl_capmaps);
+	shdl_maps[shdl_nmaps].slot = slot;
+	shdl_maps[shdl_nmaps].handle = handle;
+	shdl_nmaps++;
+}
+
+/* Unmap the copies that have left the table and that no scan here still uses. */
+static void
+shdl_unmap_replaced(BM25ShDoclenControl *c)
+{
+	int			i,
+				j,
+				keep = 0,
+				ngone;
+
+	if (shdl_nmaps == 0)
+		return;
+	/* move the replaced ones to the end of the list ... */
+	LWLockAcquire(&c->lock, LW_SHARED);
+	for (i = 0; i < shdl_nmaps; i++)
+	{
+		BM25ShDoclenMap m = shdl_maps[i];
+		bool		used = c->slots[m.slot].state == SHDL_READY &&
+			c->slots[m.slot].handle == m.handle;
+
+		for (j = 0; j < shdl_nrefs && !used; j++)
+			used = shdl_refs[j].handle == m.handle;
+		if (used)
+		{
+			shdl_maps[i] = shdl_maps[keep];
+			shdl_maps[keep++] = m;
+		}
+	}
+	LWLockRelease(&c->lock);
+	/* ... and unmap them without the lock */
+	ngone = shdl_nmaps - keep;
+	shdl_nmaps = keep;
+	for (i = keep; i < keep + ngone; i++)
+	{
+		dsm_segment *seg = dsm_find_mapping(shdl_maps[i].handle);
+
+		if (seg != NULL)
+			dsm_detach(seg);
+	}
 }
 
 /* Record a reference (room was reserved: cannot fail). */
@@ -433,9 +511,9 @@ shdl_remember(int slot, dsm_handle handle)
 	shdl_nrefs++;
 }
 
-/* Map a payload (reusing this backend's mapping), validated against key. */
+/* Map slot's payload (reusing this backend's mapping), validated against key. */
 static const BM25ShDoclenPayload *
-shdl_map(dsm_handle handle, const BM25ShDoclenKey *key)
+shdl_map(int slot, dsm_handle handle, const BM25ShDoclenKey *key)
 {
 	dsm_segment *seg = dsm_find_mapping(handle);
 	const BM25ShDoclenPayload *p;
@@ -451,6 +529,7 @@ shdl_map(dsm_handle handle, const BM25ShDoclenKey *key)
 		if (seg == NULL)
 			return NULL;
 		dsm_pin_mapping(seg);
+		shdl_remember_map(slot, handle);
 	}
 	p = (const BM25ShDoclenPayload *) dsm_segment_address(seg);
 	if (p->magic != BM25_SHDOCLEN_MAGIC || !shdl_key_equal(&p->key, key))
@@ -468,8 +547,8 @@ shdl_builder_gone(int pid)
 /*
  * Pick a slot for a new copy (control lock held EXCLUSIVE): a free one, an
  * abandoned BUILDING one, or the least-recently-used READY copy nobody holds
- * (its payload is unpinned here; backends still mapping it keep their own
- * mapping until they detach, and none of them holds a reference).  -1 if
+ * (its payload is unpinned by the caller; backends still mapping it keep their
+ * own mapping until their next shdl_get, and none of them holds a reference).  -1 if
  * every slot is in use.
  */
 static int
@@ -606,6 +685,7 @@ shdl_get(Relation index, const BM25SegMeta *seg, shdl_build_fn build,
 	/* room for the reference BEFORE taking it: nothing between taking the
 	 * refcnt and recording it may fail, or the count would leak */
 	shdl_reserve_ref();
+	shdl_unmap_replaced(c);
 
 	memset(&key, 0, sizeof(key));
 	key.dbid = MyDatabaseId;
@@ -656,7 +736,7 @@ shdl_get(Relation index, const BM25SegMeta *seg, shdl_build_fn build,
 
 	if (!mine)
 	{
-		p = shdl_map(handle, &key);
+		p = shdl_map(slot, handle, &key);
 		if (p == NULL)
 		{
 			shdl_unref_slot(slot, handle);
@@ -715,6 +795,7 @@ shdl_get(Relation index, const BM25SegMeta *seg, shdl_build_fn build,
 		if (p == NULL)
 			return false;
 		shdl_remember(slot, handle);
+		shdl_remember_map(slot, handle);
 	}
 
 	*base = (const uint32 *) ((const char *) p + p->base_off);

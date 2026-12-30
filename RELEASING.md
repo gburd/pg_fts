@@ -75,8 +75,9 @@ effect) can skip it.
 
 - [ ] **All page mutations go through `GenericXLog`.** No new
       `log_newpage`/`XLogInsert`/`smgrwrite`/direct buffer flush; no custom
-      resource manager.  (`grep -nE 'log_newpage|XLogInsert|smgrwrite' *.c` is
-      empty.)
+      resource manager.  (`grep -nE 'log_newpage|XLogInsert|smgrwrite' *.c` finds
+      only `bm25_buildempty`: GenericXLog logs nothing for an unlogged relation,
+      but its init fork must be logged.)
 - [ ] **Atomic publish point preserved.** A built/flushed/merged segment is
       written while invisible and published by a single metapage record; a
       crash leaves the old state or the new state, never a torn structure.
