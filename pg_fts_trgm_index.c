@@ -111,7 +111,7 @@ bm25_write_blob(Relation index, const uint8 *data, Size len)
 static uint8 *
 bm25_read_blob(Relation index, BlockNumber blk, Size len)
 {
-	uint8	   *buf = (uint8 *) palloc(len ? len : 1);
+	uint8	   *buf = (uint8 *) FTS_ALLOC_MAYBE_HUGE(len ? len : 1);
 	Size		off = 0;
 
 	while (blk != InvalidBlockNumber && off < len)

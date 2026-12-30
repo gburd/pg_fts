@@ -1445,7 +1445,8 @@ bm25_alloc_scope_enter(Relation index, BM25AllocMode mode)
 
 		if (nblocks > 1)
 		{
-			bm25_alloc.lowfree = (BlockNumber *) palloc(sizeof(BlockNumber) * nblocks);
+			bm25_alloc.lowfree = (BlockNumber *)
+				FTS_ALLOC_MAYBE_HUGE(sizeof(BlockNumber) * nblocks);
 			for (blk = 1; blk < nblocks; blk++)	/* block 0 = metapage, never free */
 				if (GetRecordedFreeSpace(index, blk) >= BLCKSZ / 2)
 					bm25_alloc.lowfree[bm25_alloc.lowfree_n++] = blk;
@@ -4544,10 +4545,11 @@ merge_source_open(Relation index, const BM25SegMeta *seg, MergeSource *src,
 				cap = 0;		/* empty map: nothing to decode */
 			else
 				cap = mx + 1;
-			/* alloc-ok: (max tombstoned docid)/8 bytes, bounded by the heap we are
-			 * already streaming; ~8 MB for a 2M-row table's docid space */
-			src->tombdense = cap ? (uint8 *) MemoryContextAllocZero(src->ctx,
-																	(Size) ((cap + 7) / 8))
+			/* (max tombstoned docid)/8 bytes: ~36 per heap page, so over 1 GB
+			 * for a table past ~225 GB */
+			src->tombdense = cap ? (uint8 *)
+				MemoryContextAllocExtended(src->ctx, (Size) ((cap + 7) / 8),
+										   MCXT_ALLOC_HUGE | MCXT_ALLOC_ZERO)
 				: NULL;
 			src->tombdense_n = cap;
 			for (v = sm_next_member(&src->tomb, (uint64_t) -1, &cur);
