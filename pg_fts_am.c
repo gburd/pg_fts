@@ -5818,7 +5818,8 @@ bm25_merge_all(Relation index, bool try_parallel)
 	 * merge tail is a single-output-write cost, not a parallelism-partition
 	 * one -- see ROADMAP.md (codec / streamed-write direction).
 	 */
-	if (try_parallel && !IsInParallelMode() && max_parallel_maintenance_workers > 0)
+	if (try_parallel && !IsInParallelMode() && max_parallel_maintenance_workers > 0 &&
+		!RelationUsesLocalBuffers(index))	/* workers cannot read a temporary table */
 	{
 		int			request = Min(max_parallel_maintenance_workers,
 								 max_parallel_workers);
@@ -8668,6 +8669,23 @@ bm25_maintenance_guard(Oid indexoid, const char *fname)
 					   get_rel_name(indexoid));
 }
 
+/* The open relation must be an fts index that has storage of its own. */
+static void
+bm25_check_maintainable(Relation index)
+{
+	if (index->rd_rel->relam != get_index_am_oid("fts", true))
+		ereport(ERROR,
+				(errcode(ERRCODE_WRONG_OBJECT_TYPE),
+				 errmsg("\"%s\" is not an fts index",
+						RelationGetRelationName(index))));
+	if (index->rd_rel->relkind != RELKIND_INDEX)
+		ereport(ERROR,
+				(errcode(ERRCODE_WRONG_OBJECT_TYPE),
+				 errmsg("\"%s\" is a partitioned index",
+						RelationGetRelationName(index)),
+				 errhint("Call the function on the index of each partition.")));
+}
+
 /* fts_merge(regclass) -> bool : merge the pending list on demand */
 Datum
 fts_merge(PG_FUNCTION_ARGS)
@@ -8678,11 +8696,7 @@ fts_merge(PG_FUNCTION_ARGS)
 
 	bm25_maintenance_guard(indexoid, "fts_merge");
 	index = index_open(indexoid, ShareUpdateExclusiveLock);
-	if (index->rd_rel->relam != get_index_am_oid("fts", true))
-		ereport(ERROR,
-				(errcode(ERRCODE_WRONG_OBJECT_TYPE),
-				 errmsg("\"%s\" is not an fts index",
-						RelationGetRelationName(index))));
+	bm25_check_maintainable(index);
 	/* serialize against a concurrent flush/merge/compact (autovacuum cleanup or
 	 * another fts_merge/fts_vacuum): the index SUEL does not conflict with
 	 * autovacuum's TABLE lock, so this page lock is the mutex.  Blocking. */
@@ -8737,11 +8751,7 @@ fts_vacuum(PG_FUNCTION_ARGS)
 
 	bm25_maintenance_guard(indexoid, "fts_vacuum");
 	index = index_open(indexoid, AccessExclusiveLock);
-	if (index->rd_rel->relam != get_index_am_oid("fts", true))
-		ereport(ERROR,
-				(errcode(ERRCODE_WRONG_OBJECT_TYPE),
-				 errmsg("\"%s\" is not an fts index",
-						RelationGetRelationName(index))));
+	bm25_check_maintainable(index);
 	/* AccessExclusiveLock on the index blocks scans/inserts on it, but NOT
 	 * autovacuum's cleanup (which locks the table) -- so still take the
 	 * maintenance mutex.  Blocking. */

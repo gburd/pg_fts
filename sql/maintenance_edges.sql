@@ -65,3 +65,28 @@ INSERT INTO me_empty VALUES (1, 'gamma');
 VACUUM me_empty;
 SELECT fts_count('me_empty_fts', 'gamma'::ftsquery), fts_index_nsegments('me_empty_fts');
 DROP TABLE me_empty;
+
+-- fts_merge and fts_vacuum refuse a partitioned index, which has no storage
+-- (they failed with "could not open file")
+CREATE TABLE me_part (id int, body text) PARTITION BY RANGE (id);
+CREATE TABLE me_part1 PARTITION OF me_part FOR VALUES FROM (0) TO (100);
+CREATE INDEX me_part_fts ON me_part USING fts (to_ftsdoc('simple', body));
+INSERT INTO me_part VALUES (1, 'alpha');
+SELECT fts_merge('me_part_fts');
+SELECT fts_vacuum('me_part_fts');
+SELECT fts_merge('me_part1_to_ftsdoc_idx'), fts_vacuum('me_part1_to_ftsdoc_idx');
+DROP TABLE me_part;
+
+-- fts_merge of a temporary table's index with three or more segments: parallel
+-- workers cannot read it
+CREATE TEMP TABLE me_temp (id int, body text);
+CREATE INDEX me_temp_fts ON me_temp USING fts (to_ftsdoc('simple', body));
+INSERT INTO me_temp
+  SELECT t, (SELECT string_agg('w' || t || 'x' || g, ' ') FROM generate_series(1, 1000) g)
+    FROM generate_series(1, 4) t;
+SELECT fts_index_nsegments('me_temp_fts');
+SET max_parallel_maintenance_workers = 2;
+SELECT fts_merge('me_temp_fts');
+RESET max_parallel_maintenance_workers;
+SELECT fts_index_nsegments('me_temp_fts'), fts_count('me_temp_fts', 'w3x7'::ftsquery);
+DROP TABLE me_temp;
