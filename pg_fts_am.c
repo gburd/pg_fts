@@ -6643,6 +6643,7 @@ typedef struct BM25Shared
 	slock_t		mutex;
 	int			nparticipantsdone;
 	double		reltuples;
+	bool		brokenhotchain; /* a worker met a broken HOT chain */
 	/* ParallelTableScanDescData follows (alignment: allocated separately) */
 }			BM25Shared;
 
@@ -6756,6 +6757,8 @@ bm25_parallel_build_main(dsm_segment *seg, shm_toc *toc)
 	SpinLockAcquire(&bm25shared->mutex);
 	bm25shared->nparticipantsdone++;
 	bm25shared->reltuples += reltuples;
+	if (indexInfo->ii_BrokenHotChain)
+		bm25shared->brokenhotchain = true;
 	SpinLockRelease(&bm25shared->mutex);
 	ConditionVariableSignal(&bm25shared->workersdonecv);
 
@@ -6834,6 +6837,7 @@ bm25_begin_parallel(Relation heap, Relation index, bool isconcurrent,
 	bm25shared->isconcurrent = isconcurrent;
 	bm25shared->nparticipantsdone = 0;
 	bm25shared->reltuples = 0.0;
+	bm25shared->brokenhotchain = false;
 	ConditionVariableInit(&bm25shared->workersdonecv);
 	SpinLockInit(&bm25shared->mutex);
 
@@ -6883,10 +6887,12 @@ bm25_begin_parallel(Relation heap, Relation index, bool isconcurrent,
 /*
  * Wait for all workers to finish, accumulate their I/O stats + tuple count,
  * and tear down.  Returns the total heap tuples the workers scanned (read from
- * the DSM before it is unmapped).
+ * the DSM before it is unmapped).  Sets indexInfo->ii_BrokenHotChain if any
+ * worker met a broken HOT chain: index_build() then keeps the index from
+ * snapshots old enough to need a row version that it lacks.
  */
 static double
-bm25_end_parallel(BM25Leader *bm25leader)
+bm25_end_parallel(BM25Leader *bm25leader, IndexInfo *indexInfo)
 {
 	int			i;
 	double		worker_tuples;
@@ -6896,8 +6902,10 @@ bm25_end_parallel(BM25Leader *bm25leader)
 	for (i = 0; i < bm25leader->pcxt->nworkers_launched; i++)
 		InstrAccumParallelQuery(&bm25leader->bufferusage[i], &bm25leader->walusage[i]);
 
-	/* read the workers' accumulated tuple count while the DSM is still mapped */
+	/* read what the workers reported while the DSM is still mapped */
 	worker_tuples = bm25leader->bm25shared->reltuples;
+	if (bm25leader->bm25shared->brokenhotchain)
+		indexInfo->ii_BrokenHotChain = true;
 
 	if (IsMVCCSnapshot(bm25leader->snapshot))
 		UnregisterSnapshot(bm25leader->snapshot);
@@ -6962,7 +6970,7 @@ bm25_build(Relation heap, Relation index, IndexInfo *indexInfo)
 		bm25_build_flush_segment(index, &bs);
 
 		/* add the workers' tuple counts BEFORE tearing down the DSM */
-		reltuples += bm25_end_parallel(bm25leader);
+		reltuples += bm25_end_parallel(bm25leader, indexInfo);
 
 		/*
 		 * Finalize the participants' segments.  Rather than always collapsing to
