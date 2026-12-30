@@ -23,6 +23,7 @@
 #include "pg_fts.h"
 #include "catalog/pg_type.h"
 #include "mb/pg_wchar.h"
+#include "miscadmin.h"
 #include "parser/scansup.h"
 #include "tsearch/ts_cache.h"
 #include "tsearch/ts_type.h"
@@ -402,6 +403,7 @@ fts_analyze_with_config(Oid cfgId, const char *str, int len, uint8 label)
 			uint32		used;
 			bool		found = false;
 
+			CHECK_FOR_INTERRUPTS();
 			if (haveref)
 			{
 				int			j,

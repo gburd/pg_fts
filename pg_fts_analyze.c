@@ -220,6 +220,7 @@ fts_analyze_text(const char *str, int len)
 		if (i >= len)
 			break;
 
+		CHECK_FOR_INTERRUPTS();
 		start = i;
 		while (i < len && is_token_byte((unsigned char) str[i]))
 			i++;

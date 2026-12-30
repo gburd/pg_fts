@@ -50,6 +50,7 @@
 #include "catalog/pg_collation.h"
 #include "lib/stringinfo.h"
 #include "libpq/pqformat.h"
+#include "miscadmin.h"
 #include "regex/regex.h"
 #include "utils/builtins.h"
 #include "utils/memutils.h"
@@ -313,6 +314,7 @@ fts_doc_parse_canonical(const char *in)
 		uint32		tf;
 		const char *save;
 
+		CHECK_FOR_INTERRUPTS();
 		/* skip a single separating space between tokens (and any run) */
 		while (*p == ' ')
 			p++;
@@ -849,6 +851,7 @@ fts_doc_has_fuzzy(FtsDoc doc, const char *term, int termlen, int k)
 		int			candlen = entries[i].len;
 		int			d;
 
+		CHECK_FOR_INTERRUPTS();
 		/* Character counts are a sound lower bound; byte lengths and the old
 		 * trigram overlap heuristic can discard genuine one-character edits. */
 		if (abs(pg_mbstrlen_with_len(cand, candlen) - qchars) > k)
@@ -880,6 +883,7 @@ fts_doc_has_regex(FtsDoc doc, const char *re, int relen)
 		const char *cand = FTS_DOC_TERMTEXT(doc, &entries[i]);
 		int			candlen = entries[i].len;
 
+		CHECK_FOR_INTERRUPTS();
 		if (RE_compile_and_execute(repat, (char *) cand, candlen,
 								   REG_ADVANCED, C_COLLATION_OID,
 								   0, NULL))

@@ -39,6 +39,7 @@
 #include "libpq/pqformat.h"
 #include "mb/pg_wchar.h"
 #include "miscadmin.h"
+#include "tsearch/ts_type.h"
 #include "utils/builtins.h"
 
 /* An operand collected during the parse, before flattening to a varlena. */
@@ -92,6 +93,7 @@ typedef struct ParseState
 	int			nitems;
 	int			maxitems;
 	bool		error;
+	bool		no_literal;		/* no later ' can open a quoted term */
 	bool		have_peeked;	/* is peeked valid? */
 	Token		peeked;			/* one-token lookahead cache */
 } ParseState;
@@ -278,6 +280,8 @@ lex_raw(ParseState *st)
 	int			flen;
 	char	   *folded;
 
+	CHECK_FOR_INTERRUPTS();
+
 	/*
 	 * A '-' or '/' that sits between two word characters belongs to the TERM, not to
 	 * the operator/punctuation set, so hand it straight to the term scanner below.
@@ -367,7 +371,8 @@ lex_raw(ParseState *st)
 
 					/* An apostrophe inside a word remains a separator, as it
 					 * was before display literals became input syntax. */
-					if (qstart > 0 && is_token_byte((unsigned char) st->buf[qstart - 1]))
+					if (st->no_literal ||
+						(qstart > 0 && is_token_byte((unsigned char) st->buf[qstart - 1])))
 					{
 						st->pos++;
 						break;
@@ -389,6 +394,9 @@ lex_raw(ParseState *st)
 					}
 					if (!closed)
 					{
+						/* This scan passed every later quote as an escaped one,
+						 * so a scan from any of them would not close either. */
+						st->no_literal = true;
 						pfree(literal);
 						st->pos = qstart + 1;
 						break;
@@ -551,6 +559,21 @@ peek(ParseState *st)
 	return st->peeked;
 }
 
+/*
+ * An edit distance takes time in the product of the two lengths and cannot be
+ * cancelled.  No analyzer stores a word over MAXSTRLEN bytes, so refuse a fuzzy
+ * term that is longer.
+ */
+static void
+check_fuzzy_len(int termlen)
+{
+	if (termlen > MAXSTRLEN)
+		ereport(ERROR,
+				(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+				 errmsg("fuzzy term in ftsquery is too long"),
+				 errdetail("A fuzzy term can have at most %d bytes.", MAXSTRLEN)));
+}
+
 /* Keep modifiers identical for bare terms, phrase terms and NEAR terms. */
 static void
 emit_term(ParseState *st, const Token *tok)
@@ -565,6 +588,8 @@ emit_term(ParseState *st, const Token *tok)
 		st->error = true;
 		return;
 	}
+	if (tok->fuzzy_k > 0)
+		check_fuzzy_len(tok->termlen);
 	if (tok->regex)
 		flags = FTS_QF_REGEX;
 	else if (tok->fuzzy_k > 0)
@@ -999,6 +1024,7 @@ fts_parse_query_cfg(const char *str, int len, Oid cfgId)
 	st.nitems = 0;
 	st.maxitems = 0;
 	st.error = false;
+	st.no_literal = false;
 	st.have_peeked = false;
 
 	/* Only parse if there is at least one token; else empty query. */
@@ -1190,140 +1216,150 @@ to_ftsquery_byid(PG_FUNCTION_ARGS)
 	PG_RETURN_FTSQUERY(q);
 }
 
+/* Append one term operand as the query syntax spells it. */
+static void
+append_query_term(StringInfo s, FtsQuery q, FtsQueryItem *it)
+{
+	const char *t = FTS_QUERY_ITEMTEXT(q, it);
+	uint32		j;
+
+	if (it->flags & FTS_QF_REGEX)
+	{
+		appendStringInfoChar(s, '/');
+		appendBinaryStringInfo(s, t, it->termlen);
+		appendStringInfoChar(s, '/');
+		return;
+	}
+	appendStringInfoChar(s, '\'');
+	for (j = 0; j < it->termlen; j++)
+	{
+		if (t[j] == '\'' || t[j] == '\\')
+			appendStringInfoChar(s, '\\');
+		appendStringInfoChar(s, t[j]);
+	}
+	appendStringInfoChar(s, '\'');
+	if (it->flags & FTS_QF_PREFIX)
+		appendStringInfoChar(s, '*');
+	else if (it->flags & FTS_QF_FUZZY)
+		appendStringInfo(s, "~%u", it->distance);
+	if (it->flags & FTS_QF_WEIGHTED)
+	{
+		/* render the weight mask as :A/B/C/D (high labels first) */
+		appendStringInfoChar(s, ':');
+		if (it->distance & (1u << 3)) appendStringInfoChar(s, 'A');
+		if (it->distance & (1u << 2)) appendStringInfoChar(s, 'B');
+		if (it->distance & (1u << 1)) appendStringInfoChar(s, 'C');
+		if (it->distance & (1u << 0)) appendStringInfoChar(s, 'D');
+	}
+}
+
+/* Append a binary operator, with spaces around it. */
+static void
+append_query_operator(StringInfo s, FtsQueryItem *it)
+{
+	if (it->op == FTS_OP_AND)
+		appendStringInfoString(s, " & ");
+	else if (it->op == FTS_OP_OR)
+		appendStringInfoString(s, " | ");
+	else if (it->op == FTS_OP_EXACT && it->distance == 1)
+		appendStringInfoString(s, " <-> ");
+	else if (it->op == FTS_OP_EXACT)
+		appendStringInfo(s, " <%u> ", it->distance);
+	else
+		appendStringInfo(s, " %c/%u ", it->op == FTS_OP_WITHIN ? 'w' : 'p',
+						 it->distance);
+}
+
 /*
  * Render an ftsquery as fully parenthesised infix for display/debugging.
  * Ordered and unordered proximity print with their exact distances so the
  * output can be parsed back without changing the query's meaning.
- * Postfix RPN is walked with a small string stack.
+ *
+ * Every piece of text is appended once, with the pending work on an explicit
+ * stack: a long query is a deep left-leaning tree.
  */
 Datum
 ftsquery_out(PG_FUNCTION_ARGS)
 {
 	FtsQuery	q = PG_GETARG_FTSQUERY(0);
-	FtsQueryItem *items = q->items;
-	StringInfoData *stack;
+	enum {EXPR, OPERATOR, CLOSE};
+	struct
+	{
+		uint32		item;
+		int			what;
+	}		   *work;
+	uint32	   *left;			/* root of each binary operator's left operand */
 	int			top = 0;
 	uint32		i;
-	StringInfoData result;
+	StringInfoData s;
 
+	initStringInfo(&s);
 	if (q->nitems == 0)
+		PG_RETURN_CSTRING(s.data);
+
+	/* the operand roots, by running the RPN; the right one is always i - 1 */
+	left = (uint32 *) palloc(q->nitems * sizeof(uint32));
 	{
-		PG_FREE_IF_COPY(q, 0);
-		PG_RETURN_CSTRING(pstrdup(""));
+		uint32	   *roots = (uint32 *) palloc(q->nitems * sizeof(uint32));
+
+		for (i = 0; i < q->nitems; i++)
+		{
+			if (q->items[i].type == FTS_QI_OPR && q->items[i].op != FTS_OP_NOT)
+			{
+				Assert(top >= 2);
+				left[i] = roots[top - 2];
+				top--;
+			}
+			else if (q->items[i].type == FTS_QI_VAL)
+				top++;
+			roots[top - 1] = i;
+		}
+		Assert(top == 1);
+		pfree(roots);
 	}
 
-	stack = (StringInfoData *) palloc(q->nitems * sizeof(StringInfoData));
-
-	for (i = 0; i < q->nitems; i++)
+	/* an operator replaces one entry with four, and there are nitems / 2 */
+	work = palloc((2 * (Size) q->nitems + 1) * sizeof(*work));
+	top = 0;
+	work[top].item = q->nitems - 1;
+	work[top++].what = EXPR;
+	while (top > 0)
 	{
-		FtsQueryItem *it = &items[i];
+		FtsQueryItem *it;
 
-		if (it->type == FTS_QI_VAL)
-		{
-			StringInfoData s;
-			int			j;
-			const char *t = FTS_QUERY_ITEMTEXT(q, it);
-
-			initStringInfo(&s);
-			if (it->flags & FTS_QF_REGEX)
-			{
-				appendStringInfoChar(&s, '/');
-				appendBinaryStringInfo(&s, t, it->termlen);
-				appendStringInfoChar(&s, '/');
-				stack[top++] = s;
-				continue;
-			}
-			appendStringInfoChar(&s, '\'');
-			for (j = 0; j < (int) it->termlen; j++)
-			{
-				if (t[j] == '\'' || t[j] == '\\')
-					appendStringInfoChar(&s, '\\');
-				appendStringInfoChar(&s, t[j]);
-			}
-			appendStringInfoChar(&s, '\'');
-			if (it->flags & FTS_QF_PREFIX)
-				appendStringInfoChar(&s, '*');
-			else if (it->flags & FTS_QF_FUZZY)
-				appendStringInfo(&s, "~%u", it->distance);
-			if (it->flags & FTS_QF_WEIGHTED)
-			{
-				/* render the weight mask as :A/B/C/D (high labels first) */
-				appendStringInfoChar(&s, ':');
-				if (it->distance & (1u << 3)) appendStringInfoChar(&s, 'A');
-				if (it->distance & (1u << 2)) appendStringInfoChar(&s, 'B');
-				if (it->distance & (1u << 1)) appendStringInfoChar(&s, 'C');
-				if (it->distance & (1u << 0)) appendStringInfoChar(&s, 'D');
-			}
-			stack[top++] = s;
-		}
+		CHECK_FOR_INTERRUPTS();
+		i = work[--top].item;
+		it = &q->items[i];
+		if (work[top].what == CLOSE)
+			appendStringInfoChar(&s, ')');
+		else if (work[top].what == OPERATOR)
+			append_query_operator(&s, it);
+		else if (it->type == FTS_QI_VAL)
+			append_query_term(&s, q, it);
 		else if (it->op == FTS_OP_NOT)
 		{
-			StringInfoData s;
-
-			Assert(top >= 1);
-			initStringInfo(&s);
-			appendStringInfoString(&s, "!");
-			appendBinaryStringInfo(&s, stack[top - 1].data,
-								   stack[top - 1].len);
-			pfree(stack[top - 1].data);
-			stack[top - 1] = s;
+			appendStringInfoChar(&s, '!');
+			work[top].item = i - 1;
+			work[top++].what = EXPR;
 		}
 		else
 		{
-			StringInfoData s;
-			const char *opstr;
-
-			switch (it->op)
-			{
-				case FTS_OP_AND:
-					opstr = " & ";
-					break;
-				case FTS_OP_OR:
-					opstr = " | ";
-					break;
-				case FTS_OP_PHRASE:
-					opstr = NULL;
-					break;
-				case FTS_OP_WITHIN:
-				case FTS_OP_EXACT:
-					opstr = NULL;
-					break;
-				default:
-					opstr = " ? ";
-					break;
-			}
-			Assert(top >= 2);
-			initStringInfo(&s);
 			appendStringInfoChar(&s, '(');
-			appendBinaryStringInfo(&s, stack[top - 2].data,
-								   stack[top - 2].len);
-			if (opstr != NULL)
-				appendStringInfoString(&s, opstr);
-			else if (it->op == FTS_OP_EXACT && it->distance == 1)
-				appendStringInfoString(&s, " <-> ");
-			else if (it->op == FTS_OP_EXACT)
-				appendStringInfo(&s, " <%u> ", it->distance);
-			else
-				appendStringInfo(&s, " %c/%u ",
-								 (it->op == FTS_OP_WITHIN) ? 'w' : 'p',
-								 it->distance);
-			appendBinaryStringInfo(&s, stack[top - 1].data,
-								   stack[top - 1].len);
-			appendStringInfoChar(&s, ')');
-			pfree(stack[top - 1].data);
-			pfree(stack[top - 2].data);
-			top -= 2;
-			stack[top++] = s;
+			work[top].item = i;
+			work[top++].what = CLOSE;
+			work[top].item = i - 1;
+			work[top++].what = EXPR;
+			work[top].item = i;
+			work[top++].what = OPERATOR;
+			work[top].item = left[i];
+			work[top++].what = EXPR;
 		}
 	}
-
-	Assert(top == 1);
-	initStringInfo(&result);
-	appendBinaryStringInfo(&result, stack[0].data, stack[0].len);
-	pfree(stack[0].data);
+	pfree(work);
+	pfree(left);
 
 	PG_FREE_IF_COPY(q, 0);
-	PG_RETURN_CSTRING(result.data);
+	PG_RETURN_CSTRING(s.data);
 }
 
 Datum
@@ -1409,6 +1445,8 @@ ftsquery_recv(PG_FUNCTION_ARGS)
 				ereport(ERROR,
 						(errcode(ERRCODE_INVALID_BINARY_REPRESENTATION),
 						 errmsg("invalid ftsquery term length")));
+			if (flags[i] & FTS_QF_FUZZY)
+				check_fuzzy_len(lens[i]);
 			t = pq_getmsgbytes(buf, lens[i]);
 			if (!pg_verifymbstr(t, lens[i], true))
 				ereport(ERROR,
