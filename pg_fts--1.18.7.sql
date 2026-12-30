@@ -224,8 +224,8 @@ LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
 -- tsquery migration.
 --
 -- Migration helper: mechanically convert a tsquery to an ftsquery.
--- & -> AND, | -> OR, ! -> NOT.  The phrase operator <-> degrades to AND with
--- a NOTICE (phrase search is a later stage).
+-- & -> AND, | -> OR, ! -> NOT, <N> -> <N>.  A NOT inside a phrase raises an
+-- error: ftsquery has no equivalent.
 CREATE FUNCTION tsquery_to_ftsquery(tsquery)
 RETURNS ftsquery
 AS 'MODULE_PATHNAME', 'tsquery_to_ftsquery'
