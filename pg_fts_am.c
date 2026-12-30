@@ -24,8 +24,9 @@
  * (fts_merge() or VACUUM cleanup) folds pending docs into a new segment, and a
  * size-tiered merge compacts segments (dropping tombstoned docs).  Deletes are
  * recorded as per-segment livedocs tombstones by ambulkdelete.  All page writes
- * go through GenericXLog, so the index is crash-safe and replicated without a
- * custom resource manager.
+ * go through GenericXLog (except an unlogged index's init fork, see
+ * bm25_buildempty), so the index is crash-safe and replicated without a custom
+ * resource manager.
  *
  * Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
  *
@@ -47,6 +48,7 @@
 #include "access/generic_xlog.h"
 #include "access/transam.h"		/* ReadNextTransactionId (recycle gate) */
 #include "access/xlog.h"			/* RecoveryInProgress (maintenance-fn guard) */
+#include "access/xloginsert.h"	/* log_newpage_buffer (init fork) */
 #include "access/parallel.h"
 #include "access/reloptions.h"
 #include "access/relscan.h"
@@ -1710,19 +1712,12 @@ bm25_meta_upcast_page(Page page)
 		((char *) m + sizeof(BM25MetaPageData)) - (char *) page;
 }
 
+/* Fill an empty index's metapage image. */
 static void
-bm25_init_metapage(Relation index)
+bm25_fill_metapage(Page page)
 {
-	Buffer		buffer;
-	GenericXLogState *state;
-	Page		page;
 	BM25MetaPageData *meta;
 
-	buffer = bm25_new_buffer(index);
-	Assert(BufferGetBlockNumber(buffer) == BM25_METAPAGE_BLKNO);
-
-	state = GenericXLogStart(index);
-	page = GenericXLogRegisterBuffer(state, buffer, GENERIC_XLOG_FULL_IMAGE);
 	bm25_init_page(page, BM25_META);
 	meta = BM25PageGetMeta(page);
 	MemSet(meta, 0, sizeof(BM25MetaPageData));
@@ -1736,6 +1731,19 @@ bm25_init_metapage(Relation index)
 	meta->npending = 0;
 	((PageHeader) page)->pd_lower =
 		((char *) meta + sizeof(BM25MetaPageData)) - (char *) page;
+}
+
+static void
+bm25_init_metapage(Relation index)
+{
+	Buffer		buffer;
+	GenericXLogState *state;
+
+	buffer = bm25_new_buffer(index);
+	Assert(BufferGetBlockNumber(buffer) == BM25_METAPAGE_BLKNO);
+
+	state = GenericXLogStart(index);
+	bm25_fill_metapage(GenericXLogRegisterBuffer(state, buffer, GENERIC_XLOG_FULL_IMAGE));
 	GenericXLogFinish(state);
 	UnlockReleaseBuffer(buffer);
 }
@@ -7007,10 +7015,25 @@ bm25_build(Relation heap, Relation index, IndexInfo *indexInfo)
 	return result;
 }
 
+/*
+ * Write an unlogged index's init fork: an empty index, which crash recovery
+ * copies over the main fork.  This is the one page not written through
+ * GenericXLog, which logs nothing for an unlogged relation: the init fork must
+ * be logged all the same, or a crash before the next checkpoint leaves it empty.
+ */
 static void
 bm25_buildempty(Relation index)
 {
-	bm25_init_metapage(index);
+	Buffer		buffer = ExtendBufferedRel(BMR_REL(index), INIT_FORKNUM, NULL,
+										   EB_SKIP_EXTENSION_LOCK | EB_LOCK_FIRST);
+
+	Assert(BufferGetBlockNumber(buffer) == BM25_METAPAGE_BLKNO);
+	START_CRIT_SECTION();
+	bm25_fill_metapage(BufferGetPage(buffer));
+	MarkBufferDirty(buffer);
+	log_newpage_buffer(buffer, true);
+	END_CRIT_SECTION();
+	UnlockReleaseBuffer(buffer);
 }
 
 /*
