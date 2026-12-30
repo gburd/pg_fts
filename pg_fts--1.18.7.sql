@@ -414,7 +414,7 @@ REVOKE ALL ON FUNCTION fts_anomalous_docs(regclass, int, int) FROM PUBLIC;
 CREATE FUNCTION to_ftsdoc(regconfig, text, "char")
 RETURNS ftsdoc
 AS 'MODULE_PATHNAME', 'to_ftsdoc_byid_weight'
-LANGUAGE C IMMUTABLE PARALLEL SAFE COST 100;
+LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE COST 100;
 
 CREATE FUNCTION setftsweight(ftsdoc, "char")
 RETURNS ftsdoc

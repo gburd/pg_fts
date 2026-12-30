@@ -631,10 +631,17 @@ PG_FUNCTION_INFO_V1(to_ftsdoc_byid_weight);
 Datum
 to_ftsdoc_byid_weight(PG_FUNCTION_ARGS)
 {
-	Oid			cfgId = PG_GETARG_OID(0);
-	text	   *in = PG_GETARG_TEXT_PP(1);
-	char		w = PG_GETARG_CHAR(2);
+	Oid			cfgId;
+	text	   *in;
+	char		w;
 	FtsDoc		doc;
+
+	/* the function is not STRICT until ALTER EXTENSION ... UPDATE has run */
+	if (PG_ARGISNULL(0) || PG_ARGISNULL(1) || PG_ARGISNULL(2))
+		PG_RETURN_NULL();
+	cfgId = PG_GETARG_OID(0);
+	in = PG_GETARG_TEXT_PP(1);
+	w = PG_GETARG_CHAR(2);
 
 	if (w != 'A' && w != 'B' && w != 'C' && w != 'D' &&
 		w != 'a' && w != 'b' && w != 'c' && w != 'd')
