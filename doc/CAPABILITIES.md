@@ -2,9 +2,9 @@
 
 BM25 full-text search index access method (`fts`) for PostgreSQL.
 
-Every claim below is grounded in the source under `contrib/pg_fts/`. File:line
-citations are to the tree this document was generated against; SQL objects cite
-the squashed install script `pg_fts--0.3.2.sql`. All
+Every claim below is grounded in the source. Citations name the file and, where it
+helps, the function; SQL objects are defined in the base install script,
+`pg_fts--<version>.sql`. All
 `IndexAmRoutine` flags cited are from the `fts_handler` function in
 `pg_fts_am.c`.
 
@@ -12,37 +12,37 @@ the squashed install script `pg_fts--0.3.2.sql`. All
 
 | Capability | Supported? | Evidence |
 |---|---|---|
-| `@@@` boolean / phrase / NEAR / prefix / fuzzy / regex match | Yes | opclass strategy 1, `pg_fts--0.3.2.sql:237`; `@@@` operators `pg_fts--0.3.2.sql:130,139`; bitmap scan `bm25_getbitmap` `pg_fts_am_scan.c:1970` |
-| `<=>` relevance ordering scan (`ORDER BY d <=> q LIMIT k`, no Sort) | Yes | `amcanorderbyop=true` `pg_fts_am.c:3313`; `<=>` operators + `FOR ORDER BY` `pg_fts--0.3.2.sql:319,326,336`; `bm25_gettuple` block-max WAND/MaxScore `pg_fts_am_scan.c:1197` |
-| BM25 (Okapi) scoring, index-maintained corpus stats (N, avgdl, df) | Yes | `fts_bm25` `pg_fts--0.3.2.sql:156`; `fts_index_stats`/`fts_index_df` `pg_fts--0.3.2.sql:243,251`; metapage `meta->ndocs` `pg_fts_am.c:820,2694` |
-| BM25 variants (lucene, robertson, atire, bm25+, bm25l) | Yes | `fts_bm25_opts` `pg_fts--0.3.2.sql:164` |
-| BM25F multi-field weighting | Yes | `fts_bm25f(ftsdoc[], ftsquery, weights, ...)` `pg_fts--0.3.2.sql:177` |
-| Phrase / nested unordered proximity | Yes | Complete spans support chained w/N, phrase and OR operands; exact gaps preserve stopword spacing; all modifier terms contribute actual positions. Independent legal_proximity oracle checks all scan/count/ranking paths. Configured analysis still inherits the 16,383-position cap. |
+| `@@@` boolean / phrase / NEAR / prefix / fuzzy / regex match | Yes | opclass strategy 1; `@@@` operators; bitmap scan `bm25_getbitmap` `pg_fts_am_scan.c` |
+| `<=>` relevance ordering scan (`ORDER BY d <=> q LIMIT k`, no Sort) | Yes | `amcanorderbyop=true` `pg_fts_am.c`; `<=>` operators + `FOR ORDER BY`; `bm25_gettuple` block-max WAND/MaxScore `pg_fts_am_scan.c` |
+| BM25 (Okapi) scoring, index-maintained corpus stats (N, avgdl, df) | Yes | `fts_bm25`; `fts_index_stats`/`fts_index_df`; metapage `meta->ndocs` `pg_fts_am.c` |
+| BM25 variants (lucene, robertson, atire, bm25+, bm25l) | Yes | `fts_bm25_opts` |
+| BM25F multi-field weighting | Yes | `fts_bm25f(ftsdoc[], ftsquery, weights, ...)` |
+| Phrase / nested unordered proximity | Yes | Complete spans support chained w/N, phrase and OR operands; exact gaps preserve stopword spacing; all modifier terms contribute actual positions. Independent legal_proximity oracle checks all scan/count/ranking paths. Configured analysis keeps positions past PostgreSQL's 16,383 cap (1.15.0). |
 | Index-native phrase/NEAR (no heap recheck) with `WITH (positions=on)` | Yes | token positions stored in the postings (BM25 format v3, 4th lazily-decoded FOR column); phrase count/match answered from postings, no per-candidate heap fetch. Default `positions=off` keeps the smaller index + correct-but-slower heap recheck. Non-phrase queries never decode positions (`bm25_decode_term` skip); size cost ~1.03x (prose) to ~2.8x (high term-repetition) |
-| Prefix (`term*`), fuzzy (`term~k`), regex (`/re/`) | Yes | README lines 31-34; sequential + index paths, `sql/pg_fts.sql:147-271`; optional trigram pre-filter `pg_fts_trgm_index.c`, built only `WITH (trigrams = on)` (default off; regex/long-fuzzy fall back to a dictionary scan without it) |
+| Prefix (`term*`), fuzzy (`term~k`), regex (`/re/`) | Yes | sequential + index paths, `sql/pg_fts.sql`; optional trigram pre-filter `pg_fts_trgm_index.c`, built only `WITH (trigrams = on)` (default off; regex/long-fuzzy fall back to a dictionary scan without it) |
 | Ranked (`<=>`) over fuzzy/prefix/regex | Yes, exact matching recall | Heap fallback ranks expansion-only matches too; literal-term BM25 scores are unchanged, so expansion-only matches can score zero. |
-| Highlight / snippet | Yes | `fts_highlight`, `fts_snippet` `pg_fts--0.3.2.sql:188,195` |
-| Fast bulk count (`fts_count(regclass, ftsquery)`) | Yes | `pg_fts--0.3.2.sql:299`; visibility-map-aware, heap probed only for not-all-visible pages. 1.3.0: a single plain term over a tombstone-free / pending-free / all-visible index is answered from the dictionary df alone (no posting decode, ~hundreds of times faster); the transparent `count(*) WHERE @@@` Custom Scan pushdown now also fires for a plain-column index, not only an expression index |
-| Lexical anomaly detection (`fts_anomalous_docs(index, k, max_df)`) | Yes | top-k docs containing globally rare terms, scored by max idf on global df; walks only the low-df dictionary tail (skips high-df terms before decode -> sub-ms, not a full scan) `pg_fts_am_scan.c`; `pg_fts--0.3.2.sql:288`; tombstones honored |
-| MVCC-correct deletes (tombstones) | Yes | `bm25_bulkdelete` per-segment livedocs tombstone bitmap `pg_fts_am.c:2971`; scans/counts subtract, merge drops |
-| Oversized-document handling | Yes | `bm25_insert_oversized_as_segment` one-doc segment (no per-doc size cap) `pg_fts_am.c:2566,2660` |
-| WAL-logged / crash-safe / physical-replication safe | Yes | every page write via GenericXLog (15 `GenericXLogStart` cycles: 13 in `pg_fts_am.c`, 2 in `pg_fts_trgm_index.c`); no raw `XLogInsert`/`log_newpage`/`MarkBufferDirty`/`PageSetLSN`/`smgrwrite` anywhere (grep: 0 matches); header `pg_fts_am.c:26-28`; failover verified (`t/002` promotes the standby and re-queries) |
+| Highlight / snippet | Yes | `fts_highlight`, `fts_snippet` |
+| Fast bulk count (`fts_count(regclass, ftsquery)`) | Yes | visibility-map-aware, heap probed only for not-all-visible pages. 1.3.0: a single plain term over a tombstone-free / pending-free / all-visible index is answered from the dictionary df alone (no posting decode, ~hundreds of times faster); the transparent `count(*) WHERE @@@` Custom Scan pushdown now also fires for a plain-column index, not only an expression index |
+| Lexical anomaly detection (`fts_anomalous_docs(index, k, max_df)`) | Yes | top-k docs containing globally rare terms, scored by max idf on global df; walks only the low-df dictionary tail (skips high-df terms before decode -> sub-ms, not a full scan) `pg_fts_am_scan.c`;; tombstones honored |
+| MVCC-correct deletes (tombstones) | Yes | `bm25_bulkdelete` per-segment livedocs tombstone bitmap `pg_fts_am.c`; scans/counts subtract, merge drops |
+| Oversized-document handling | Yes | `bm25_insert_oversized_as_segment` one-doc segment (no per-doc size cap) `pg_fts_am.c` |
+| WAL-logged / crash-safe / physical-replication safe | Yes | every page write via GenericXLog (15 `GenericXLogStart` cycles: 13 in `pg_fts_am.c`, 2 in `pg_fts_trgm_index.c`); no raw `XLogInsert`/`log_newpage`/`MarkBufferDirty`/`PageSetLSN`/`smgrwrite` anywhere (grep: 0 matches); header `pg_fts_am.c`; failover verified (`t/002` promotes the standby and re-queries) |
 | Managed-service safety (replica guard, privileges, live-only stats) | Yes (1.3.0) | `fts_merge`/`fts_vacuum` error during recovery (`RecoveryInProgress`) and require index ownership (`object_ownercheck`), shared `bm25_maintenance_guard` `pg_fts_am.c`; `fts_search`/`fts_anomalous_docs` REVOKEd from `PUBLIC` (install + `pg_fts--1.2.2--1.3.0.sql`); corpus stats exclude `tupleIsAlive=false` recently-dead tuples `pg_fts_am.c` |
-| tsquery -> ftsquery migration | Yes (partial: helper, not transparent) | `tsquery_to_ftsquery` `pg_fts_migrate.c:130` + ASSIGNMENT cast `pg_fts--0.3.2.sql:214` |
-| CREATE INDEX CONCURRENTLY / REINDEX CONCURRENTLY | Yes (verified empirically) | `aminsert` (`bm25_insert`) routes all concurrent writes to the pending list (immediately searchable) `pg_fts_am.c:2632`; see Q1 |
-| Index-only / covering scan (IOS) | No | `amcanreturn = bm25_canreturn` returns `false` `pg_fts_am_scan.c:1144`; `amcaninclude=false` `pg_fts_am.c:3332`; non-covering (stores postings, not the ftsdoc) |
-| Parallel index build (PARALLEL workers) | Yes, with a size trade-off | `amcanbuildparallel=true` `pg_fts_am.c:3330`; parallel heap scan, per-worker segment flush, leader merge. **Faster but larger:** workers pack output pages independently, measured at 2.19M docs (`bench/RESULTS_GATING_2026-09-09.md`) -- at `maintenance_work_mem=1GB`, 464 s / 5,386 MB with 4 workers vs 523 s / 4,605 MB serial; the gap nearly vanishes at 2GB. The same fragmentation makes a **parallel `fts_merge` 1.45x SLOWER** and 19% larger than serial (`bench/RESULTS_PARALLEL_MERGE_2026-09-08.md`), so do not raise `max_parallel_maintenance_workers` for merges |
-| Parallel scan | No | `amcanparallel=false` `pg_fts_am.c:3328`; `amestimateparallelscan/aminitparallelscan/amparallelrescan = NULL` `pg_fts_am.c:3362-3364` |
-| Parallel VACUUM | No | `amparallelvacuumoptions = VACUUM_OPTION_NO_PARALLEL` `pg_fts_am.c:3334` |
-| Unique / multicolumn / ordered-btree / clusterable | No | `amcanunique=false` `:3320`, `amcanmulticol=false` `:3321`, `amcanorder=false` `:3312`, `amclusterable=false` `:3326` |
-| NULL / optional-key indexing | No | `amsearchnulls=false` `:3324`, `amoptionalkey=false` `:3322` (a NULL ftsdoc is not indexed: `bm25_insert` returns early on `isnull[0]` `pg_fts_am.c:2649`) |
-| Predicate locks (SSI) | No | `ampredlocks=false` `pg_fts_am.c:3327` |
+| tsquery -> ftsquery migration | Yes (partial: helper, not transparent) | `tsquery_to_ftsquery` `pg_fts_migrate.c` + ASSIGNMENT cast |
+| CREATE INDEX CONCURRENTLY / REINDEX CONCURRENTLY | Yes (verified empirically) | `aminsert` (`bm25_insert`) routes all concurrent writes to the pending list (immediately searchable) `pg_fts_am.c`; see Q1 |
+| Index-only / covering scan (IOS) | No | `amcanreturn = bm25_canreturn` returns `false` `pg_fts_am_scan.c`; `amcaninclude=false` `pg_fts_am.c`; non-covering (stores postings, not the ftsdoc) |
+| Parallel index build (PARALLEL workers) | Yes, with a size trade-off | `amcanbuildparallel=true` `pg_fts_am.c`; parallel heap scan, per-worker segment flush, leader merge. **Faster but larger:** workers pack output pages independently, measured at 2.19M docs (`bench/RESULTS_GATING_2026-09-09.md`) -- at `maintenance_work_mem=1GB`, 464 s / 5,386 MB with 4 workers vs 523 s / 4,605 MB serial; the gap nearly vanishes at 2GB. The same fragmentation makes a **parallel `fts_merge` 1.45x SLOWER** and 19% larger than serial (`bench/RESULTS_PARALLEL_MERGE_2026-09-08.md`), so do not raise `max_parallel_maintenance_workers` for merges |
+| Parallel scan | No | `amcanparallel=false` `pg_fts_am.c`; `amestimateparallelscan/aminitparallelscan/amparallelrescan = NULL` `pg_fts_am.c` |
+| Parallel VACUUM | No | `amparallelvacuumoptions = VACUUM_OPTION_NO_PARALLEL` `pg_fts_am.c` |
+| Unique / multicolumn / ordered-btree / clusterable | No | `amcanunique=false`, `amcanmulticol=false`, `amcanorder=false`, `amclusterable=false` |
+| NULL / optional-key indexing | No | `amsearchnulls=false`, `amoptionalkey=false` (a NULL ftsdoc is not indexed: `bm25_insert` returns early on `isnull[0]` `pg_fts_am.c`) |
+| Predicate locks (SSI) | No | `ampredlocks=false` `pg_fts_am.c` |
 | Ranked scan over unflushed pending docs | Yes (1.13.0) | Pending matches are scored exactly and merged into the segment WAND top-k; df counts them, so a ranked scan scores as it will after a flush (`sql/pending_rank.sql`). |
 | Faceting / aggregation Custom Scan pushdown | No | none in tree; only `fts_count` count-pushdown exists |
-| Impact-ordered postings | No | postings are docid-ordered (block-max WAND); listed as future work, README lines 62-64 |
+| Impact-ordered postings | No | postings are docid-ordered (block-max WAND); declined: counts, AND, phrases and prefixes need docid order (ROADMAP) |
 | Storage AIO / read_stream prefetch | No (build heap scan gets core AIO free) | 0 `read_stream`/`StartReadBuffers` sites; `nextblk` pointer-chains defeat prefetch; see Q6 |
-| `REPACK <table>` command (PG19) — plain + `(CONCURRENTLY)` | Yes | REPACK (renamed CLUSTER + new concurrent mode) rewrites the *heap* and rebuilds the bm25 index via the standard REINDEX path (`repack.c:515`); pg_fts's `ambuild`/`aminsert` handle it like `VACUUM FULL`/CIC. CONCURRENTLY replays concurrent writes via logical decoding + core WAL (pg_fts is fully GenericXLog-logged). see Q3 |
-| `REPACK <table> USING INDEX <bm25>` (PG19) | No (correctly rejected) | orders the heap *by* an index; `check_index_is_clusterable` (`repack.c:800`) errors on `amclusterable=false`. BM25 order is query-dependent, so this is semantically inapplicable — clean error, not a gap. |
+| `REPACK <table>` command (PG19) — plain + `(CONCURRENTLY)` | Yes | REPACK (renamed CLUSTER + new concurrent mode) rewrites the *heap* and rebuilds the bm25 index via the standard REINDEX path (`repack.c`); pg_fts's `ambuild`/`aminsert` handle it like `VACUUM FULL`/CIC. CONCURRENTLY replays concurrent writes via logical decoding + core WAL (pg_fts is fully GenericXLog-logged). see Q3 |
+| `REPACK <table> USING INDEX <bm25>` (PG19) | No (correctly rejected) | orders the heap *by* an index; `check_index_is_clusterable` (`repack.c`) errors on `amclusterable=false`. BM25 order is query-dependent, so this is semantically inapplicable — clean error, not a gap. |
 | pg_repack **extension** of the table | N/A (table-level tool) | see Q3 — pg_fts offers VACUUM+`fts_merge()` and REINDEX for in-place compaction |
 
 ---
@@ -54,11 +54,11 @@ the squashed install script `pg_fts--0.3.2.sql`. All
 **Yes — verified empirically.** `amcanbuildparallel=true` enables parallel
 CREATE INDEX (a separate capability from) the two-phase concurrent build. What
 makes CIC correct here is that `aminsert`
-(`bm25_insert`, `pg_fts_am.c:2632`) always routes a new document to the
+(`bm25_insert`, `pg_fts_am.c`) always routes a new document to the
 **pending write buffer** so newly inserted rows are immediately visible to
 `@@@` without a REINDEX. Oversized documents that will not fit a
 pending page take the equivalent path as a one-document segment
-(`bm25_insert_oversized_as_segment`, `pg_fts_am.c:2566`). So writes that
+(`bm25_insert_oversized_as_segment`, `pg_fts_am.c`). So writes that
 arrive during the build's validate phase are captured by the index and found by
 the subsequent scan; the build (`bm25_build`) does a
 standard `table_index_build_scan` and never disables inserts. Both CREATE INDEX
@@ -67,18 +67,18 @@ CONCURRENTLY and REINDEX CONCURRENTLY have been verified to work.
 ### 2. Index-only scans and the count tradeoff
 
 **No index-only scan — this is by design and drives the count strategy.**
-`amcanreturn = bm25_canreturn` returns `false` (`pg_fts_am_scan.c:1144`):
+`amcanreturn = bm25_canreturn` returns `false` (`pg_fts_am_scan.c`):
 the index is **non-covering** because it stores *analyzed postings* (terms,
 term frequencies, positions, doc lengths), not the original `ftsdoc`, so it
-cannot reproduce a column value. `amcaninclude=false` (`pg_fts_am.c:3332`), so
+cannot reproduce a column value. `amcaninclude=false` (`pg_fts_am.c`), so
 there is no covering `INCLUDE` either.
 
 Consequence for counting: `count(*)`/`EXISTS` need no attribute but the planner
 still includes the `@@@` restriction column in the IOS coverage check, so with
 `amcanreturn=false` they fall back to a **bitmap (or plain index) scan** — every
-matching TID is visited (`bm25_canreturn`, `pg_fts_am_scan.c:1144`).
+matching TID is visited (`bm25_canreturn`, `pg_fts_am_scan.c`).
 The **fast count** is therefore the explicit
-`fts_count(regclass, ftsquery)` (`pg_fts--0.3.2.sql:299`), which counts
+`fts_count(regclass, ftsquery)`, which counts
 matches in bulk from the index using the visibility map, probing the heap only
 for not-all-visible pages — no per-tuple executor round-trips.
 
@@ -91,7 +91,7 @@ MVCC-correct bulk-count primitive. Callers wanting a fast count must call
 
 **Two different things share the name.** (a) The PG19 in-core **`REPACK` command**
 (renamed `CLUSTER` + a new `CONCURRENTLY` mode) rewrites the *table* and then
-rebuilds every index via the standard REINDEX path (`repack.c:515`) — pg_fts is
+rebuilds every index via the standard REINDEX path (`repack.c`) — pg_fts is
 rebuilt correctly by it, exactly as by `VACUUM FULL` (plain and CONCURRENT both
 work; the `USING INDEX <bm25>` form is rejected because `amclusterable=false`,
 which is correct — BM25 order is query-dependent). Note: `REPACK ... CONCURRENTLY`'s
@@ -103,44 +103,40 @@ code properties are all satisfied, but an isolation test is a good future add.
 
 - **VACUUM + `fts_merge()`** — the size-tiered segment merge. VACUUM's
   `amvacuumcleanup` folds pending docs into a segment and merges;
-  `fts_merge(regclass)` (`pg_fts--0.3.2.sql:344`) forces it on demand.
-  `bm25_merge_segments` (`pg_fts_am.c:2120`) coalesces similarly-sized segments
-  and **physically drops tombstoned docs** (`pg_fts_am.c:25`,
-  `bm25_bulkdelete` comment `pg_fts_am.c:1368,1414`).
+  `fts_merge(regclass)` forces it on demand.
+  `bm25_merge_segments` (`pg_fts_am.c`) coalesces similarly-sized segments
+  and **physically drops tombstoned docs** (`pg_fts_am.c`,
+  `bm25_bulkdelete` comment `pg_fts_am.c`).
 - **REINDEX / REINDEX CONCURRENTLY** — full rebuild.
 
-Honest gap: the merge leaves superseded blocks unreferenced; they are reclaimed
-only by REINDEX ("Old blocks are left unreferenced and reclaimed by REINDEX (a
-page recycler is future work)", `pg_fts--0.3.2.sql`). So `fts_merge()`
-compacts *logical* content (fewer segments, tombstones gone) but does not shrink
-the physical file — REINDEX is the only way to reclaim that space. There is **no
-online index REPACK beyond VACUUM+`fts_merge()` and REINDEX**.
+`fts_merge()` compacts *logical* content (fewer segments, tombstones gone) but does
+not shrink the physical file.  `fts_vacuum(regclass)` does: it relocates live pages to
+the front of the file and truncates the tail, under an AccessExclusiveLock.  REINDEX and
+REINDEX CONCURRENTLY also reclaim the space.
 
 ### 4. Feature parity vs. pg_search/Tantivy, ZomboDB/Elasticsearch, tsvector/GIN
 
 **HAS:**
 - BM25 (Okapi) + variants (lucene/robertson/atire/bm25+) and **BM25F**
-  multi-field weighting (`fts_bm25f`, `pg_fts--0.3.2.sql:177`).
+  multi-field weighting (`fts_bm25f`).
 - Rich query language: boolean, phrase `"a b c"`, `NEAR(...)`, prefix `term*`,
-  fuzzy `term~k`, regex `/re/` (README 28-34; `sql/pg_fts.sql:147-271,416-426`).
+  fuzzy `term~k`, regex `/re/` (`sql/pg_fts.sql`).
 - `<=>` relevance **ordering index scan** (no Sort) via block-max WAND /
-  MaxScore (`pg_fts_am_scan.c:1197`, `pg_fts--0.3.2.sql:336`).
-- Fast MVCC-correct bulk count `fts_count` (`pg_fts--0.3.2.sql:299`).
-- Highlight / snippet (`fts_highlight`, `fts_snippet`, `pg_fts--0.3.2.sql:188,195`).
-- MVCC-correct tombstone deletes (`bm25_bulkdelete`, `pg_fts_am.c:2971`).
-- Oversized-document handling (one-doc segments, `pg_fts_am.c:2566`).
+  MaxScore (`pg_fts_am_scan.c`).
+- Fast MVCC-correct bulk count `fts_count`.
+- Highlight / snippet (`fts_highlight`, `fts_snippet`).
+- MVCC-correct tombstone deletes (`bm25_bulkdelete`, `pg_fts_am.c`).
+- Oversized-document handling (one-doc segments, `pg_fts_am.c`).
 - Full WAL logging via GenericXLog → crash recovery + physical replication
-  safety, no custom resource manager (`pg_fts_am.c:26-28`; 0 raw-write sites).
+  safety, no custom resource manager (`pg_fts_am.c`; 0 raw-write sites).
 
 **HONEST GAPS:**
-- No parallel scan (`amcanparallel=false`, `pg_fts_am.c:3328`; parallel-scan
-  hooks all `NULL`, `:3362-3364`) → **single-threaded query execution**.
+- No parallel scan (`amcanparallel=false`, `pg_fts_am.c`; parallel-scan
+  hooks all `NULL`) → **single-threaded query execution**.
 - No index-only / covering scan (`amcanreturn`→false, `amcaninclude=false`).
 - No faceting / aggregation Custom Scan pushdown (only count-pushdown exists).
-- No impact-ordered postings — docid-ordered only (README 62-64).
-- Configured analysis inherits the 16,383-position cap; long-document proximity
-  can miss matches beyond it. Modifier (prefix/fuzzy/regex) ranking uses the
-  heap fallback.
+- No impact-ordered postings — docid-ordered only.
+- Modifier (prefix/fuzzy/regex) ranking uses the heap fallback.
 
 Versus Elasticsearch/Tantivy this is a single-node, single-threaded-per-query
 engine with no distributed aggregation; versus tsvector/GIN it adds real BM25
@@ -152,11 +148,11 @@ cannot provide, at the cost of GIN's parallel-scan and mature-tooling maturity.
 **No — it is a re-platform, not a drop-in.** Three reasons, all code-backed:
 
 **(a) Different API, no transparent shim.** pg_fts uses `ftsdoc`/`ftsquery` with
-`@@@` (`pg_fts--0.3.2.sql:130`) and `<=>` (`pg_fts--0.3.2.sql:319`), not
+`@@@` and `<=>`, not
 `tsvector`/`tsquery`/`@@`. Ranking is `fts_bm25`/`<=>`, not `ts_rank`. There is
-a **migration helper** `tsquery_to_ftsquery()` (`pg_fts_migrate.c:130`, faithful
+a **migration helper** `tsquery_to_ftsquery()` (`pg_fts_migrate.c`, faithful
 `&→AND`, `|→OR`, `!→NOT`, `<N>→FTS_OP_PHRASE` preserving the gap) and an
-ASSIGNMENT **cast** (`pg_fts--0.3.2.sql:214`) so existing tsquery values
+ASSIGNMENT **cast** so existing tsquery values
 flow into `@@@`, but there is **no transparent operator/type shim** — queries,
 index DDL (`USING fts (to_ftsdoc(...))`) and ranking calls must be rewritten.
 
@@ -169,7 +165,7 @@ provisioning step, not automatic.
 **(c) Physical replication + crash recovery ARE safe.** Every page write goes
 through GenericXLog (15 `GenericXLogStart` cycles; zero raw-WAL/buffer-dirty
 sites), so the index is fully WAL-logged and replicated on a physical standby
-with no custom resource manager (`pg_fts_am.c:26-28`).
+with no custom resource manager (`pg_fts_am.c`).
 
 Bottom line: physical replicas and crash recovery are covered transparently;
 moving a tsvector/GIN workload to pg_fts is a deliberate migration (rewrite

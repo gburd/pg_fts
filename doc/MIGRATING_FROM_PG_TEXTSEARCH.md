@@ -52,8 +52,8 @@ Notes:
 - **If you use phrase queries, read this before benchmarking pg_fts against
   pg_textsearch.** Two things will otherwise surprise you:
   1. **Phrase syntax uses double quotes.** `to_ftsquery('english', '"united
-     states"')` is a phrase; single quotes give a plain conjunction
-     (`'unit' & 'state'`), which matches far more rows. We published a benchmark
+     states"')` is a phrase; without them, or with single quotes, the words are
+     only ANDed (`'unit' & 'state'`), which matches far more rows. We published a benchmark
      number that was wrong for exactly this reason.
   2. **Add `WITH (positions = on)` at `CREATE INDEX` time.** It defaults to *off*,
      and without it a phrase cannot be verified from the index — the scan falls
@@ -78,12 +78,17 @@ one `to_ftsdoc(...)`:
 ```sql
 -- multi-field, single index key (like-for-like with a concatenated bm25 index)
 CREATE INDEX docs_fts ON docs
-  USING fts (to_ftsdoc('english', subject || ' ' || from_ || ' ' || body));
+  USING fts (to_ftsdoc('english', coalesce(subject, '') || ' ' ||
+                                  coalesce(from_, '') || ' ' || coalesce(body, '')));
 
 SELECT id FROM docs
- WHERE to_ftsdoc('english', subject || ' ' || from_ || ' ' || body)
+ WHERE to_ftsdoc('english', coalesce(subject, '') || ' ' ||
+                            coalesce(from_, '') || ' ' || coalesce(body, ''))
        @@@ to_ftsquery('english', 'q');
 ```
+
+Without `coalesce`, one NULL column makes the whole expression NULL and the row is
+not indexed.
 
 This is a faithful port of a concatenated-text `<@>` index and has no ranking
 regression relative to it. Per-field BM25F weighting (scoring a term higher when
