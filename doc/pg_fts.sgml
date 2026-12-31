@@ -76,6 +76,10 @@
       are 1..k token positions apart, in either order. Chaining is left
       associative; use parentheses to change grouping. AND/NOT operands have
       no positional span and are rejected inside text proximity.
+      A word that the configuration stores as several terms counts as one
+      position when it is an operand, so <literal>a p/1 pkg-config</literal>
+      finds <literal>a pkg-config</literal>.  Each further such word that lies
+      between two operands counts as all the positions it takes.
       Exact <literal>&lt;-&gt;</literal> and <literal>&lt;N&gt;</literal>
       measure the gap from the left match's end to the right match's start.
       <literal>&lt;0&gt;</literal> permits the same position. Quoted phrases
@@ -104,11 +108,17 @@
       are alternatives.  <literal>pkg-config</literal> requires
       <literal>pkg-config</literal>, <literal>pkg</literal> and
       <literal>config</literal>; inside a phrase they must be adjacent, as they
-      are in the document.  An e-mail address or a plain URL works unquoted.  Put
-      a file path, or a URL with a port, <literal>?</literal> or
-      <literal>#</literal>, in single quotes
-      (<literal>'/etc/passwd'</literal>): those characters are query syntax or
-      separators.
+      are in the document.  An e-mail address works unquoted, and so does a
+      path or URL whose words are joined by single <literal>-</literal>,
+      <literal>.</literal> or <literal>/</literal> characters or by
+      <literal>_</literal>, such as <literal>src/foo_bar.c</literal>.  Put any
+      other path or URL in single quotes (<literal>'/etc/passwd'</literal>): one
+      with a leading <literal>/</literal>, a <literal>/</literal> or
+      <literal>.</literal> next to a <literal>_</literal>
+      (<literal>src/_build</literal>, <literal>src/__init__.py</literal>), a
+      trailing <literal>_</literal>, a port, or a <literal>?</literal>,
+      <literal>#</literal>, <literal>%</literal> or <literal>+</literal>.  Those
+      characters are query syntax or separators.
      </para>
     </listitem>
    </varlistentry>

@@ -245,11 +245,17 @@ associative; parentheses change grouping. All matching spans are retained.
 For example, `(a w/3 b) w/5 c` puts `c` near either outside edge of the `a`/`b`
 match. `p/N` and `NEAR` retain their historical ordered endpoint semantics.
 AND/NOT directly inside proximity are rejected because they have no span.
+A word that the configuration stores as several terms counts as one position when it is
+an operand, so `a p/1 pkg-config` finds `a pkg-config`.  Each further such word that lies
+between two operands counts as all the positions it takes.
 
 A word of the query stands for every term the configuration makes of it, as in
 `plainto_tsquery`: `pkg-config` requires `pkg-config`, `pkg` and `config`.  An e-mail
-address or a plain URL works unquoted.  Put a file path, or a URL with a port, `?` or
-`#`, in single quotes, because those characters are query syntax or separators:
+address works unquoted, and so does a path or URL whose words are joined by single `-`,
+`.` or `/` characters or by `_`, such as `src/foo_bar.c`.  Put any other path or URL in
+single quotes: one with a leading `/`, a `/` or `.` next to a `_` (`src/_build`,
+`src/__init__.py`), a trailing `_`, a port, or a `?`, `#`, `%` or `+`.  Those
+characters are query syntax or separators:
 `to_ftsquery('english', $$'/etc/passwd'$$)`.  Words over
 2,047 bytes are not indexed (a NOTICE says so); PostgreSQL's own text search has the
 same limit.
