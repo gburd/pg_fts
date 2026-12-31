@@ -114,6 +114,35 @@ SELECT q, to_ftsquery('english', q) AS parsed, to_ftsdoc('english', d) @@@ to_ft
  pg_cl*                    | ('pg' & 'cl'*)                                                  | t
 (9 rows)
 
+-- the parts of a prefix or fuzzy word stay together too, and any run of '_' joins
+SELECT q, to_ftsquery('english', q) AS parsed, to_ftsdoc('english', d, 'A') @@@ to_ftsquery('english', q) AS matches FROM (VALUES
+  ('pg_class:A*', 'pg_class'), ('pg_class:*A', 'pg_class'), ('vacuum -pg_cl*', 'vacuum speed'), ('vacuum -pg_cl*', 'vacuum pg_class'),
+  ('vacuum -pg_class~1', 'vacuum speed'), ('vacuum -pg_class~1', 'vacuum pg_clasz'), ('"pg_cl* size"', 'pg_class size'),
+  ('"pg_cl* size"', 'pg x class size'), ('vacuum -foo__bar', 'vacuum speed'), ('vacuum -foo__bar', 'vacuum foo__bar'),
+  ('status:bad-request', 'status of my request'), ('status:bad_request', 'status request'), ('cc:bad@example.com', 'cc example.com')) v(q, d);
+         q          |                         parsed                         | matches 
+--------------------+--------------------------------------------------------+---------
+ pg_class:A*        | ('pg':A & 'class'*:A)                                  | t
+ pg_class:*A        | ('pg':A & 'class'*:A)                                  | t
+ vacuum -pg_cl*     | ('vacuum' & !('pg' & 'cl'*))                           | t
+ vacuum -pg_cl*     | ('vacuum' & !('pg' & 'cl'*))                           | f
+ vacuum -pg_class~1 | ('vacuum' & !('pg' & 'class'~1))                       | t
+ vacuum -pg_class~1 | ('vacuum' & !('pg' & 'class'~1))                       | f
+ "pg_cl* size"      | (('pg' <-> 'cl'*) <-> 'size')                          | t
+ "pg_cl* size"      | (('pg' <-> 'cl'*) <-> 'size')                          | f
+ vacuum -foo__bar   | ('vacuum' & !('foo' & 'bar'))                          | t
+ vacuum -foo__bar   | ('vacuum' & !('foo' & 'bar'))                          | f
+ status:bad-request | ('status' & (('bad-request' & 'bad') & 'request'))     | f
+ status:bad_request | ('status' & ('bad' & 'request'))                       | f
+ cc:bad@example.com | ('cc' & (('bad' & 'example.com') | 'bad@example.com')) | f
+(13 rows)
+
+SELECT to_ftsquery('vacuum -foo_ba*') AS plain_prefix, to_ftsquery('vacuum -foo_bar~1') AS plain_fuzzy;
+         plain_prefix          |           plain_fuzzy           
+-------------------------------+---------------------------------
+ ('vacuum' & !('foo' & 'ba'*)) | ('vacuum' & !('foo' & 'bar'~1))
+(1 row)
+
 -- a very long query is rewritten without recursion
 SELECT length(to_ftsquery('english', repeat('quick ', 60000) || 'the x-ray')::text) AS long_query;
  long_query 
