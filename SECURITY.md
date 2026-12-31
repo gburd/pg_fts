@@ -23,12 +23,12 @@ release notes if you want it.
 
 ## Supported versions
 
-Security fixes are made in a new release of the current **1.18.x** line only.
+Security fixes are made in a new release of the current **1.19.x** line only.
 Every release from 0.2.0 on upgrades to it in place (`ALTER EXTENSION pg_fts UPDATE`).
 
 | Version          | Supported |
 |------------------|-----------|
-| latest 1.18.x    | Yes       |
+| latest 1.19.x    | Yes       |
 | anything earlier | No        |
 
 ## Security surface: `trusted = true`

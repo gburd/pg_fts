@@ -1702,14 +1702,26 @@ typedef struct BM25MetaPageDataV3
 } BM25MetaPageDataV3;
 
 /*
+ * Refuse a metapage of a later format, which this build would misread.
+ *
  * A metapage listing more segments than segs[] holds is corrupt: every reader
  * loops `s < nsegments` over segs[], so reject it here, in the integer domain,
  * before any of them indexes the array.  Called by bm25_meta_from_page (every
  * copy of the metapage) and bm25_meta_upcast_page (every in-place writer).
  */
 static void
-bm25_check_nsegments(uint32 nsegments)
+bm25_check_meta_image(const BM25MetaPageData *raw)
 {
+	uint32		nsegments = raw->nsegments;
+
+	if (raw->version > BM25_VERSION)
+		ereport(ERROR,
+				(errcode(ERRCODE_INDEX_CORRUPTED),
+				 errmsg("a pg_fts index has on-disk format version %u, but this build supports versions %u..%u",
+						raw->version, BM25_VERSION_DOCLEN_INLINE, BM25_VERSION),
+				 errhint("Install the pg_fts release that wrote it, or REINDEX the index.")));
+	if (raw->version < BM25_VERSION || raw->nsegments_v5 != BM25_NSEGMENTS_V5)
+		nsegments |= (uint32) raw->nsegments_v5 << 16;
 	if (nsegments > BM25_MAX_SEGMENTS)
 		ereport(ERROR,
 				(errcode(ERRCODE_INDEX_CORRUPTED),
@@ -1735,7 +1747,7 @@ bm25_meta_from_page(Page page, BM25MetaPageData *out)
 					 "v3/v4 metapage head layout diverged");
 	StaticAssertStmt(offsetof(BM25SegMetaV3, dictindexstart) == offsetof(BM25SegMeta, dictindexstart),
 					 "v3/v4 segmeta head layout diverged");
-	bm25_check_nsegments(raw->nsegments);	/* same offset in v3 and v4 */
+	bm25_check_meta_image(raw);	/* what it reads is at the same offset in v3 and v4 */
 
 	if (raw->version >= BM25_VERSION_DOCLEN_SIDECAR)
 	{
@@ -1774,12 +1786,12 @@ bm25_meta_from_page(Page page, BM25MetaPageData *out)
 }
 
 /*
- * Upcast an older metapage to the current layout and version under the caller's
- * exclusive lock, via GenericXLog, so subsequent in-place struct writes are
- * correct, and an older library refuses segments it would misread.  Idempotent:
- * a no-op if the page is current.  MUST be called (under the
- * metapage's exclusive lock, before read-modify-writing it) by every path that
- * mutates the metapage in place (add-segment, merge, bulkdelete livedocs swap).
+ * Upcast a v3 metapage to the v4 in-place layout under the caller's exclusive
+ * lock, via GenericXLog, so subsequent in-place struct writes are correct.
+ * Idempotent: a no-op if the page is already v4 or later (bm25_meta_add_segment
+ * makes an index v5).  MUST be called (under the metapage's exclusive lock,
+ * before read-modify-writing it) by every path that mutates the metapage in place
+ * (add-segment, merge, bulkdelete livedocs swap).
  * `page` is a GenericXLog-registered writable copy.
  */
 static void
@@ -1789,15 +1801,12 @@ bm25_meta_upcast_page(Page page)
 	BM25MetaPageData *m;
 
 	m = BM25PageGetMeta(page);
-	bm25_check_nsegments(m->nsegments);
+	bm25_check_meta_image(m);
 	if (m->version >= BM25_VERSION_DOCLEN_SIDECAR)
-	{
-		m->version = BM25_VERSION;	/* v4 has the same layout */
 		return;
-	}
 
 	bm25_meta_from_page(page, &tmp);	/* read v3 into a v4-shaped temp */
-	tmp.version = BM25_VERSION;
+	tmp.version = BM25_VERSION_DOCLEN_SIDECAR;
 	MemSet(m, 0, sizeof(BM25MetaPageData));
 	memcpy(m, &tmp, sizeof(BM25MetaPageData));
 	((PageHeader) page)->pd_lower =
@@ -1814,7 +1823,7 @@ bm25_fill_metapage(Page page)
 	meta = BM25PageGetMeta(page);
 	MemSet(meta, 0, sizeof(BM25MetaPageData));
 	meta->magic = BM25_MAGIC;
-	meta->version = BM25_VERSION;
+	meta->version = BM25_VERSION_DOCLEN_SIDECAR;	/* v5: see bm25_meta_add_segment */
 	meta->ndocs = 0;
 	meta->sumdoclen = 0;
 	meta->nsegments = 0;
@@ -4245,7 +4254,7 @@ bm25_meta_add_segment(Relation index, const BM25SegMeta *seg, BM25PendingClear *
 	GenericXLogState *state;
 	Page		page;
 	BM25MetaPageData *m;
-	double		noterms = (pc == NULL) ? bm25_segment_noterms(index, seg, NULL) : 0;
+	double		noterms = bm25_segment_noterms(index, seg, NULL);
 
 	LockBuffer(buf, BUFFER_LOCK_EXCLUSIVE);
 	state = GenericXLogStart(index);
@@ -4262,6 +4271,12 @@ bm25_meta_add_segment(Relation index, const BM25SegMeta *seg, BM25PendingClear *
 		}
 		m->segs[m->nsegments] = *seg;
 		m->nsegments++;
+	}
+	/* only here: a merge has such an entry in its output if an input had it */
+	if (noterms > 0)
+	{
+		m->version = BM25_VERSION;
+		m->nsegments_v5 = BM25_NSEGMENTS_V5;
 	}
 	m->generation++;			/* directory changed: invalidate concurrent scan snapshots */
 	if (pc == NULL)

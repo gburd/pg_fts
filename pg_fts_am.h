@@ -21,8 +21,9 @@
 #include "storage/itemptr.h"
 
 #define BM25_MAGIC			0x42324635	/* "B2F5" */
-#define BM25_VERSION		5		/* v5: documents without terms are indexed
-										 * (BM25_DICT_NOTERMS); the layout is v4's.
+#define BM25_VERSION		5		/* v5: a segment lists documents without terms
+										 * (BM25_DICT_NOTERMS).  The layout is v4's,
+										 * and an index with no such document stays v4.
 										 * v4: per-segment doclen sidecar (1 quantized
 										 * byte/doc) replacing the per-posting doclen FOR
 										 * column; v3 (inline doclen) still read.  v3:
@@ -115,7 +116,20 @@ typedef struct BM25MetaPageData
 	double		ndocs;			/* corpus N: documents that have terms (all live
 								 * segments + pending, minus tombstones) */
 	double		sumdoclen;		/* corpus sum(doclen) -> avgdl */
-	uint32		nsegments;		/* number of live segment descriptors */
+	/*
+	 * Number of live segment descriptors.  This was one uint32 before v5; the
+	 * high half is BM25_NSEGMENTS_V5 in a v5 index and else 0.  Releases before
+	 * 1.19.0 look at the version for queries and inserts but not in every
+	 * maintenance path, and a merge there would take BM25_DICT_NOTERMS for a
+	 * term.  They all refuse an impossible number of segments.
+	 */
+#ifdef WORDS_BIGENDIAN
+	uint16		nsegments_v5;
+	uint16		nsegments;
+#else
+	uint16		nsegments;
+	uint16		nsegments_v5;
+#endif
 	BlockNumber pendinghead;	/* first pending page, or InvalidBlockNumber */
 	BlockNumber pendingtail;	/* last pending page, for O(1) append */
 	uint32		npending;		/* number of pending (unmerged) documents */
@@ -133,6 +147,8 @@ typedef struct BM25MetaPageData
 	 */
 	uint32		generation;
 } BM25MetaPageData;
+
+#define BM25_NSEGMENTS_V5	0x8000
 
 #define BM25PageGetMeta(page) \
 	((BM25MetaPageData *) PageGetContents(page))

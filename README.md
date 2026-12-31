@@ -270,7 +270,9 @@ spacing: `to_ftsquery('english','"breach of contract"')` yields
 `'breach' <2> 'contract'`. Exact `<N>` includes `<0>` for the same position.
 Inside a phrase `&`, `|`, `!`, `-`, `(`, `)`, `,` and `<` only separate words, and with a
 configuration a sign belongs to the number after it, as in `phraseto_tsquery`:
-`"covid -19"` finds `covid-19`.
+`"covid -19"` finds `covid-19`.  A prefix is matched as written, and the configuration
+stores `covid-19` as `covid` and `-19`, so write `covid-1* | "covid -1*"` to find both
+`covid-1b` and `covid-19`.
 Prefix, fuzzy and regex terms work positionally inside phrases. Prefixes may
 also carry weights (`attorn*:A`); fuzzy+weight and regex modifiers error.
 
@@ -547,6 +549,16 @@ AccessExclusiveLock), so a REINDEX is no longer the only way to reclaim them.  A
 index with segments merged by 1.5.0-1.5.2 that was never reindexed (1.5.3 asked for
 it) now ranks them without reading past a block, but their length normalisation is
 still approximate: REINDEX them (CHANGELOG 1.16.0).
+
+1.19.0 indexes documents without any words, so that a negation finds them.  Such rows
+that were indexed earlier stay missing from negations until a REINDEX; if you have none,
+nothing is needed.  When an index first stores such a document, its format version goes
+from 4 to 5, and older releases refuse it: with "on-disk format version 5", or with
+"metapage is corrupt: it lists 2147483651 segments" (or a similar number).  It is not
+corrupt.  So install the new library on physical standbys before the primary, reconnect
+sessions that were open during the upgrade, and REINDEX such an index if you go back to
+an older release.  Do not go back to a release before 1.15.0, which does not refuse it.
+An index without such documents stays at version 4 and works with either release.
 
 1.18.8 does not change the on-disk format.  It fixes how some documents are analyzed,
 and values an earlier release computed stay as they are until recomputed:

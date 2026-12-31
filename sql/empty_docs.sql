@@ -156,5 +156,40 @@ SELECT count(*) FROM ed_last WHERE to_ftsdoc('simple', body) @@@ '!word';
 VACUUM ed_last;
 SELECT fts_count('ed_last_fts', 'word') AS word, fts_count('ed_last_fts', '!word') AS not_word;
 
-DROP TABLE ed_on, ed_off, ed_last, ed_q;
-DROP FUNCTION ed_doc, ed_check, ed_state;
+-- An index of an earlier release, which left documents without terms out: the same
+-- bytes as one that was not maintained while they were inserted.  It keeps format
+-- version 4 until a segment lists such a document.  Then releases that would take
+-- that entry for a term must refuse it: they check the segment count everywhere
+-- (at most 128, in 4 bytes), but not the version.
+CREATE FUNCTION ed_format(idx regclass, OUT version int, OUT old_release_refuses boolean) LANGUAGE sql AS $$
+  SELECT get_byte(b, 4) + get_byte(b, 7), greatest(get_byte(b, 24), get_byte(b, 27)) >= 128
+    FROM pg_read_binary_file(pg_relation_filepath(idx), 24, 32) b $$;
+CREATE TABLE ed_v4 (id int, d ftsdoc) WITH (autovacuum_enabled = off);
+CREATE INDEX ed_v4_fts ON ed_v4 USING fts (d);
+INSERT INTO ed_v4 SELECT g, 'a b' FROM generate_series(1, 100) g;
+UPDATE pg_index SET indisready = false WHERE indexrelid = 'ed_v4_fts'::regclass;
+INSERT INTO ed_v4 SELECT g, '' FROM generate_series(101, 110) g;
+UPDATE pg_index SET indisready = true WHERE indexrelid = 'ed_v4_fts'::regclass;
+VACUUM ed_v4;
+CHECKPOINT;
+SELECT f.*, fts_count('ed_v4_fts', '!a') AS found, s.ndocs FROM ed_format('ed_v4_fts') f, fts_index_stats('ed_v4_fts') s;
+INSERT INTO ed_v4 SELECT g, 'a c' FROM generate_series(111, 210) g;
+VACUUM ed_v4;
+CHECKPOINT;
+SELECT f.*, fts_count('ed_v4_fts', '!a') AS found, s.ndocs FROM ed_format('ed_v4_fts') f, fts_index_stats('ed_v4_fts') s;
+INSERT INTO ed_v4 SELECT g, '' FROM generate_series(211, 215) g;
+VACUUM ed_v4;
+SELECT fts_merge('ed_v4_fts') IS NOT NULL AS merged;
+CHECKPOINT;
+SELECT f.*, fts_count('ed_v4_fts', '!a') AS found, s.ndocs, fts_index_nsegments('ed_v4_fts') AS segments
+  FROM ed_format('ed_v4_fts') f, fts_index_stats('ed_v4_fts') s;
+REINDEX INDEX ed_v4_fts;
+SELECT fts_count('ed_v4_fts', '!a') AS found, ndocs FROM fts_index_stats('ed_v4_fts');
+DELETE FROM ed_v4 WHERE d::text = '';
+VACUUM ed_v4;
+REINDEX INDEX ed_v4_fts;
+CHECKPOINT;
+SELECT * FROM ed_format('ed_v4_fts');
+
+DROP TABLE ed_on, ed_off, ed_last, ed_q, ed_v4;
+DROP FUNCTION ed_doc, ed_check, ed_state, ed_format;

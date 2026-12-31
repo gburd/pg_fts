@@ -48,7 +48,7 @@
         buildFor = postgresql:
           pkgs.stdenv.mkDerivation {
             pname = "pg_fts";
-            version = "1.18.8";
+            version = "1.19.0";
             src = ./.;
 
             nativeBuildInputs = [ postgresql.pg_config pkgs.clang ];
@@ -65,7 +65,7 @@
               install -D -m 755 -t $out/lib pg_fts.so 2>/dev/null || \
                 install -D -m 755 -t $out/lib pg_fts.dylib
               install -D -m 644 -t $out/share/postgresql/extension pg_fts.control
-              install -D -m 644 -t $out/share/postgresql/extension pg_fts--1.18.8.sql
+              install -D -m 644 -t $out/share/postgresql/extension pg_fts--1.19.0.sql
               install -D -m 644 -t $out/share/postgresql/extension pg_fts--0.2.0--0.2.1.sql
               install -D -m 644 -t $out/share/postgresql/extension pg_fts--0.2.1--0.2.2.sql
               install -D -m 644 -t $out/share/postgresql/extension pg_fts--0.2.2--0.2.3.sql
@@ -150,6 +150,7 @@
               install -D -m 644 -t $out/share/postgresql/extension pg_fts--1.18.5--1.18.6.sql
               install -D -m 644 -t $out/share/postgresql/extension pg_fts--1.18.6--1.18.7.sql
               install -D -m 644 -t $out/share/postgresql/extension pg_fts--1.18.7--1.18.8.sql
+              install -D -m 644 -t $out/share/postgresql/extension pg_fts--1.18.8--1.19.0.sql
               runHook postInstall
             '';
 

@@ -2,6 +2,65 @@
 
 All notable changes to pg_fts are documented here.
 
+## 1.19.0 - 2026-12-31
+
+A negation now finds documents without words and covers a whole word, quoted phrases
+accept punctuation, and a large query stops when it is cancelled.  No SQL objects change
+(`ALTER EXTENSION pg_fts UPDATE TO '1.19.0'`).  An index that stores a document without
+words gets format version 5.  Other indexes stay at version 4, versions 3 and 4 are read as
+before, and no REINDEX is forced.
+
+### Before you upgrade
+
+These apply to indexes with documents that have no words (empty text, or only stopwords):
+
+- Older releases refuse a version 5 index, with "on-disk format version 5" or with
+  "metapage is corrupt: it lists 2147483651 segments" (or a similar number).  It is not
+  corrupt.  To go back to 1.15.0 or later, REINDEX it there.  Releases before 1.15.0 do not
+  refuse it in VACUUM and merges, and damage it.
+- With physical replication, install the new library on the standbys first.
+- Reconnect sessions that were open during the upgrade: they still run the old library.
+
+### Fixed
+
+- A negation did not match documents without any words through the index: `!zzz` over
+  1,000 rows of which 100 are empty returned 900, and 1,000 without the index.  Rows that
+  an earlier release indexed stay missing until a REINDEX; new ones are found.
+- A NOT covers a word that the parser splits: `-10:30`, `-std::vector` and `-k1=v1`
+  exclude only documents that have both parts.
+- Inside a quoted phrase `&`, `|`, `!`, `-`, `(`, `)`, `,` and `<` separate words instead
+  of raising a syntax error.
+- A query over a very large match set could run on for seconds after a cancel or
+  `statement_timeout`: 4.3 s for a negation over 30 million rows, now under 0.1 s.
+
+### Changed: check your queries
+
+- With a configuration, a sign in a quoted phrase belongs to its number, as in
+  `phraseto_tsquery`: `"covid -19"` finds `covid-19`, and `"size +5"` no longer finds
+  `size 5`.
+- A negated word next to `w/N`, `p/N` or `<->` is an error also if the parser splits it, as
+  in `-10:30 w/3 noon`.
+- `fts_index_segments` counts documents without words in `ndocs`.  `fts_index_stats` does
+  not, because BM25 averages over documents that can hold a word.
+
+@@PERF@@
+### Known issues
+
+- The ranking limits listed under 1.18.8 remain.  A distance has no statistics when the
+  plan sorts over a UNION ALL, an inheritance parent, a table with only partial fts
+  indexes, a view that computes the text, or inside an SQL function (ROADMAP I42), nor in
+  some first queries of a session.
+- A prefix is matched as written: `covid-1*` does not find `covid-19`.  Write
+  `covid-1* | "covid -1*"`.
+- `"salt / pepper"` is still a syntax error, because `/` starts a regular expression there
+  too.  `"/etc/passwd file"` and `"vitamin:A dose"` do not find their own text.
+- `fts_anomalous_docs` can take long to cancel if `max_df` is set high.
+
+### Tests
+
+- New regression test `empty_docs`.  `corpus_stats` no longer fails while another session
+  holds a snapshot.
+
 ## 1.18.8 - 2026-12-31
 
 A security and correctness release from a review of the whole project.  Upgrade
