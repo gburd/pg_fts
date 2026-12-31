@@ -212,7 +212,7 @@
               else buildFor pgt;
             proveTests = if hooks
               then "t/014_flush_publish_window.pl t/015_cache_rebuild_error.pl"
-              else "t/003_corruption.pl t/004_encodings.pl t/005_concurrency.pl t/006_concurrent_extend.pl t/007_segment_cap.pl t/008_vacuum_reclaim.pl t/010_vacuum_delete_heavy.pl t/011_shared_doclen.pl t/012_concurrent_flush.pl t/013_ranked_flush_race.pl t/014_flush_publish_window.pl t/015_cache_rebuild_error.pl t/016_crash_safety.pl";
+              else "t/003_corruption.pl t/004_encodings.pl t/005_concurrency.pl t/006_concurrent_extend.pl t/007_segment_cap.pl t/008_vacuum_reclaim.pl t/010_vacuum_delete_heavy.pl t/011_shared_doclen.pl t/012_concurrent_flush.pl t/013_ranked_flush_race.pl t/014_flush_publish_window.pl t/015_cache_rebuild_error.pl t/016_crash_safety.pl t/017_merge_leftovers.pl";
             # One prefix (symlinks, no rebuild) that has pgt's server binaries +
             # perl harness AND pg_fts's extension files.  initdb/postgres run
             # from their real store paths (rpaths intact -- unlike a cp of the
