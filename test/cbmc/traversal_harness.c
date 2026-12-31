@@ -227,7 +227,7 @@ wand_block_max_contrib(WandCursor *c)
 	return c->pblkbound[c->blkstart + c->cur];
 }
 
-/* qsort over ScoredTid with cmp_scored_desc (insertion sort: tiny inputs) */
+/* sort_scored_desc over ScoredTid (insertion sort: tiny inputs) */
 static int cmp_scored_desc(const void *a, const void *b);
 static void
 model_qsort(void *base, size_t n, size_t sz, int (*cmp) (const void *, const void *))
@@ -246,7 +246,7 @@ model_qsort(void *base, size_t n, size_t sz, int (*cmp) (const void *, const voi
 			h[j - 1] = t;
 		}
 }
-#define qsort(b, n, s, c) model_qsort((b), (n), (s), (c))
+#define sort_scored_desc(b, n) model_qsort((b), (n), sizeof(ScoredTid), cmp_scored_desc)
 
 /* VERBATIM pg_fts_am_scan.c wand_cursor_before */
 static inline bool
@@ -413,7 +413,7 @@ topk_add(TopK *t, const ItemPointerData *tid, double score)
 static int
 topk_finish(TopK *t, ScoredTid **out)
 {
-	qsort(t->h, t->n, sizeof(ScoredTid), cmp_scored_desc);
+	sort_scored_desc(t->h, t->n);
 	*out = t->h;
 	return t->n;
 }

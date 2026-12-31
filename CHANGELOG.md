@@ -16,8 +16,9 @@ These apply to indexes with documents that have no words (empty text, or only st
 
 - Older releases refuse a version 5 index, with "on-disk format version 5" or with
   "metapage is corrupt: it lists 2147483651 segments" (or a similar number).  It is not
-  corrupt.  To go back to 1.15.0 or later, REINDEX it there.  Releases before 1.15.0 do not
-  refuse it in VACUUM and merges, and damage it.
+  corrupt.  To go back to 1.14.1 or later, run VACUUM first and REINDEX it there.
+- 1.14.0 and earlier do not refuse it, and their VACUUM and merges crash the server.  Do not
+  go back to them, and restart the server after upgrading from one.
 - With physical replication, install the new library on the standbys first.
 - Reconnect sessions that were open during the upgrade: they still run the old library.
 
@@ -70,6 +71,8 @@ documents and the last three use 3 million:
   `covid-1* | "covid -1*"`.
 - `"salt / pepper"` is still a syntax error, because `/` starts a regular expression there
   too.  `"/etc/passwd file"` and `"vitamin:A dose"` do not find their own text.
+- A NOT before a prefix of a split word does not exclude it: `rocks -c++11*` finds
+  documents with `c++11`.
 - `fts_anomalous_docs` can take long to cancel if `max_df` is set high.
 
 ### Tests

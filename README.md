@@ -557,8 +557,11 @@ from 4 to 5, and older releases refuse it: with "on-disk format version 5", or w
 "metapage is corrupt: it lists 2147483651 segments" (or a similar number).  It is not
 corrupt.  So install the new library on physical standbys before the primary, reconnect
 sessions that were open during the upgrade, and REINDEX such an index if you go back to
-an older release.  Do not go back to a release before 1.15.0, which does not refuse it.
-An index without such documents stays at version 4 and works with either release.
+an older release.  Run VACUUM before you go back: an older release drops the documents
+without words that are still pending.  1.14.0 and earlier do not refuse such an index, and
+their VACUUM and merges crash the server on it, so restart the server after an upgrade
+from one of those, and do not go back to them.  An index without such documents stays at
+version 4 and works with either release.
 
 1.18.8 does not change the on-disk format.  It fixes how some documents are analyzed,
 and values an earlier release computed stay as they are until recomputed:

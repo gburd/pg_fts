@@ -4275,7 +4275,7 @@ fts_index_nsegments(PG_FUNCTION_ARGS)
 		LockBuffer(buf, BUFFER_LOCK_SHARE);
 		if (BM25PageGetMeta(BufferGetPage(buf))->magic == BM25_MAGIC)
 		{
-			memcpy(&meta, BM25PageGetMeta(BufferGetPage(buf)), sizeof(meta));
+			bm25_meta_from_page(BufferGetPage(buf), &meta);
 			ok = true;
 		}
 		UnlockReleaseBuffer(buf);
