@@ -114,15 +114,16 @@ code layouts of each build, six rotated rounds), planning included:
 
 | query | 1.18.7 ms | 1.18.8 ms |
 |---|---|---|
-| rare word, top 10 | 0.054 | 0.059 |
-| word in 4,000 rows, top 10 | 0.104 | 0.110 |
-| word in 57,000 rows, top 10 | 0.760 | 0.760 |
-| three-word OR, top 10 | 0.303 | 0.308 |
-| `a & !b`, top 10 | 0.768 | 0.780 |
-| two-word OR, top 1000 | 8.263 | 1.483 |
-| two-word AND, `count(*)` | 0.671 | 0.700 |
+| rare word, top 10 | 0.054 | 0.063 |
+| word in 4,000 rows, top 10 | 0.104 | 0.114 |
+| word in 57,000 rows, top 10 | 0.757 | 0.774 |
+| three-word OR, top 10 | 0.302 | 0.307 |
+| `a & !b`, top 10 | 0.768 | 0.773 |
+| two-word OR, top 1000 | 8.266 | 1.486 |
+| two-word AND, `count(*)` | 0.667 | 0.689 |
 
-Each ranked query costs about 5 microseconds more, which shows on the fastest ones.  A
+A ranked query costs 5 to 17 microseconds more, most of it to find the index while
+planning, which shows on the fastest ones.  A
 regex on its own now reads the dictionary instead of every document: 11.8 s to 5 ms on
 another 400,000-row table.
 
