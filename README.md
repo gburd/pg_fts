@@ -424,12 +424,11 @@ Query execution
   * @@@ boolean/phrase/NEAR/prefix/fuzzy/regex plans as a bitmap scan.
   * `d <=> q` is the BM25 distance under the statistics of the fts index that covers
     `d`, whatever plan computes it, so a selected `d <=> q` is the value the rows are
-    ordered by.  EXPLAIN VERBOSE shows it as `fts_current_distance()` where the index
-    scan does the ordering, else as `fts_distance(doc, query, 'index'::regclass)`.
-    If no fts index covers the expression, inside a function that only receives the
-    document, or above a UNION ALL or a partitioned table that is joined or sorted as
-    a whole, it is a neutral score that treats every term as equally rare.  The value
-    changes as the table does, so do not index it or compare stored copies.
+    ordered by.  A partitioned table uses the statistics of all its partitions
+    together.  If no fts index covers the expression, inside a function that only
+    receives the document, or over a UNION ALL or an inheritance parent, it is a
+    neutral score that treats every term as equally rare.  The value changes as the
+    table does, so do not index it or compare stored copies.
   * ORDER BY d <=> q LIMIT k plans as an index scan (no Sort) driven by
     document-at-a-time block-max WAND (short queries) or MaxScore (>= 4 terms),
     with lazy per-column posting decode so pruned blocks never decode tf/doclen.

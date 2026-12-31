@@ -68,7 +68,8 @@ main(int argc, char **argv)
 					idf_k1p1 = idf * (k1 + 1.0);
 		int			v4;
 
-		for (v4 = 0; v4 <= 1; v4++)
+		/* 0: exact lengths, 1: rounded (sidecar), 2: stored exact, scored rounded */
+		for (v4 = 0; v4 <= 2; v4++)
 		{
 			uint32		mtf,
 						tf,
@@ -78,10 +79,19 @@ main(int argc, char **argv)
 				for (tf = 1; tf <= mtf; tf++)
 					for (dl = tf; dl <= DL_MAX; dl++)
 					{
-						uint32		sdl = v4 ? fts_byte_to_doclen(fts_doclen_to_byte(dl)) : dl;
-						double		x = floor((double) mtf * ((double) sdl / (double) tf));
+						uint32		rounded = fts_byte_to_doclen(fts_doclen_to_byte(dl));
+						uint32		wdl = v4 == 1 ? rounded : dl;	/* the writer's */
+						uint32		sdl = v4 ? rounded : dl;	/* the scorer's */
+						double		x = floor((double) mtf * ((double) wdl / (double) tf));
 						uint32		stored = (uint32) x;
+						/* wand_bound_doclen */
+#ifdef TEETH_INLINE_ROUNDED
 						double		mindl = (double) (v4 ? fts_byte_to_doclen(fts_doclen_to_byte(stored)) : stored);
+#else
+						double		mindl = v4 == 0 ? (double) stored :
+							v4 == 2 ? (double) ((uint64) stored * 8 / 9) :
+							(double) fts_byte_to_doclen(fts_doclen_to_byte(stored));
+#endif
 						double		m = (double) mtf;
 						double		score = idf_k1p1 * tf / (tf + k1_1mb + k1b_inv_avgdl * sdl);
 #ifdef TEETH_BMW_ORDER

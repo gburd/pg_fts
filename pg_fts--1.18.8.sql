@@ -336,15 +336,29 @@ LANGUAGE C STRICT PARALLEL SAFE;
 -- distance is descending relevance.  When used against a bm25 index it drives
 -- an index ordering scan (block-max WAND top-k) with no sort node.
 --
+-- Internal: while a statement is planned this attaches the fts index that covers
+-- the document to the query, so that every plan scores with its statistics.
+CREATE FUNCTION fts_distance_support(internal)
+RETURNS internal
+AS 'MODULE_PATHNAME', 'fts_distance_support'
+LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
+
+-- Internal: the same for a query that is not a constant.  "internal" in the
+-- argument list keeps it out of reach of SQL.
+CREATE FUNCTION fts_query_with_statistics(ftsquery, internal)
+RETURNS ftsquery
+AS 'MODULE_PATHNAME', 'fts_query_with_statistics'
+LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
+
 CREATE FUNCTION fts_distance(ftsdoc, ftsquery)
 RETURNS float8
 AS 'MODULE_PATHNAME', 'fts_distance'
-LANGUAGE C IMMUTABLE PARALLEL SAFE;
+LANGUAGE C IMMUTABLE PARALLEL SAFE SUPPORT fts_distance_support;
 
 CREATE FUNCTION fts_distance_commutator(ftsquery, ftsdoc)
 RETURNS float8
 AS 'MODULE_PATHNAME', 'fts_distance_commutator'
-LANGUAGE C IMMUTABLE PARALLEL SAFE;
+LANGUAGE C IMMUTABLE PARALLEL SAFE SUPPORT fts_distance_support;
 
 CREATE OPERATOR <=> (
     LEFTARG    = ftsdoc,

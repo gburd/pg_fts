@@ -219,11 +219,11 @@ SELECT pg_stat_reset();
 (1 row)
 
 EXPLAIN (COSTS OFF) SELECT id FROM ss ORDER BY to_ftsdoc(body) <=> to_ftsquery('quick fox') LIMIT 5;
-                                                   QUERY PLAN                                                    
------------------------------------------------------------------------------------------------------------------
+                                 QUERY PLAN                                  
+-----------------------------------------------------------------------------
  Limit
    ->  Sort
-         Sort Key: (public.fts_distance(to_ftsdoc(body), '(''quick'' & ''fox'')'::ftsquery, 'ss_fts'::regclass))
+         Sort Key: ((to_ftsdoc(body) <=> '(''quick'' & ''fox'')'::ftsquery))
          ->  Seq Scan on ss
 (4 rows)
 

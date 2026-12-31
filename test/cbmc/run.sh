@@ -137,6 +137,11 @@ if want bound_harness.c; then
 	else
 		echo "BAD   bound_exhaustive TEETH not caught"; FAIL=1
 	fi
+	if cc -O2 -std=gnu99 -w -DTEETH_INLINE_ROUNDED bound_exhaustive.c -lm -o "$bx/br" && ! "$bx/br" 200 >/dev/null; then
+		echo "ok    bound_exhaustive TEETH (inline length rounded)  FAIL as expected"
+	else
+		echo "BAD   bound_exhaustive TEETH (inline length rounded) not caught"; FAIL=1
+	fi
 fi
 
 # 4. query-shape shortcuts never drop a match: every well-formed pure-boolean
@@ -161,7 +166,7 @@ expect FAIL "driver TEETH (NOT operand drives)"       query_harness.c harness_dr
 trav() {	# trav <PASS|FAIL> <label> <function> <NT> <ND> <main unwind> <defines...>
 	local exp=$1 label=$2 fn=$3 nt=$4 nd=$5 mu=$6
 	shift 6
-	local main=$([ "$fn" = harness_bmw ] && echo fts_search_bmw.14 || echo fts_search_maxscore.12)
+	local main=$([ "$fn" = harness_bmw ] && echo fts_search_bmw.11 || echo fts_search_maxscore.9)
 	expect "$exp" "$label" traversal_harness.c "$fn" -DNT=$nt -DND=$nd -DBLK=2 -DCMAX=2 "$@" \
 		--unwind $((nd + 2)) --unwindset "$main:$mu" \
 		--unwinding-assertions --object-bits 12
