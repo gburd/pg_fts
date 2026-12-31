@@ -90,11 +90,25 @@
       characters is part of the term, so <literal>pkg-config</literal>,
       <literal>foo/bar</literal> and <literal>python3.14</literal> each search for
       the word they look like rather than being split into an expression.  This
-      matches how the document side tokenizes them, and PostgreSQL's own parser,
-      which classifies those as <literal>asciihword</literal>,
-      <literal>file</literal> and <literal>file</literal> respectively.  A trailing
+      matches how a text search configuration tokenizes them:
+      PostgreSQL's parser classifies those as <literal>asciihword</literal>,
+      <literal>file</literal> and <literal>file</literal> respectively.  Without
+      a configuration both sides split at these characters instead.  A trailing
       separator is dropped, as it is by <function>to_tsvector</function>:
       <literal>c++</literal> searches for <literal>c</literal>.
+     </para>
+     <para>
+      A word stands for every term the configuration makes of it, combined as
+      <function>to_tsquery</function> combines them: terms at different
+      positions are all required, and variants a dictionary returns for one word
+      are alternatives.  <literal>pkg-config</literal> requires
+      <literal>pkg-config</literal>, <literal>pkg</literal> and
+      <literal>config</literal>; inside a phrase they must be adjacent, as they
+      are in the document.  An e-mail address or a plain URL works unquoted.  Put
+      a file path, or a URL with a port, <literal>?</literal>,
+      <literal>#</literal> or <literal>_</literal>, in single quotes
+      (<literal>'/etc/passwd'</literal>): those characters are query syntax or
+      separators.
      </para>
     </listitem>
    </varlistentry>
@@ -119,32 +133,22 @@
       <entry>
        Relevance distance <literal>1/(1+score)</literal> (a smaller distance is
        a higher BM25 score).  Used in <literal>ORDER BY</literal> to rank; the
-       <literal>fts</literal> index answers this as an ordering scan.  The BM25
-       order, with the index's corpus statistics, is produced only by that
-       ordering index scan, and <literal>pg_fts</literal> keeps the planner on
-       it for <literal>ORDER BY d &lt;=&gt; q LIMIT k</literal>: if the planner
-       would otherwise choose a <literal>Bitmap Heap Scan</literal> plus
-       <literal>Sort</literal> (for example once the match set is small enough
-       that sorting it is cheap), a planner-stage rewrite converts that plan
-       back to the ordering index scan.  That rewrite runs from
-       <literal>pg_fts</literal>'s planner hook, which a backend installs when
-       it first loads the library; the very first ranked query in a brand-new
-       backend that has never touched <literal>pg_fts</literal> is therefore
-       planned before the hook and can still choose the <literal>Sort</literal>.
-       Add <literal>pg_fts</literal> to
-       <varname>shared_preload_libraries</varname> to install the hook at
-       startup and get the correct ranking on every query, including the first.
-       The rewrite handles both argument orders
-       (<literal>d &lt;=&gt; q</literal> and the commuted
-       <literal>q &lt;=&gt; d</literal>).  Outside the rewrite the bare operator
-       cannot reach the corpus statistics, so in a <literal>Seq Scan</literal>,
-       in a plan forced away from the index
-       (<varname>enable_indexscan</varname> off), with <literal>DESC</literal>,
-       or in a select list, <literal>&lt;=&gt;</literal> falls back to a
-       corpus-free score (every term weighted as if rare, the document's own
-       length as the average), and the order can differ.  If the order matters
-       there, check the plan with <command>EXPLAIN</command>, or keep
-       <varname>enable_indexscan</varname> on.
+       <literal>fts</literal> index answers this as an ordering scan.  Any other
+       plan (a sort, a filter that uses another index, a second sort key,
+       <literal>DESC</literal>, a view, a join) ranks the same way: the
+       distance is computed with the statistics of the <literal>fts</literal>
+       index that covers the document expression.  A selected
+       <literal>d &lt;=&gt; q</literal> is therefore the value the rows are
+       ordered by.  <command>EXPLAIN VERBOSE</command> shows it as
+       <literal>fts_current_distance()</literal> where the index scan does the
+       ordering, and otherwise as
+       <literal>fts_distance(doc, query, 'index'::regclass)</literal>.  Where
+       no <literal>fts</literal> index covers the expression, or inside the body
+       of a function that only receives the document, the operator has no
+       statistics and returns a neutral score that treats every term as equally
+       rare.  The statistics are those of the whole table, also under row-level
+       security, so distances can hint at how common a word is in rows a policy
+       hides.
       </entry>
      </row>
     </tbody>
@@ -213,6 +217,16 @@ SELECT id FROM docs
    counts exclude tombstoned documents.
   </para>
 
+  <para>
+   The index takes three storage parameters, all <type>boolean</type>:
+   <literal>positions</literal> (default off, see <xref linkend="pgfts-positions"/>),
+   <literal>trigrams</literal> (default off, see <xref linkend="pgfts-trigrams"/>)
+   and <literal>doclen_sidecar</literal> (default on).  The last one stores each
+   document's length once, rounded to 4 significant bits, instead of with every
+   posting, which makes the index smaller and ranked queries faster.  With <literal>off</literal> the
+   index keeps the exact length.
+  </para>
+
   <note>
    <para>
     The <literal>fts</literal> index is not covering (it stores postings, not
@@ -233,7 +247,29 @@ SELECT id FROM docs
       Analyze text into an <type>ftsdoc</type>.  With a
       <replaceable>config</replaceable>, the text is parsed and normalized
       through that text search configuration (stemming, stop words); without
-      one, a simple whitespace/fold analysis is used.
+      one, the text is split at every ASCII character that is not a letter or a
+      digit, and case is folded.  A word longer than 2047 bytes is not indexed,
+      with a <literal>NOTICE</literal>; it still counts as a position.  Text
+      without spaces in a script such as Chinese is one word to the built-in
+      analyzer.
+     </para>
+     <para>
+      Give <function>to_ftsquery</function> the same
+      <replaceable>config</replaceable>, or stemmed terms will not match.
+     </para>
+    </listitem>
+   </varlistentry>
+
+   <varlistentry>
+    <term><function>ftsdoc_length(<replaceable>doc</replaceable> ftsdoc)</function> &rarr; <type>integer</type></term>
+    <listitem>
+     <para>
+      The document length BM25 uses: the number of words, stop words included,
+      or the number of lexemes for a document made from a
+      <type>tsvector</type>.  In the text form of an <type>ftsdoc</type> it is
+      written as a trailing <literal>#<replaceable>length</replaceable></literal>
+      when it differs from the highest word position (or, without positions, from
+      the sum of the term frequencies).
      </para>
     </listitem>
    </varlistentry>
@@ -447,7 +483,11 @@ SELECT id FROM docs
     <listitem>
      <para>
       Result presentation: wrap matched query terms in the source text, and
-      return the best-matching window of the text.
+      return the best-matching window of the text.  Both compare the words of
+      the text with the query's terms and do not stem, so with a stemming
+      configuration they miss inflected words: build the query for these
+      functions with <function>to_ftsquery(<replaceable>text</replaceable>)</function>
+      without a configuration, or with <literal>'simple'</literal>.
      </para>
     </listitem>
    </varlistentry>
@@ -458,8 +498,11 @@ SELECT id FROM docs
      <para>
       Convert a <type>tsquery</type> to an equivalent <type>ftsquery</type>
       (boolean operators and the <literal>&lt;-&gt;</literal> phrase operator
-      are carried over).  There is also an assignment cast, so an existing
-      <type>tsquery</type> value can be used with <literal>@@@</literal>.  This
+      are carried over).  There is also a cast, which <literal>@@@</literal>
+      needs written out: <literal>doc @@@ q::ftsquery</literal>.  A
+      <type>tsquery</type> with <literal>!</literal> inside a phrase, such as
+      <literal>a &lt;-&gt; !b</literal>, has no <type>ftsquery</type>
+      equivalent and raises an error.  This
       is a migration aid; queries, index DDL, and ranking calls must still be
       rewritten to the <filename>pg_fts</filename> API &mdash; it is not a
       transparent replacement for the <type>tsvector</type> stack.
@@ -552,9 +595,9 @@ CREATE INDEX docs_bm25 ON docs USING fts (to_ftsdoc('english', body))
   <para>
    Note that phrase syntax uses <emphasis>double</emphasis> quotes:
    <literal>to_ftsquery('english', '"united states"')</literal> parses to
-   <literal>('unit' &lt;-&gt; 'state')</literal>.  Single quotes yield a plain
-   conjunction <literal>('unit' &amp; 'state')</literal>, which is a different
-   (much larger) match set.
+   <literal>('unit' &lt;-&gt; 'state')</literal>.  Without them, or with single
+   quotes, the words are only ANDed, <literal>('unit' &amp; 'state')</literal>,
+   which is a different (much larger) match set.
   </para>
  </sect2>
 
@@ -576,6 +619,9 @@ CREATE INDEX docs_bm25 ON docs USING fts (to_ftsdoc('english', body))
    The trade-off is index size (the trigram tier was ~18 percent of the index in
    one 2.19M-document measurement).  Results are identical whether trigrams are
    on or off; the option only affects the speed of regex and long fuzzy queries.
+   Only a pattern of literals, simple quantifiers, dots, anchors and bracket
+   expressions can use the tier.  One with an alternation, a group, a backslash
+   escape or a <literal>{m,n}</literal> bound tests every term.
    This is not an on-disk format change &mdash; both settings read on any
    release &mdash; so it needs no <command>REINDEX</command> to change (rebuild
    the index to actually add or drop the tier).
@@ -592,16 +638,19 @@ CREATE INDEX docs_bm25 ON docs USING fts (to_ftsdoc('english', body))
    the labelled parts:
 <programlisting>
 CREATE INDEX msg_fts ON messages USING fts ((
-    to_ftsdoc('english', subject, 'A') ||
-    to_ftsdoc('english', from_addr, 'B') ||
-    to_ftsdoc('english', body,    'C')
+    to_ftsdoc('english', coalesce(subject, ''),   'A') ||
+    to_ftsdoc('english', coalesce(from_addr, ''), 'B') ||
+    to_ftsdoc('english', coalesce(body, ''),      'C')
   )) WITH (positions = on);
 
 SELECT * FROM messages
- WHERE (to_ftsdoc('english', subject, 'A') || to_ftsdoc('english', from_addr, 'B')
-        || to_ftsdoc('english', body, 'C'))
+ WHERE (to_ftsdoc('english', coalesce(subject, ''), 'A') ||
+        to_ftsdoc('english', coalesce(from_addr, ''), 'B') ||
+        to_ftsdoc('english', coalesce(body, ''), 'C'))
        @@@ to_ftsquery('english', 'vacuum:A &amp; tgl:B');   -- vacuum in subject, tgl in from
 </programlisting>
+   A NULL field makes the whole document NULL, and such a row is not indexed,
+   which is why each field is wrapped in <function>coalesce</function>.
    A query term followed by <literal>:</literal> and one or more of the labels
    A, B, C, D (e.g. <literal>vacuum:A</literal> or <literal>x:AB</literal>)
    matches only occurrences carrying one of those labels &mdash; exactly as
@@ -983,8 +1032,8 @@ SELECT count(*) FROM (
     and I/O functions) is available to <literal>PUBLIC</literal>.  Two functions
     that emit indexed content by index OID &mdash; <function>fts_search</function>
     and <function>fts_anomalous_docs</function> &mdash; are revoked from
-    <literal>PUBLIC</literal>; the index owner and superusers keep access, and an
-    owner can grant them explicitly (for example <literal>GRANT EXECUTE ON
+    <literal>PUBLIC</literal>.  That includes the owner of the index: only a
+    superuser can call them until one grants them (for example <literal>GRANT EXECUTE ON
     FUNCTION fts_search(regclass, ftsquery, int) TO <replaceable>role</replaceable></literal>).
    </para>
   </formalpara>
@@ -1010,8 +1059,8 @@ SELECT count(*) FROM (
   <title>Ranked-query tuning parameters</title>
 
   <para>
-   These settings change only how fast a ranked query runs, never which rows it
-   returns or in what order.
+   These settings change only speed, memory use and index layout, never which
+   rows a query returns or in what order.
   </para>
 
   <variablelist>
@@ -1089,6 +1138,45 @@ SELECT count(*) FROM (
       flush costs about 7% of insert throughput at the default; raise the
       threshold to spend less on flushing and more on reads lagging behind
       writes, lower it to keep ranked reads fast under a heavy write load.
+     </para>
+    </listitem>
+   </varlistentry>
+
+   <varlistentry>
+    <term><varname>pg_fts.phrase_pos_budget_mb</varname> (<type>integer</type>, default 256)</term>
+    <listitem>
+     <para>
+      Memory, in megabytes per index segment, a phrase or proximity filter may
+      use to read stored positions on an index built <literal>WITH (positions =
+      on)</literal>.  A phrase of very common words can need gigabytes.  Above
+      this estimate the segment is searched for documents with all the words and
+      each one is rechecked in the table, which is slower but bounded.
+      <literal>0</literal> removes the limit.
+     </para>
+    </listitem>
+   </varlistentry>
+
+   <varlistentry>
+    <term><varname>pg_fts.build_mem_ceiling_mb</varname> (<type>integer</type>, default 0)</term>
+    <listitem>
+     <para>
+      How far, in megabytes, an index build may let each participant's buffer
+      grow before it writes a segment.  <literal>0</literal> means twice
+      <varname>maintenance_work_mem</varname>.  Raise it on a very large build to
+      get fewer, larger segments; peak build memory is about
+      (<varname>max_parallel_maintenance_workers</varname> + 1) times this value.
+     </para>
+    </listitem>
+   </varlistentry>
+
+   <varlistentry>
+    <term><varname>pg_fts.build_collapse_max_mb</varname> (<type>integer</type>, default 4096)</term>
+    <listitem>
+     <para>
+      Index size, in megabytes, up to which a build ends by merging everything
+      into one segment.  A larger build stops at a bounded set of segments, which
+      <function>fts_merge</function> can merge later.  <literal>0</literal>
+      always merges to one.
      </para>
     </listitem>
    </varlistentry>
@@ -1184,7 +1272,7 @@ SELECT count(*) FROM (
     <para>
      <function>fts_merge</function> and the automatic merge compact the index
      logically (fewer segments, tombstones dropped) but do not shrink the
-     physical file; use <command>REINDEX</command> to reclaim space.
+     physical file; use <function>fts_vacuum</function> to reclaim space.
     </para>
    </listitem>
   </itemizedlist>

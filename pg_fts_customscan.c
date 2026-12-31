@@ -801,9 +801,6 @@ fts_rel_bm25_index(RelOptInfo *rel, Node *expr, bool estimate)
  * segments cannot estimate (bm25_estimate_matchfrac returns -1) -- falls back
  * to tsmatchsel, the estimate before 1.14.0.
  */
-/* tsmatchsel's default (DEFAULT_TS_MATCH_SEL in ts_selfuncs.c) */
-#define FTS_DEFAULT_MATCH_SEL 0.005
-
 PG_FUNCTION_INFO_V1(fts_matchsel);
 Datum
 fts_matchsel(PG_FUNCTION_ARGS)
@@ -819,7 +816,6 @@ fts_matchsel(PG_FUNCTION_ARGS)
 	VariableStatData vardata;
 	Oid			indexoid = InvalidOid;
 	double		frac = -1.0;
-	bool		hides_rows = false;
 
 	if (list_length(args) != 2)
 		return DirectFunctionCall4(tsmatchsel, PG_GETARG_DATUM(0), PG_GETARG_DATUM(1),
@@ -848,8 +844,13 @@ fts_matchsel(PG_FUNCTION_ARGS)
 	if (vardata.rel != NULL && IS_SIMPLE_REL(vardata.rel) &&
 		vardata.rel->rtekind == RTE_RELATION)
 	{
-		indexoid = fts_rel_bm25_index(vardata.rel, varside, true);
-		hides_rows = planner_rt_fetch(vardata.rel->relid, root)->securityQuals != NIL;
+		/*
+		 * Not where row-level security or a security-barrier view hides rows:
+		 * EXPLAIN shows the estimate, which would tell how often a word occurs in
+		 * them.  Core's estimators ignore statistics there for the same reason.
+		 */
+		if (planner_rt_fetch(vardata.rel->relid, root)->securityQuals == NIL)
+			indexoid = fts_rel_bm25_index(vardata.rel, varside, true);
 	}
 	ReleaseVariableStats(vardata);
 
@@ -858,13 +859,6 @@ fts_matchsel(PG_FUNCTION_ARGS)
 									   (FtsQuery) DatumGetPointer(qconst->constvalue));
 	if (frac >= 0.0)
 	{
-		/*
-		 * Row-level security hides rows from this user, and EXPLAIN shows this
-		 * estimate: do not let it tell a rare word from an absent one.  A common
-		 * word keeps its real estimate, which the plan choice depends on.
-		 */
-		if (hides_rows)
-			frac = Max(frac, FTS_DEFAULT_MATCH_SEL);
 		CLAMP_PROBABILITY(frac);
 		PG_RETURN_FLOAT8(frac);
 	}

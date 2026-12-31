@@ -25,15 +25,26 @@ SET client_min_messages = warning;
 -- index before the size checks and make them vacuous
 CREATE TABLE vp (id int PRIMARY KEY, body text, a int, b text)
   WITH (autovacuum_enabled = off);
-INSERT INTO vp
-  SELECT g,
+CREATE VIEW vp_rows AS
+  SELECT g AS id,
          (SELECT string_agg('w' || ((g + i * 13) % 6000), ' ')
-            FROM generate_series(1, 80) i),
-         g % 1000, md5(g::text)
+            FROM generate_series(1, 80) i) AS body,
+         g % 1000 AS a, md5(g::text) AS b
     FROM generate_series(1, 150000) g;
+INSERT INTO vp SELECT * FROM vp_rows WHERE id <= 100000;
 CREATE INDEX vp_fts ON vp USING fts (to_ftsdoc('english', body));
 CREATE INDEX vp_b ON vp (b);
 CREATE INDEX vp_ab ON vp (a, b);
+-- a second segment, whatever number of workers the build got: fts_merge has
+-- nothing to do on an index that is one segment
+INSERT INTO vp SELECT * FROM vp_rows WHERE id > 100000;
+VACUUM (PARALLEL 0) vp;
+SELECT fts_index_nsegments('vp_fts') > 1 AS several_segments;
+ several_segments 
+------------------
+ t
+(1 row)
+
 -- free the tail of the fts file: delete the high docid range and merge, so the
 -- merged segment is rewritten and the trailing pages become a free tail that
 -- cleanup will try to truncate
@@ -88,15 +99,15 @@ SELECT 'vacuum_parallel ok' AS result;
  vacuum_parallel ok
 (1 row)
 
--- non-parallel VACUUMs still compact and truncate the space the merge freed
--- (the first truncates the tail the parallel passes' pack left, the second
--- packs and truncates the rest)
--- A freed page is recycled only once no snapshot in any database could still
--- see it (bm25_page_recyclable's XID gate), so another backend's open snapshot
--- (e.g. an autovacuum ANALYZE) leaves the file large: serial_reclaims was f in
--- 3 of 3 runs with a snapshot held open in another database, t in 3 of 3
--- without (1.14.3; the check had failed 2 of 27 nix PG17 runs).  So wait for
--- other snapshots to end first, bounded at 60 s.
+-- non-parallel VACUUMs drop the deleted documents and give their space back: the
+-- first rewrites the segment, which is mostly dead, and the second packs and
+-- truncates once the pages the first one freed can be reused.
+-- Until 1.18.8 this check failed now and then.  1.14.3 blamed other sessions'
+-- snapshots, but the cause was the build: with no parallel worker free it made a
+-- single segment, which plain VACUUM never rewrote.
+-- A freed page can be reused only when no snapshot in any database could still
+-- see it (bm25_page_recyclable), so wait for other snapshots to end as well,
+-- bounded at 60 s.
 CREATE FUNCTION pg_temp.wait_other_snapshots() RETURNS void LANGUAGE plpgsql AS $$
 BEGIN
   FOR i IN 1..600 LOOP
@@ -139,4 +150,4 @@ SELECT (SELECT count(*) FROM vp WHERE to_ftsdoc('english', body) @@@ 'w1'::ftsqu
 RESET enable_seqscan;
 RESET min_parallel_index_scan_size;
 RESET max_parallel_maintenance_workers;
-DROP TABLE vp;
+DROP TABLE vp CASCADE;

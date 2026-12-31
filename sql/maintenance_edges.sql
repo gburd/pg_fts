@@ -90,3 +90,18 @@ SELECT fts_merge('me_temp_fts');
 RESET max_parallel_maintenance_workers;
 SELECT fts_index_nsegments('me_temp_fts'), fts_count('me_temp_fts', 'w3x7'::ftsquery);
 DROP TABLE me_temp;
+
+-- VACUUM rewrites a segment once half its documents are dead, even when it is
+-- the only one.  It kept every deleted document of an index that was a single
+-- segment, which is what a build makes, however many VACUUMs ran.
+CREATE TABLE me_dead (id int, body text) WITH (autovacuum_enabled = off);
+INSERT INTO me_dead SELECT g, 'alpha w' || g FROM generate_series(1, 2000) g;
+CREATE INDEX me_dead_fts ON me_dead USING fts (to_ftsdoc('simple', body));
+DELETE FROM me_dead WHERE id <= 900;
+VACUUM (PARALLEL 0) me_dead;
+SELECT ndocs, ndeleted FROM fts_index_segments('me_dead_fts');	-- under half: kept
+DELETE FROM me_dead WHERE id <= 1000;
+VACUUM (PARALLEL 0) me_dead;
+SELECT ndocs, ndeleted FROM fts_index_segments('me_dead_fts');
+SELECT fts_count('me_dead_fts', 'alpha'::ftsquery), ndocs FROM fts_index_stats('me_dead_fts');
+DROP TABLE me_dead;

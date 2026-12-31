@@ -23,15 +23,13 @@ release notes if you want it.
 
 ## Supported versions
 
-Security fixes are made against the current **0.3.x** line. Older 0.2.x / 0.1.x
-releases are not maintained; upgrade to the latest 0.3.x
-(`ALTER EXTENSION pg_fts UPDATE`).
+Security fixes are made in a new release of the current **1.18.x** line only.
+Every release from 0.2.0 on upgrades to it in place (`ALTER EXTENSION pg_fts UPDATE`).
 
-| Version | Supported |
-|---------|-----------|
-| 0.3.x   | Yes       |
-| 0.2.x   | No        |
-| 0.1.x   | No        |
+| Version          | Supported |
+|------------------|-----------|
+| latest 1.18.x    | Yes       |
+| anything earlier | No        |
 
 ## Security surface: `trusted = true`
 
@@ -54,6 +52,13 @@ Implications a reviewer should keep in mind:
 - All input at trust boundaries (`ftsdoc_in`, `ftsdoc_recv`, `ftsquery_in`,
   `ftsquery_recv`) is validated before use, so a hostile `COPY`/`pg_dump`
   restore of a stored `ftsdoc`/`ftsquery` column cannot corrupt memory.
+- `fts_search` and `fts_anomalous_docs` return indexed content. They are revoked
+  from `PUBLIC`; a superuser grants them.
+- Ranking uses statistics of the whole table, including on a table with row-level
+  security. A user who can select `doc <=> query` sees distances that depend on how
+  many hidden rows contain a word, so they can estimate how common a word is in rows
+  the policy hides. If that matters, do not expose `<=>` or `fts_bm25` scores on such a table, or give
+  each security domain its own table or partition.
 
 If you believe the trusted marking enables an escalation that a trusted contrib
 extension should not, that is exactly the kind of report we want — see above.
