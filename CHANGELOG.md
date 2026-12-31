@@ -43,7 +43,23 @@ These apply to indexes with documents that have no words (empty text, or only st
 - `fts_index_segments` counts documents without words in `ndocs`.  `fts_index_stats` does
   not, because BM25 averages over documents that can hold a word.
 
-@@PERF@@
+### Performance
+
+Medians on PostgreSQL 17 (c6id.8xlarge, one index built by 1.18.8, three code layouts of
+each build, six rotated rounds), planning included.  The first five rows use 400,000
+documents and the last three use 3 million:
+
+| query | 1.18.8 ms | 1.19.0 ms |
+|---|---|---|
+| rare word, top 10 | 0.064 | 0.063 |
+| word in 57,000 rows, top 10 | 0.774 | 0.770 |
+| three-word OR, top 10 | 0.307 | 0.312 |
+| `a & !b`, top 10 | 0.773 | 0.787 |
+| two-word AND, `count(*)` | 0.692 | 0.685 |
+| one word, top 1,000,000 | 2,652 | 2,529 |
+| negation, `fts_count` | 728 | 731 |
+| prefix, `fts_count` | 242 | 242 |
+
 ### Known issues
 
 - The ranking limits listed under 1.18.8 remain.  A distance has no statistics when the
