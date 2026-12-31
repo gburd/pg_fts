@@ -8,7 +8,7 @@
 -- as the average) and ranks differently.  Once the match set is small enough
 -- that sorting it is cheap (LIMIT >= the match count), the planner used to pick
 -- the Sort and silently return rows out of BM25 order (the README example did).
--- A planner-stage rewrite converts that plan back to the ordering index scan.
+-- Now <=> scores with the index's statistics in either plan.
 --
 -- Every other ranked regression test forces the index scan with
 -- enable_bitmapscan/enable_seqscan off, so none of them exercises the plan the
@@ -34,8 +34,6 @@ FROM generate_series(1, 4000) g;
 CREATE INDEX rpo_idx ON rpo USING fts (to_ftsdoc('simple', body));
 VACUUM ANALYZE rpo;
 SET max_parallel_workers_per_gather = 0;
--- warm the planner hook: it installs on first use of a pg_fts object in a
--- backend, so touch the index before the ranked query under test.
 SELECT count(*) AS matches FROM rpo
  WHERE to_ftsdoc('simple', body) @@@ to_ftsquery('simple', 'alpha | beta');
  matches 
@@ -82,10 +80,9 @@ SELECT (SELECT array_agg(id ORDER BY n) FROM commuted_order)
  t
 (1 row)
 
--- A DESC ranked query (least relevant first) must NOT be rewritten: the
--- ordering scan emits only ascending distance, so the rewrite would corrupt a
--- DESC order.  The planner keeps its Sort and returns the correct descending
--- order.  Compare the planner's own DESC result to the seq-scan + Sort truth.
+-- A DESC ranked query (least relevant first) cannot use the ordering scan, which
+-- emits ascending distance only.  The planner sorts, and the order must be the
+-- one a sequential scan and Sort give.
 CREATE TEMP TABLE desc_planner AS
   SELECT id, row_number() OVER () n FROM
     (SELECT id FROM rpo WHERE to_ftsdoc('simple', body) @@@ to_ftsquery('simple', 'alpha | beta')
@@ -105,14 +102,10 @@ SELECT (SELECT array_agg(id ORDER BY n) FROM desc_planner)
  t
 (1 row)
 
--- A SCROLL cursor over the rewritten plan must serve rows backward correctly.
--- The fts access method cannot scan backward (amcanbackward = false), so the
--- planner places a Materialize above the scan for a scroll cursor; the rewrite
--- swaps the Sort below that Materialize, and FETCH BACKWARD reads from the
--- tuplestore.  The forward rows (positions 1-4) and a backward re-fetch
--- (position 3 after moving to 4) are printed; they must be consistent with a
--- single BM25-ordered sequence (position 3 fetched backward == the 3rd forward
--- row).
+-- A SCROLL cursor must serve rows backward correctly.  The fts access method
+-- cannot scan backward, so the planner puts a Materialize above an ordering scan.
+-- The forward rows (positions 1-4) and a backward re-fetch (position 3 after
+-- moving to 4) must agree.
 BEGIN;
 DECLARE rpo_sc SCROLL CURSOR FOR
   SELECT id FROM rpo WHERE to_ftsdoc('simple', body) @@@ to_ftsquery('simple', 'alpha | beta')
