@@ -44,7 +44,7 @@ static void bm25_collect_matches(Relation index, FtsQuery query, TidSet *out, bo
 static void bm25_collect_matches_split(Relation index, FtsQuery query,
 									   TidSet *exact, TidSet *unsure);
 static void bm25_recheck_exact(Relation index, FtsQuery query, TidSet *set);
-static double bm25_query_maxhits(Relation index, FtsQuery q, double N);
+static double bm25_query_maxhits(Relation index, FtsQuery q);
 static double bm25_query_segdf(Relation index, FtsQuery q, BM25MetaPageData *metap,
 							   double cap, bool *noest);
 static TidSet bm25_universe(Relation index, BlockNumber dictstart, bool has_doclen_col);
@@ -755,8 +755,7 @@ bm25_lookup_term(Relation index, const BM25SegMeta *seg,
 				break;		/* recycled/corrupt page: stop (see bm25_dict_entry_fits) */
 			esize = MAXALIGN(offsetof(BM25DictEntry, term) + de->termlen);
 
-			if ((int) de->termlen == termlen &&
-				memcmp(de->term, term, termlen) == 0)
+			if (bm25_dict_entry_is(de, term, termlen))
 			{
 				firstposting = de->firstposting;
 				firstoffset = de->firstoffset;
@@ -794,7 +793,29 @@ bm25_lookup_term(Relation index, const BM25SegMeta *seg,
 	return false;
 }
 
-/* set operations on sorted TidSets */
+/*
+ * Copy a dictionary page and let go of it.  A buffer lock holds interrupts off,
+ * so a walk that decodes postings between two entries must not keep the page
+ * locked: with a common word that is most of the query.
+ */
+static Page
+bm25_copy_page(Buffer buffer, PGAlignedBlock *copy)
+{
+	LockBuffer(buffer, BUFFER_LOCK_SHARE);
+	memcpy(copy->data, BufferGetPage(buffer), BLCKSZ);
+	UnlockReleaseBuffer(buffer);
+	return (Page) copy->data;
+}
+
+/*
+ * Set operations on sorted TidSets.  A set can hold every row of the table, so
+ * each loop looks for a cancel every 65,536 steps.
+ */
+#define TIDSET_CHECK_INTERRUPTS(steps) \
+	do { \
+		if (unlikely((++(steps) & 0xFFFF) == 0)) \
+			CHECK_FOR_INTERRUPTS(); \
+	} while (0)
 
 /*
  * Galloping (exponential) search: return the least index >= lo in t[0..n) whose
@@ -851,6 +872,7 @@ tidset_and(TidSet a, TidSet b)
 	int			i = 0,
 				j = 0,
 				k = 0;
+	uint32		steps = 0;
 
 	r.tids = FTS_ALLOC_MAYBE_HUGE((Size) Min(a.n, b.n) * sizeof(ItemPointerData) + 1);
 
@@ -870,6 +892,7 @@ tidset_and(TidSet a, TidSet b)
 
 		for (si = 0; si < sn; si++)
 		{
+			TIDSET_CHECK_INTERRUPTS(steps);
 			li = tidset_gallop(lg, ln, li, &sm[si]);
 			if (li >= ln)
 				break;
@@ -884,6 +907,7 @@ tidset_and(TidSet a, TidSet b)
 	{
 		int			c = ItemPointerCompare(&a.tids[i], &b.tids[j]);
 
+		TIDSET_CHECK_INTERRUPTS(steps);
 		if (c == 0)
 		{
 			r.tids[k++] = a.tids[i];
@@ -906,6 +930,7 @@ tidset_or(TidSet a, TidSet b)
 	int			i = 0,
 				j = 0,
 				k = 0;
+	uint32		steps = 0;
 
 	if ((int64) a.n + b.n > PG_INT32_MAX)
 		tidset_too_large();
@@ -914,6 +939,7 @@ tidset_or(TidSet a, TidSet b)
 	{
 		int			c = tid_key_cmp(&a.tids[i], &b.tids[j]);
 
+		TIDSET_CHECK_INTERRUPTS(steps);
 		if (c == 0)
 		{
 			r.tids[k++] = a.tids[i];
@@ -925,11 +951,11 @@ tidset_or(TidSet a, TidSet b)
 		else
 			r.tids[k++] = b.tids[j++];
 	}
-	while (i < a.n)
-		r.tids[k++] = a.tids[i++];
-	while (j < b.n)
-		r.tids[k++] = b.tids[j++];
-	r.n = k;
+	if (i < a.n)
+		memcpy(&r.tids[k], &a.tids[i], (Size) (a.n - i) * sizeof(ItemPointerData));
+	else if (j < b.n)
+		memcpy(&r.tids[k], &b.tids[j], (Size) (b.n - j) * sizeof(ItemPointerData));
+	r.n = k + (a.n - i) + (b.n - j);
 	return r;
 }
 
@@ -941,10 +967,12 @@ tidset_andnot(TidSet a, TidSet b)
 	int			i = 0,
 				j = 0,
 				k = 0;
+	uint32		steps = 0;
 
 	r.tids = FTS_ALLOC_MAYBE_HUGE((Size) a.n * sizeof(ItemPointerData) + 1);
 	while (i < a.n)
 	{
+		TIDSET_CHECK_INTERRUPTS(steps);
 		if (j >= b.n)
 			r.tids[k++] = a.tids[i++];
 		else
@@ -1055,6 +1083,7 @@ bm25_lookup_prefix(Relation index, const BM25SegMeta *seg,
 	while (blk != InvalidBlockNumber && !done)
 	{
 		Buffer		buffer;
+		PGAlignedBlock copy;
 		Page		page;
 		char	   *ptr,
 				   *end;
@@ -1064,8 +1093,7 @@ bm25_lookup_prefix(Relation index, const BM25SegMeta *seg,
 		buffer = bm25_scan_readbuf(index, blk);
 		if (buffer == InvalidBuffer)
 			break;			/* block truncated by a concurrent fts_vacuum: end of chain */
-		LockBuffer(buffer, BUFFER_LOCK_SHARE);
-		page = BufferGetPage(buffer);
+		page = bm25_copy_page(buffer, &copy);
 		ptr = (char *) PageGetContents(page);
 		end = bm25_page_data_end(page);
 		next = BM25PageGetOpaque(page)->nextblk;
@@ -1081,6 +1109,11 @@ bm25_lookup_prefix(Relation index, const BM25SegMeta *seg,
 			if (!bm25_dict_entry_fits(de, end))
 				break;		/* recycled/corrupt page: stop (see bm25_dict_entry_fits) */
 			esize = MAXALIGN(offsetof(BM25DictEntry, term) + de->termlen);
+			if (BM25_DICT_NOTERMS(de))
+			{
+				ptr += esize;
+				continue;
+			}
 			cmplen = Min((int) de->termlen, prefixlen);
 			c = memcmp(de->term, prefix, cmplen);
 
@@ -1110,7 +1143,6 @@ bm25_lookup_prefix(Relation index, const BM25SegMeta *seg,
 			}
 			ptr += esize;
 		}
-		UnlockReleaseBuffer(buffer);
 		blk = next;
 	}
 
@@ -1136,6 +1168,7 @@ bm25_lookup_pattern(Relation index, const BM25SegMeta *seg,
 	while (blk != InvalidBlockNumber)
 	{
 		Buffer buffer;
+		PGAlignedBlock copy;
 		Page page;
 		char *ptr, *end;
 		BlockNumber next;
@@ -1144,8 +1177,7 @@ bm25_lookup_pattern(Relation index, const BM25SegMeta *seg,
 		buffer = bm25_scan_readbuf(index, blk);
 		if (!BufferIsValid(buffer))
 			break;
-		LockBuffer(buffer, BUFFER_LOCK_SHARE);
-		page = BufferGetPage(buffer);
+		page = bm25_copy_page(buffer, &copy);
 		ptr = (char *) PageGetContents(page);
 		end = bm25_page_data_end(page);
 		next = BM25PageGetOpaque(page)->nextblk;
@@ -1156,7 +1188,8 @@ bm25_lookup_pattern(Relation index, const BM25SegMeta *seg,
 
 			if (!bm25_dict_entry_fits(de, end))
 				break;
-			matches = pattern ? RE_compile_and_execute(pattern, de->term,
+			matches = BM25_DICT_NOTERMS(de) ? false :
+				pattern ? RE_compile_and_execute(pattern, de->term,
 				de->termlen, REG_ADVANCED, C_COLLATION_OID, 0, NULL) :
 				varstr_levenshtein_less_equal(term, it->termlen, de->term,
 					de->termlen, 1, 1, 1, it->distance, true) <= (int) it->distance;
@@ -1172,7 +1205,6 @@ bm25_lookup_pattern(Relation index, const BM25SegMeta *seg,
 			}
 			ptr += MAXALIGN(offsetof(BM25DictEntry, term) + de->termlen);
 		}
-		UnlockReleaseBuffer(buffer);
 		blk = next;
 	}
 	if (pattern)
@@ -1629,6 +1661,7 @@ bm25_fuzzy_terms(Relation index, const BM25SegMeta *seg,
 	while (blk != InvalidBlockNumber)
 	{
 		Buffer		buffer;
+		PGAlignedBlock copy;
 		Page		page;
 		char	   *ptr,
 				   *end;
@@ -1639,8 +1672,7 @@ bm25_fuzzy_terms(Relation index, const BM25SegMeta *seg,
 		buffer = bm25_scan_readbuf(index, blk);
 		if (buffer == InvalidBuffer)
 			break;			/* block truncated by a concurrent fts_vacuum: end of chain */
-		LockBuffer(buffer, BUFFER_LOCK_SHARE);
-		page = BufferGetPage(buffer);
+		page = bm25_copy_page(buffer, &copy);
 		ptr = (char *) PageGetContents(page);
 		end = bm25_page_data_end(page);
 		next = BM25PageGetOpaque(page)->nextblk;
@@ -1656,6 +1688,11 @@ bm25_fuzzy_terms(Relation index, const BM25SegMeta *seg,
 			if (!bm25_dict_entry_fits(de, end))
 				break;		/* recycled/corrupt page: stop (see bm25_dict_entry_fits) */
 			esize = MAXALIGN(offsetof(BM25DictEntry, term) + de->termlen);
+			if (BM25_DICT_NOTERMS(de))
+			{
+				ptr += esize;
+				continue;
+			}
 
 			{
 				bool ascii = query_ascii;
@@ -1740,7 +1777,6 @@ bm25_fuzzy_terms(Relation index, const BM25SegMeta *seg,
 				if (kl == 0)
 				{
 					/* prefix is all 0xff: nothing greater can match; done */
-					UnlockReleaseBuffer(buffer);
 					goto done;
 				}
 				nextkey[kl - 1]++;
@@ -1773,7 +1809,6 @@ bm25_fuzzy_terms(Relation index, const BM25SegMeta *seg,
 					{
 						reseek = true;
 						blk = tgt;
-						UnlockReleaseBuffer(buffer);
 						break;
 					}
 				}
@@ -1785,7 +1820,6 @@ bm25_fuzzy_terms(Relation index, const BM25SegMeta *seg,
 		}
 		if (reseek)
 			continue;
-		UnlockReleaseBuffer(buffer);
 		blk = next;
 	}
 
@@ -1876,7 +1910,8 @@ done:
 }
 
 /* Build the universe: the set of DISTINCT TIDs present in any posting list of
- * the segment, for a query that is a negation as a whole. */
+ * the segment, BM25_DICT_NOTERMS included, for a query that is a negation as a
+ * whole. */
 static TidSet
 bm25_universe(Relation index, BlockNumber dictstart, bool has_doclen_col)
 {
@@ -1886,6 +1921,7 @@ bm25_universe(Relation index, BlockNumber dictstart, bool has_doclen_col)
 	while (blk != InvalidBlockNumber)
 	{
 		Buffer		buffer;
+		PGAlignedBlock copy;
 		Page		page;
 		char	   *ptr,
 				   *end;
@@ -1895,8 +1931,7 @@ bm25_universe(Relation index, BlockNumber dictstart, bool has_doclen_col)
 		buffer = bm25_scan_readbuf(index, blk);
 		if (buffer == InvalidBuffer)
 			break;			/* block truncated by a concurrent fts_vacuum: end of chain */
-		LockBuffer(buffer, BUFFER_LOCK_SHARE);
-		page = BufferGetPage(buffer);
+		page = bm25_copy_page(buffer, &copy);
 		ptr = (char *) PageGetContents(page);
 		end = bm25_page_data_end(page);
 		next = BM25PageGetOpaque(page)->nextblk;
@@ -1920,7 +1955,6 @@ bm25_universe(Relation index, BlockNumber dictstart, bool has_doclen_col)
 			pfree(post);
 			ptr += esize;
 		}
-		UnlockReleaseBuffer(buffer);
 		blk = next;
 	}
 
@@ -2274,6 +2308,14 @@ bm25_rank_doc(const FtsRankStats *rs, FtsDoc doc)
 	return score;
 }
 
+#define ST_SORT sort_scored_dist
+#define ST_ELEMENT_TYPE ScoredTid
+#define ST_COMPARE(a, b) cmp_scored_dist(a, b)
+#define ST_SCOPE static
+#define ST_CHECK_FOR_INTERRUPTS
+#define ST_DEFINE
+#include "lib/sort_template.h"
+
 static int
 bm25_order_split(Relation index, FtsQuery where, const FtsRankStats *rs,
 				 ScoredTid **out)
@@ -2357,7 +2399,7 @@ bm25_order_split(Relation index, FtsQuery where, const FtsRankStats *rs,
 	table_close(heap, AccessShareLock);
 	pfree(matches.tids);
 	if (rs != NULL && n > 1)
-		qsort(res, n, sizeof(ScoredTid), cmp_scored_dist);
+		sort_scored_dist(res, n);
 	*out = res;
 	return n;
 }
@@ -2417,11 +2459,14 @@ bm25_next_batch(Relation index, BM25ScanOpaque so)
 	so->orderMore = (n == so->curk);
 	if (so->emitted.n > 0)
 	{
+		uint32		steps = 0;
+
 		for (i = 0; i < n; i++)
 		{
 			ItemPointerData *tid = &so->ordered[i].tid;
 			int			at = tidset_gallop(so->emitted.tids, so->emitted.n, 0, tid);
 
+			TIDSET_CHECK_INTERRUPTS(steps);
 			if (at >= so->emitted.n || !ItemPointerEquals(&so->emitted.tids[at], tid))
 				so->ordered[keep++] = so->ordered[i];
 		}
@@ -2504,13 +2549,8 @@ bm25_gettuple_internal(IndexScanDesc scan, ScanDirection dir)
 		 * recompute.  Growth is capped at the query's provable max hits so we
 		 * never recompute past the actual result size.
 		 */
-		double		N;
-		BM25MetaPageData m0;
-
 		pgstat_count_index_scan(scan->indexRelation);
-		bm25_read_meta(scan->indexRelation, &m0);
-		N = m0.ndocs < 1.0 ? 1.0 : m0.ndocs;
-		so->maxhits = bm25_query_maxhits(scan->indexRelation, so->query, N);
+		so->maxhits = bm25_query_maxhits(scan->indexRelation, so->query);
 		/*
 		 * Start k at a full first page (100).  Measured trade: vs k=64 this costs
 		 * the top-10 case ~1ms, but serves the entire LIMIT 11..100 range in ONE
@@ -2845,8 +2885,7 @@ bm25_lookup_term_pos(Relation index, const BM25SegMeta *seg,
 				break;		/* recycled/corrupt page: stop (see bm25_dict_entry_fits) */
 			esize = MAXALIGN(offsetof(BM25DictEntry, term) + de->termlen);
 
-			if ((int) de->termlen == termlen &&
-				memcmp(de->term, term, termlen) == 0)
+			if (bm25_dict_entry_is(de, term, termlen))
 			{
 				firstposting = de->firstposting;
 				firstoffset = de->firstoffset;
@@ -4059,8 +4098,7 @@ bm25_lookup_dict(Relation index, const BM25SegMeta *seg,
 				break;			/* recycled/corrupt page: stop (see bm25_dict_entry_fits) */
 			esize = MAXALIGN(offsetof(BM25DictEntry, term) + de->termlen);
 
-			if ((int) de->termlen == termlen &&
-				memcmp(de->term, term, termlen) == 0)
+			if (bm25_dict_entry_is(de, term, termlen))
 			{
 				*df = de->df;
 				*max_tf = de->max_tf;
@@ -4123,8 +4161,7 @@ bm25_lookup_df(Relation index, const BM25SegMeta *seg,
 				break;		/* recycled/corrupt page: stop (see bm25_dict_entry_fits) */
 			esize = MAXALIGN(offsetof(BM25DictEntry, term) + de->termlen);
 
-			if ((int) de->termlen == termlen &&
-				memcmp(de->term, term, termlen) == 0)
+			if (bm25_dict_entry_is(de, term, termlen))
 			{
 				df = de->df;
 				found = true;
@@ -4444,6 +4481,15 @@ cmp_scored_desc(const void *a, const void *b)
 							  (ItemPointer) &((const ScoredTid *) b)->tid);
 }
 
+/* qsort, but it can be cancelled: a deep LIMIT sorts millions */
+#define ST_SORT sort_scored_desc
+#define ST_ELEMENT_TYPE ScoredTid
+#define ST_COMPARE(a, b) cmp_scored_desc(a, b)
+#define ST_SCOPE static
+#define ST_CHECK_FOR_INTERRUPTS
+#define ST_DEFINE
+#include "lib/sort_template.h"
+
 /*
  * The best k (score, TID) pairs offered so far.  Every top-k path keeps its
  * results in one of these, so they all break ties the same way (scored_worse).
@@ -4538,7 +4584,7 @@ topk_add(TopK *t, const ItemPointerData *tid, double score)
 static int
 topk_finish(TopK *t, ScoredTid **out)
 {
-	qsort(t->h, t->n, sizeof(ScoredTid), cmp_scored_desc);
+	sort_scored_desc(t->h, t->n);
 	*out = t->h;
 	return t->n;
 }
@@ -6901,20 +6947,27 @@ fts_search_wand(WandCursor *cursors, int nterms, int k,
 /*
  * bm25_query_maxhits: an upper bound on the number of documents a query can
  * match, computed by walking the RPN with a stack -- VAL pushes the term's
- * global df; AND/PHRASE -> min of operands; OR -> sum; NOT -> corpus N (a NOT
- * can match almost everything).  Fuzzy/regex terms over-generate and have no
- * cheap df, so any such term makes the bound N (unbounded for our purposes).
+ * global df; AND/PHRASE -> min of operands; OR -> sum; NOT -> N, at least the
+ * number of documents in the index (a NOT can match all of them).
+ * Fuzzy/regex terms over-generate and have no cheap df, so any such term makes
+ * the bound N (unbounded for our purposes).
  * Used to decide whether the ordering scan can compute the WHOLE result set in
  * one WAND pass (avoiding the adaptive-k recompute) when the result is small.
  */
 static double
-bm25_query_maxhits(Relation index, FtsQuery q, double N)
+bm25_query_maxhits(Relation index, FtsQuery q)
 {
 	BM25MetaPageData meta;
+	double		N;
+	uint32		s;
 
 	if (q->nitems == 0)
 		return 0;
 	bm25_read_meta(index, &meta);
+	/* those with terms, plus a bound on those without */
+	N = Max(meta.ndocs, 0.0) + meta.npending;
+	for (s = 0; s < meta.nsegments; s++)
+		N += meta.segs[s].ndocs;
 	if (meta.npending > 0)
 		return N;			/* segment df omits pending documents */
 	return bm25_query_segdf(index, q, &meta, N, NULL);
@@ -7204,7 +7257,7 @@ bm25_topk_add_pending(Relation index, FtsQuery q, const BM25MetaPageData *meta,
 		memcpy(merged, cand, (Size) ncand * sizeof(ScoredTid));
 	memcpy(merged + ncand, pr.hits, (Size) pr.nhits * sizeof(ScoredTid));
 	n = ncand + pr.nhits;
-	qsort(merged, n, sizeof(ScoredTid), cmp_scored_desc);
+	sort_scored_desc(merged, n);
 	/* a reused heap slot can be both a tombstoned segment posting and a live
 	 * pending doc; the cursors skip tombstoned postings, so no TID repeats */
 #ifdef USE_ASSERT_CHECKING
@@ -7272,7 +7325,7 @@ bm25_topk_add_termless(TidSet matches, int wantk, ScoredTid *cand, int ncand,
 	if (cand)
 		pfree(cand);
 	/* pending documents without a term are in `cand` with score 0 as well */
-	qsort(*out, ncand + nadd, sizeof(ScoredTid), cmp_scored_desc);
+	sort_scored_desc(*out, ncand + nadd);
 	return Min(ncand + nadd, wantk);
 }
 
@@ -8369,6 +8422,11 @@ fts_anomalous_docs(PG_FUNCTION_ARGS)
 					if (!bm25_dict_entry_fits(de, end))
 						break;	/* recycled/corrupt page: stop (see bm25_dict_entry_fits) */
 					esize = MAXALIGN(offsetof(BM25DictEntry, term) + de->termlen);
+					if (BM25_DICT_NOTERMS(de))
+					{
+						ptr += esize;
+						continue;
+					}
 					klen = Min((int) de->termlen, BM25_ANOM_TERMKEYLEN - 1);
 					memcpy(key, de->term, klen);
 					key[klen] = '\0';
@@ -8437,6 +8495,11 @@ fts_anomalous_docs(PG_FUNCTION_ARGS)
 					if (!bm25_dict_entry_fits(de, end))
 						break;	/* recycled/corrupt page: stop (see bm25_dict_entry_fits) */
 					esize = MAXALIGN(offsetof(BM25DictEntry, term) + de->termlen);
+					if (BM25_DICT_NOTERMS(de))
+					{
+						ptr += esize;
+						continue;
+					}
 					klen = Min((int) de->termlen, BM25_ANOM_TERMKEYLEN - 1);
 					memcpy(key, de->term, klen);
 					key[klen] = '\0';

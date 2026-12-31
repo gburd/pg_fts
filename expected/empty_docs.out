@@ -1,0 +1,279 @@
+-- empty_docs (1.19.0): documents with no terms.  They had no posting, so a
+-- negation did not find them through the index: `!zzz` returned 900 of these
+-- 1000 rows, and 1000 by a sequential scan.  They are now listed in a dictionary
+-- entry of their own, which only a negation may see.  A document can also hold an
+-- empty string as a term (rows 101 to 150), which is not the same thing.
+SET client_min_messages = warning;
+CREATE EXTENSION IF NOT EXISTS pg_fts;
+LOAD 'pg_fts';
+SET max_parallel_workers_per_gather = 0;
+CREATE FUNCTION ed_doc(g int) RETURNS ftsdoc LANGUAGE sql IMMUTABLE AS $$
+  SELECT CASE WHEN g <= 50 THEN '' WHEN g <= 100 THEN to_ftsdoc('english', 'the of and')
+              WHEN g <= 150 THEN $q$'':1 'b':2$q$ WHEN g % 2 = 0 THEN ('a b w' || g)::ftsdoc
+              ELSE 'a hello'::ftsdoc END $$;
+-- the same rows, and the same ctids, under two kinds of index
+CREATE TABLE ed_on (id int, d ftsdoc) WITH (autovacuum_enabled = off);
+INSERT INTO ed_on SELECT g, ed_doc(g) FROM generate_series(1, 1000) g;
+CREATE TABLE ed_off WITH (autovacuum_enabled = off) AS SELECT * FROM ed_on ORDER BY id;
+CREATE INDEX ed_on_fts ON ed_on USING fts (d) WITH (positions = on, trigrams = on);
+CREATE INDEX ed_off_fts ON ed_off USING fts (d) WITH (doclen_sidecar = off);
+-- A query for the empty string has no text form: version 2, one plain item of
+-- length 0.
+CREATE TABLE ed_q (n serial, q ftsquery);
+INSERT INTO ed_q (q) SELECT q::ftsquery
+  FROM unnest(ARRAY['!zzz', '!a & !b', 'a | !b', '!(a & b)', '!a*', '!"a b"', '!/.*/', '!a~1',
+                    'zzz', 'a*', '/.*/', '/^$/', 'a~1', '/hel+o/', '"a b"']) q;
+DO $$
+DECLARE
+  msg bytea := '\x000200000001010000000000000000000000';
+  o oid := lo_from_bytea(0, '\x5047434f50590aff0d0a000000000000000000'::bytea || '\x0001'::bytea ||
+                            int4send(octet_length(msg)) || msg || '\xffff'::bytea);
+BEGIN
+  PERFORM lo_export(o, '/tmp/pg_fts_ed.bin');
+  PERFORM lo_unlink(o);
+END $$;
+COPY ed_q (q) FROM '/tmp/pg_fts_ed.bin' (FORMAT binary);
+-- The rows of a query by the index (bitmap, count, ranked, fts_search and
+-- fts_count) against fts_match() on the table.
+CREATE FUNCTION ed_check(tab text, q ftsquery, OUT heap bigint, OUT same boolean)
+LANGUAGE plpgsql AS $$
+DECLARE truth tid[]; got tid[]; cnt bigint;
+BEGIN
+  EXECUTE format('SELECT coalesce(array_agg(ctid ORDER BY ctid), ''{}'') FROM %I WHERE fts_match(d, $1)', tab)
+    INTO truth USING q;
+  heap := cardinality(truth);
+  SET LOCAL enable_seqscan = off;
+  SET LOCAL enable_indexscan = off;
+  SET LOCAL enable_bitmapscan = on;
+  EXECUTE format('SELECT coalesce(array_agg(ctid ORDER BY ctid), ''{}'') FROM %I WHERE d @@@ $1', tab)
+    INTO got USING q;
+  same := got = truth;
+  EXECUTE format('SELECT count(*) FROM %I WHERE d @@@ $1', tab) INTO cnt USING q;
+  same := same AND cnt = heap;
+  SET LOCAL enable_indexscan = on;
+  SET LOCAL enable_bitmapscan = off;
+  SET LOCAL enable_sort = off;
+  EXECUTE format('SELECT coalesce(array_agg(ctid ORDER BY ctid), ''{}'') FROM
+                    (SELECT ctid FROM %I WHERE d @@@ $1 ORDER BY d <=> $1) s', tab) INTO got USING q;
+  same := same AND got = truth;
+  SELECT coalesce(array_agg(ctid ORDER BY ctid), '{}') INTO got FROM fts_search(tab || '_fts', q, 100000);
+  same := same AND got = truth AND fts_count(tab || '_fts', q) = heap;
+END $$;
+-- One line per index: do all queries agree, and do the statistics count only the
+-- documents that have terms?
+CREATE FUNCTION ed_state(tab text, OUT queries_agree boolean, OUT rows bigint, OUT stats_right boolean)
+LANGUAGE plpgsql AS $$
+DECLARE n bigint; len float8;
+BEGIN
+  SELECT bool_and(c.same) INTO queries_agree FROM ed_q, ed_check(tab, q) c;
+  EXECUTE format('SELECT count(*), count(*) FILTER (WHERE d::text <> ''''),
+                    coalesce(avg(ftsdoc_length(d)) FILTER (WHERE d::text <> ''''), 0) FROM %I', tab) INTO rows, n, len;
+  SELECT s.ndocs = n AND abs(s.avgdl - len) < 0.001 INTO stats_right FROM fts_index_stats(tab || '_fts') s;
+END $$;
+SELECT q, c.heap, c.same AS bitmap_ranked_count_agree, o.same AS inline_lengths_agree
+  FROM ed_q, ed_check('ed_on', q) c, ed_check('ed_off', q) o ORDER BY n;
+       q        | heap | bitmap_ranked_count_agree | inline_lengths_agree 
+----------------+------+---------------------------+----------------------
+ !'zzz'         | 1000 | t                         | t
+ (!'a' & !'b')  |  100 | t                         | t
+ ('a' | !'b')   |  950 | t                         | t
+ !('a' & 'b')   |  575 | t                         | t
+ !'a'*          |  150 | t                         | t
+ !('a' <-> 'b') |  575 | t                         | t
+ !/.*/          |  100 | t                         | t
+ !'a'~1         |  100 | t                         | t
+ 'zzz'          |    0 | t                         | t
+ 'a'*           |  850 | t                         | t
+ /.*/           |  900 | t                         | t
+ /^$/           |   50 | t                         | t
+ 'a'~1          |  900 | t                         | t
+ /hel+o/        |  425 | t                         | t
+ ('a' <-> 'b')  |  425 | t                         | t
+ ''             |   50 | t                         | t
+(16 rows)
+
+SELECT t, s.* FROM unnest('{ed_on,ed_off}'::text[]) t, ed_state(t) s;
+   t    | queries_agree | rows | stats_right 
+--------+---------------+------+-------------
+ ed_on  | t             | 1000 | t
+ ed_off | t             | 1000 | t
+(2 rows)
+
+-- the 100 documents without terms are counted by the segment only, and their
+-- dictionary entry is not a term (428 words and the empty string are)
+SELECT i.ndocs, i.nterms, s.ndocs AS segment_ndocs, s.nterms AS segment_nterms
+  FROM fts_index_stats('ed_on_fts') i, fts_index_segments('ed_on_fts') s;
+ ndocs | nterms | segment_ndocs | segment_nterms 
+-------+--------+---------------+----------------
+   900 |    429 |          1000 |            429
+(1 row)
+
+SELECT fts_index_df('ed_on_fts', q) AS empty_string_df FROM ed_q WHERE q::text = $$''$$;
+ empty_string_df 
+-----------------
+ {50}
+(1 row)
+
+SELECT rarest_term, min_df, count(*) FROM fts_anomalous_docs('ed_on_fts', 1000, 200)
+ WHERE rarest_term IN ('', 'b') GROUP BY 1, 2;
+ rarest_term | min_df | count 
+-------------+--------+-------
+             |     50 |    50
+(1 row)
+
+-- pending documents, then segments of their own, one in four without terms
+INSERT INTO ed_on SELECT g, ed_doc(CASE WHEN g % 4 = 0 THEN 1 ELSE g END) FROM generate_series(1001, 1400) g;
+INSERT INTO ed_off SELECT * FROM ed_on WHERE id > 1000 ORDER BY id;
+SELECT t, s.* FROM unnest('{ed_on,ed_off}'::text[]) t, ed_state(t) s;
+   t    | queries_agree | rows | stats_right 
+--------+---------------+------+-------------
+ ed_on  | t             | 1400 | t
+ ed_off | t             | 1400 | t
+(2 rows)
+
+-- tombstones: a third of the documents, with and without terms
+DELETE FROM ed_on WHERE id % 3 = 0;
+DELETE FROM ed_off WHERE id % 3 = 0;
+VACUUM ed_on;
+VACUUM ed_off;
+SELECT t, s.* FROM unnest('{ed_on,ed_off}'::text[]) t, ed_state(t) s;
+   t    | queries_agree | rows | stats_right 
+--------+---------------+------+-------------
+ ed_on  | t             |  934 | t
+ ed_off | t             |  934 | t
+(2 rows)
+
+SELECT ndocs, ndeleted FROM fts_index_segments('ed_on_fts');
+ ndocs | ndeleted 
+-------+----------
+  1000 |      333
+   400 |      133
+(2 rows)
+
+-- the freed slots go to documents of the other kind
+INSERT INTO ed_on SELECT g, ed_doc(CASE WHEN g % 2 = 0 THEN 1 ELSE g END) FROM generate_series(2001, 2400) g;
+INSERT INTO ed_off SELECT * FROM ed_on WHERE id > 2000 ORDER BY id;
+VACUUM ed_on;
+VACUUM ed_off;
+SELECT t, s.* FROM unnest('{ed_on,ed_off}'::text[]) t, ed_state(t) s;
+   t    | queries_agree | rows | stats_right 
+--------+---------------+------+-------------
+ ed_on  | t             | 1334 | t
+ ed_off | t             | 1334 | t
+(2 rows)
+
+SELECT fts_vacuum('ed_on_fts') IS NOT NULL AS vacuumed_on, fts_merge('ed_off_fts') IS NOT NULL AS merged_off;
+ vacuumed_on | merged_off 
+-------------+------------
+ t           | t
+(1 row)
+
+SELECT t, s.* FROM unnest('{ed_on,ed_off}'::text[]) t, ed_state(t) s;
+   t    | queries_agree | rows | stats_right 
+--------+---------------+------+-------------
+ ed_on  | t             | 1334 | t
+ ed_off | t             | 1334 | t
+(2 rows)
+
+-- only documents without terms, then none
+DELETE FROM ed_on WHERE d::text <> '';
+DELETE FROM ed_off WHERE d::text <> '';
+VACUUM ed_on;
+VACUUM ed_off;
+SELECT t, s.* FROM unnest('{ed_on,ed_off}'::text[]) t, ed_state(t) s;
+   t    | queries_agree | rows | stats_right 
+--------+---------------+------+-------------
+ ed_on  | t             |  334 | t
+ ed_off | t             |  334 | t
+(2 rows)
+
+DELETE FROM ed_on;
+VACUUM ed_on;
+SELECT fts_index_nsegments('ed_on_fts') AS segments, s.* FROM ed_state('ed_on') s;
+ segments | queries_agree | rows | stats_right 
+----------+---------------+------+-------------
+        0 | t             |    0 | t
+(1 row)
+
+-- 200 flushes of a single document without terms: merges keep up
+SET pg_fts.pending_flush_threshold = 1;		-- every insert flushes
+DO $$ BEGIN FOR i IN 1..200 LOOP INSERT INTO ed_on VALUES (i, ''); END LOOP; END $$;
+RESET pg_fts.pending_flush_threshold;
+SELECT fts_index_nsegments('ed_on_fts') <= 16 AS few_segments, s.* FROM ed_state('ed_on') s;
+ few_segments | queries_agree | rows | stats_right 
+--------------+---------------+------+-------------
+ t            | t             |  200 | t
+(1 row)
+
+-- other builds: parallel, concurrent and partial
+DROP TABLE ed_off;
+CREATE TABLE ed_off WITH (autovacuum_enabled = off, parallel_workers = 2) AS
+  SELECT g AS id, ed_doc(1 + g % 1000) AS d FROM generate_series(1, 4000) g;
+SET min_parallel_table_scan_size = 0;
+SET max_parallel_maintenance_workers = 2;
+CREATE INDEX ed_off_fts ON ed_off USING fts (d);
+SELECT * FROM ed_state('ed_off');
+ queries_agree | rows | stats_right 
+---------------+------+-------------
+ t             | 4000 | t
+(1 row)
+
+DROP INDEX ed_off_fts;
+CREATE INDEX CONCURRENTLY ed_off_fts ON ed_off USING fts (d);
+SELECT * FROM ed_state('ed_off');
+ queries_agree | rows | stats_right 
+---------------+------+-------------
+ t             | 4000 | t
+(1 row)
+
+CREATE INDEX ed_off_part ON ed_off USING fts (d) WHERE id > 3000;
+SELECT fts_count('ed_off_part', '!zzz'), ndocs FROM fts_index_stats('ed_off_part');
+ fts_count | ndocs 
+-----------+-------
+      1000 |   900
+(1 row)
+
+RESET min_parallel_table_scan_size;
+RESET max_parallel_maintenance_workers;
+-- a document without terms at the last line pointer of a page (heap_last_offset)
+CREATE TABLE ed_last (d ftsdoc, body text) WITH (autovacuum_enabled = off);
+INSERT INTO ed_last SELECT NULL, NULL FROM generate_series(1, 5000);
+SELECT max((ctid::text::point)[1])::int AS lastoff FROM ed_last WHERE (ctid::text::point)[0] = 0 \gset
+TRUNCATE ed_last;
+CREATE INDEX ed_last_fts ON ed_last USING fts (to_ftsdoc('simple', body));
+INSERT INTO ed_last SELECT NULL, NULL FROM generate_series(1, :lastoff - 1);
+INSERT INTO ed_last VALUES (NULL, '');
+INSERT INTO ed_last SELECT NULL, '' FROM generate_series(1, 9);
+SET enable_seqscan = off;
+VACUUM ed_last;
+SELECT ctid FROM ed_last WHERE to_ftsdoc('simple', body) @@@ '!zzz' ORDER BY ctid LIMIT 2;
+  ctid   
+---------
+ (0,291)
+ (1,1)
+(2 rows)
+
+DELETE FROM ed_last WHERE ctid = format('(0,%s)', :lastoff)::tid;
+VACUUM ed_last;
+INSERT INTO ed_last VALUES (NULL, 'word');
+SELECT ctid, body FROM ed_last WHERE to_ftsdoc('simple', body) @@@ 'word';
+  ctid   | body 
+---------+------
+ (0,291) | word
+(1 row)
+
+SELECT count(*) FROM ed_last WHERE to_ftsdoc('simple', body) @@@ '!word';
+ count 
+-------
+     9
+(1 row)
+
+VACUUM ed_last;
+SELECT fts_count('ed_last_fts', 'word') AS word, fts_count('ed_last_fts', '!word') AS not_word;
+ word | not_word 
+------+----------
+    1 |        9
+(1 row)
+
+DROP TABLE ed_on, ed_off, ed_last, ed_q;
+DROP FUNCTION ed_doc, ed_check, ed_state;

@@ -25,6 +25,20 @@ CREATE FUNCTION pg_temp.ok(idx regclass) RETURNS boolean LANGUAGE sql AS $$
   SELECT s.ndocs = t.n AND abs(s.avgdl::numeric - t.avgdl) <= 0.001 * t.avgdl
     FROM fts_index_stats(idx) s, pg_temp.truth() t $$;
 
+-- VACUUM removes a deleted row, and a merge reuses a freed page, only when no
+-- snapshot in any database could still see it.  So wait for other sessions'
+-- snapshots to end before each VACUUM, bounded at 60 s (as vacuum_parallel does).
+CREATE FUNCTION pg_temp.wait_other_snapshots() RETURNS void LANGUAGE plpgsql AS $$
+BEGIN
+  FOR i IN 1..600 LOOP
+    PERFORM pg_stat_clear_snapshot();   -- pg_stat_activity is cached per transaction
+    EXIT WHEN NOT EXISTS (SELECT 1 FROM pg_stat_activity
+                           WHERE (backend_xmin IS NOT NULL OR backend_xid IS NOT NULL)
+                             AND pid <> pg_backend_pid());
+    PERFORM pg_sleep(0.1);
+  END LOOP;
+END $$;
+
 -- the report's shape: even ids 10 words, odd ids 100 words, delete the odd.
 -- One more even id than odd (0 to 4000): with half its documents dead, VACUUM
 -- rewrites the segment, and the tombstones checked below would be gone.
@@ -35,6 +49,7 @@ CREATE INDEX cs_on ON cs_t USING fts (to_ftsdoc('simple', body)) WITH (doclen_si
 CREATE INDEX cs_off ON cs_t USING fts (to_ftsdoc('simple', body)) WITH (doclen_sidecar = off);
 SELECT pg_temp.stats('cs_on') AS built_on, pg_temp.stats('cs_off') AS built_off;
 DELETE FROM cs_t WHERE id % 2 = 1;
+SELECT pg_temp.wait_other_snapshots();
 VACUUM cs_t;
 -- 1.16.0 kept the deleted rows' lengths: avgdl 110 for both
 SELECT pg_temp.stats('cs_on') AS vacuumed_on, pg_temp.stats('cs_off') AS vacuumed_off,
@@ -57,6 +72,7 @@ RESET pg_fts.pending_flush_threshold;
 SELECT fts_index_nsegments('cs_on') > 1 AS several_segments_on,
        fts_index_nsegments('cs_off') > 1 AS several_segments_off;
 DELETE FROM cs_t WHERE id % 5 = 0 OR (id > 10000 AND id % 3 = 0);
+SELECT pg_temp.wait_other_snapshots();
 VACUUM cs_t;    -- tombstones in every segment, and a merge
 SELECT pg_temp.ok('cs_on') AS agree_on, pg_temp.ok('cs_off') AS agree_off;
 SELECT (SELECT ndocs FROM fts_index_stats('cs_off')) = (SELECT n FROM pg_temp.truth()) AS ndocs_exact_off,
@@ -77,6 +93,7 @@ REINDEX INDEX cs_on;
 INSERT INTO cs_t VALUES (2000, ''), (2001, 'beta gamma delta');   -- pending
 SELECT pg_temp.stats('cs_on') AS with_empty_rows, pg_temp.ok('cs_on') AS agree;
 DELETE FROM cs_t WHERE id <= 100 OR id = 2000;
+SELECT pg_temp.wait_other_snapshots();
 VACUUM cs_t;
 -- 1.16.0: ndocs 1001 (truth 901)
 SELECT pg_temp.stats('cs_on') AS empty_rows_deleted, pg_temp.ok('cs_on') AS agree;

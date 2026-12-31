@@ -478,8 +478,8 @@ SELECT id FROM docs
     <listitem>
      <para>
       One row per segment: <literal>segment</literal> (its position in the
-      directory), <literal>ndocs</literal> (documents, tombstoned ones
-      included), <literal>ndeleted</literal> (tombstoned),
+      directory), <literal>ndocs</literal> (documents, those without terms and
+      tombstoned ones included), <literal>ndeleted</literal> (tombstoned),
       <literal>nterms</literal>, <literal>doclen_sidecar</literal> and
       <literal>tombstone_bytes</literal>.  A ranked or counting scan still reads
       past every tombstoned document of its segments; a merge,

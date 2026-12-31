@@ -26,6 +26,7 @@ $node->safe_psql(
 	CREATE TABLE docs (id int primary key, d ftsdoc);
 	INSERT INTO docs SELECT g, to_ftsdoc('alpha doc ' || g)
 		FROM generate_series(1, 2000) g;
+	INSERT INTO docs SELECT -g, '' FROM generate_series(1, 90) g;	-- no terms
 	CREATE INDEX docs_bm25 ON docs USING fts (d);
 });
 
@@ -35,8 +36,9 @@ $node->safe_psql(
 	'postgres', q{
 	INSERT INTO docs SELECT g, to_ftsdoc('beta doc ' || g)
 		FROM generate_series(3000, 3200) g;
-	DELETE FROM docs WHERE id <= 50;
+	DELETE FROM docs WHERE id BETWEEN -20 AND 50;
 	VACUUM docs;
+	INSERT INTO docs SELECT -g, '' FROM generate_series(101, 110) g;
 });
 
 # Record the pre-crash answers via the index.
@@ -47,6 +49,10 @@ my $alpha_before =
 my $beta_before =
   $node->safe_psql('postgres',
 	"$q SELECT count(*) FROM docs WHERE d \@\@\@ 'beta'::ftsquery");
+my $not_before =
+  $node->safe_psql('postgres',
+	"$q SELECT count(*) FROM docs WHERE d \@\@\@ '!alpha & !beta'::ftsquery");
+is($not_before, 80, 'a negation finds the documents without terms');
 my $fc_before =
   $node->safe_psql('postgres',
 	"SELECT fts_count('docs_bm25', 'alpha'::ftsquery)");
@@ -65,6 +71,9 @@ my $alpha_after =
 my $beta_after =
   $node->safe_psql('postgres',
 	"$q SELECT count(*) FROM docs WHERE d \@\@\@ 'beta'::ftsquery");
+my $not_after =
+  $node->safe_psql('postgres',
+	"$q SELECT count(*) FROM docs WHERE d \@\@\@ '!alpha & !beta'::ftsquery");
 my $fc_after =
   $node->safe_psql('postgres',
 	"SELECT fts_count('docs_bm25', 'alpha'::ftsquery)");
@@ -74,6 +83,7 @@ my $rank_after = $node->safe_psql('postgres',
 
 is($alpha_after, $alpha_before, 'alpha count survives crash recovery');
 is($beta_after,  $beta_before,  'pending-list beta count survives crash recovery');
+is($not_after,   $not_before,   'documents without terms survive crash recovery');
 is($fc_after,    $fc_before,    'fts_count survives crash recovery');
 is($rank_after,  $rank_before,  'ranked top-10 identical after crash recovery');
 
