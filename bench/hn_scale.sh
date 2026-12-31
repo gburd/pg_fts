@@ -58,6 +58,7 @@ load)
   s=$(date +%s)
   # parallel workers analyze the text; an UPDATE is serial and leaves a dead copy of the table
   q -c "ALTER TABLE hn_raw SET (parallel_workers = ${LOADERS:-24})" -c "SET max_parallel_workers_per_gather = ${LOADERS:-24}" \
+    -c "SET parallel_tuple_cost = 0" -c "SET parallel_setup_cost = 0" \
     -c "CREATE TABLE hn AS SELECT id, content, to_ftsdoc('english', content) AS d FROM hn_raw" -c "DROP TABLE hn_raw" \
     -c "VACUUM (FREEZE, ANALYZE) hn" || { log "LOAD ftsdoc/vacuum FAILED"; exit 1; }
   log "load rows=$got ftsdoc_s=$(( $(date +%s) - s )) heap=$(q -c "SELECT pg_size_pretty(pg_table_size('hn'))")" ;;

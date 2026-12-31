@@ -5,11 +5,12 @@ CREATE TABLE qw (t text);
 INSERT INTO qw VALUES ('joe@example.com'), ('http://example.com/a/b.html'), ('https://example.com'),
   ('pkg-config'), ('state-of-the-art'), ('foo' || U&'\2014' || 'bar'), ('foo/bar'), ('python3.14'), ('x-ray tube'),
   ('user@host'), ('the-end'), (U&'\00C9COLE'), ('quick');
-SELECT t, to_ftsquery('english', t) AS configured, to_ftsquery(t) AS plain FROM qw ORDER BY t COLLATE "C";
+-- (how the words that are not ASCII are split and folded depends on the locale)
+SELECT t, to_ftsquery('english', t) AS configured, to_ftsquery(t) AS plain FROM qw
+ WHERE octet_length(t) = length(t) ORDER BY t COLLATE "C";
               t              |                        configured                        |                              plain                               
 -----------------------------+----------------------------------------------------------+------------------------------------------------------------------
  foo/bar                     | 'foo/bar'                                                | ('foo' & 'bar')
- foo—bar                     | ('foo' & 'bar')                                          | 'foo—bar'
  http://example.com/a/b.html | (('example.com/a/b.html' & 'example.com') & '/a/b.html') | (('http' & //) & (((('example' & 'com') & 'a') & 'b') & 'html'))
  https://example.com         | 'example.com'                                            | (('https' & //) & ('example' & 'com'))
  joe@example.com             | (('joe' & 'example.com') | 'joe@example.com')            | ('joe' & ('example' & 'com'))
@@ -20,8 +21,7 @@ SELECT t, to_ftsquery('english', t) AS configured, to_ftsquery(t) AS plain FROM 
  the-end                     | ('the-end' & 'end')                                      | ('the' & 'end')
  user@host                   | ('user' & 'host')                                        | ('user' & 'host')
  x-ray tube                  | ((('x-ray' & 'x') & 'ray') & 'tube')                     | (('x' & 'ray') & 'tube')
- ÉCOLE                       | 'école'                                                  | 'école'
-(13 rows)
+(11 rows)
 
 -- every one of them finds itself, with and without a configuration, and as a phrase
 SELECT t, to_ftsdoc('english', 'see ' || t || ' now') @@@ to_ftsquery('english', t) AS english,

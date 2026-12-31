@@ -6,7 +6,9 @@ CREATE TABLE qw (t text);
 INSERT INTO qw VALUES ('joe@example.com'), ('http://example.com/a/b.html'), ('https://example.com'),
   ('pkg-config'), ('state-of-the-art'), ('foo' || U&'\2014' || 'bar'), ('foo/bar'), ('python3.14'), ('x-ray tube'),
   ('user@host'), ('the-end'), (U&'\00C9COLE'), ('quick');
-SELECT t, to_ftsquery('english', t) AS configured, to_ftsquery(t) AS plain FROM qw ORDER BY t COLLATE "C";
+-- (how the words that are not ASCII are split and folded depends on the locale)
+SELECT t, to_ftsquery('english', t) AS configured, to_ftsquery(t) AS plain FROM qw
+ WHERE octet_length(t) = length(t) ORDER BY t COLLATE "C";
 -- every one of them finds itself, with and without a configuration, and as a phrase
 SELECT t, to_ftsdoc('english', 'see ' || t || ' now') @@@ to_ftsquery('english', t) AS english,
        to_ftsdoc('simple', 'see ' || t || ' now') @@@ to_ftsquery('simple', t) AS simple,
