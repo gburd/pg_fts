@@ -546,8 +546,13 @@ and values an earlier release computed stay as they are until recomputed:
   * An index over one-argument `to_ftsdoc(text)` with words over 2,047 bytes: a query
     for such a word, or a prefix of it, still finds the old rows.
   * A stored `ftsdoc` column keeps its values.  Recompute it to gain the fixes.
+  * An index on a table whose pages hold 291 row slots, the most an 8 kB page can (very
+    short rows, or many updates between vacuums): an entry for a row that was deleted from
+    the last slot before the upgrade stays, and matches whatever row reuses the slot.
+  * An unlogged index created before 1.18.8 is still lost in a crash.
 
-`REINDEX INDEX CONCURRENTLY` settles all but the last.  Trigram indexes need nothing.
+`REINDEX INDEX CONCURRENTLY` settles all but the stored column.  Trigram indexes need
+nothing.
 
 Queries changed too.  Without a configuration, `to_ftsquery(text)` and `'...'::ftsquery`
 now split a word at `-`, `.` and `/` as `to_ftsdoc(text)` does.  If you search a

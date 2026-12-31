@@ -2,6 +2,150 @@
 
 All notable changes to pg_fts are documented here.
 
+## 1.18.8 - 2026-12-31
+
+A security and correctness release from a review of the whole project.  Upgrade
+soon if people you do not fully trust can run SQL or supply text: in 1.18.7 and
+earlier they can crash the server, and read text from tables they may not read.
+There is no on-disk format change and no forced REINDEX
+(`ALTER EXTENSION pg_fts UPDATE TO '1.18.8'`), but some indexes keep values that
+an earlier release computed wrongly.  README "Upgrading" lists which.
+
+### Security
+
+- `to_ftsdoc(config, text, weight)` with a NULL text crashed the server, for any
+  role.  It now returns NULL.
+- One word over about 8,140 bytes crashed the server or overwrote a neighbouring
+  shared buffer, after which counts were wrong and every CHECKPOINT failed.
+  Unspaced Chinese text through one-argument `to_ftsdoc(text)` reached this.  That
+  function now skips words over 2,047 bytes with a NOTICE, as the configured
+  analyzer does, and the index refuses a term that does not fit a page.
+- `ORDER BY doc <=> query` crashed the server when the query was a column or a
+  subquery (since 1.18.2).
+- `'a':1 'b':1@1`, read as an `ftsdoc`, returned stray server memory or crashed.  It
+  is now an error.
+- Joining documents with `||` wrote past the end of a buffer when a dictionary gives
+  several lexemes for one word.
+- `fts_count` and `fts_index_df` let any user spell out the text of a table they could
+  not read, or rows that row-level security hides.  These two, `fts_search` and
+  `fts_anomalous_docs` now need `SELECT` on the table, or on every column the index
+  uses, and refuse when row-level security applies to the caller.
+- EXPLAIN showed how often a word occurs in rows that row-level security or a
+  security-barrier view hides.
+
+### Fixed: rows missing or wrong
+
+- A row in the last slot of a full heap page (slot 291 with 8 kB pages) was lost, or
+  made the query fail with `tuple offset out of range: 0`, and VACUUM never removed
+  its index entry.  Existing indexes are read correctly without a REINDEX.
+- `ORDER BY d <=> q` ranked without corpus statistics in plans that sort: a filter with
+  its own index, a second sort key, `DESC`, a join, or the first query of a session.
+  Every such plan now uses the statistics of the index that covers the document.
+- Ranked prefix, fuzzy, regex and weighted queries, and queries ranked by something
+  other than their filter, lost rows that had been HOT-updated.
+- A ranked query with a LIMIT returned too few rows, or none, when more than about
+  4,096 better-ranked rows were deleted or not yet committed.
+- Ranked `!a` and `a | !b` dropped the matches that hold none of the query's words.
+  They now come last.
+- A ranked cursor could repeat and lose rows if documents were added while it was open.
+- `count(*)` ignored TABLESAMPLE, and could count rows that a concurrent VACUUM had
+  just removed.
+- A prefix, regex or negated query that read more than 178,956,970 postings could be
+  answered as if it matched nothing.
+- An index built with parallel workers could hide rows from a transaction older than
+  the build.
+- With `trigrams = on`, a regex with an alternation, an optional group or an escape
+  missed matches, and so did text late in a word over 66 bytes.
+- A query word stands for every term the configuration makes of it, so a phrase around
+  `pkg-config` matches.  `_` joins a word, an unquoted e-mail address matches itself,
+  and `error:dead` is no longer read as a weight.
+- Index counts, `fts_search` and `fts_index_df` now take predicate locks, so
+  SERIALIZABLE catches write skew through them.
+- `ftsdoc` values keep their length and positions through `||`, COPY and dump.
+
+### Fixed: indexes that got stuck
+
+- 128 flushes of documents without words filled the segment directory, after which
+  VACUUM, `fts_merge`, `fts_vacuum` and inserts failed.  The next VACUUM repairs such
+  an index.
+- An index on an unlogged table was unusable after a crash.  One created by an earlier
+  release needs a REINDEX to be protected.
+- After a crash or a failover, VACUUM could cut live pages off the end of the index.
+- Merges failed once a deleted row lay past 225 GB in the table.
+- A build or merge looped for ever at 2^30 positions of one word.
+- VACUUM never shrank an index with a single segment, which is what a serial build
+  makes.  It now rewrites a segment when at least half its documents are dead.
+- A merge ignored cancel and `statement_timeout`, and a cancelled merge leaked its
+  output.  `fts_vacuum` also reclaims what a crash during a merge left.
+- `fts_merge` failed on temporary tables, and with an unclear error on partitioned
+  indexes.
+
+### Fixed: memory and speed
+
+- An index scan repeated by a nested loop kept each match set until the query ended.
+- A pooled session kept one shared-memory mapping for each merge it had seen.
+- `fts_snippet`, printing a long query, and some quoted queries took quadratic time and
+  ignored cancel.
+
+### Changed: check your queries
+
+- A query without a configuration (`'python3.14'::ftsquery`, `to_ftsquery(text)`) now
+  splits a word at `-`, `.` and `/`, as `to_ftsdoc(text)` does.  On an index built with a
+  configuration, pass the configuration or quote the word.
+- A selected `d <=> q` shows the distance the rows are ordered by, and changes as the
+  table does.  EXPLAIN shows it as `fts_distance(..., 'index'::regclass)` or
+  `fts_current_distance()`.
+- Casting a `tsquery` that has a NOT inside a phrase is an error.  It used to give a query
+  that never matched.
+- The length of joined documents counts stopwords in every part, so scores move as rows
+  are rewritten.
+- `fts_search` and `fts_anomalous_docs` return the `ctid` of the visible row, and
+  `fts_anomalous_docs` no longer returns deleted rows.
+- `fts_index_nsegments` raises an error for a relation that is not an fts index.
+
+### Performance
+
+Medians on PostgreSQL 17 (c6id.8xlarge, 400,000 rows, one index built by 1.18.7, three
+code layouts of each build, six rotated rounds), planning included:
+
+| query | 1.18.7 ms | 1.18.8 ms |
+|---|---|---|
+| rare word, top 10 | 0.054 | 0.059 |
+| word in 4,000 rows, top 10 | 0.104 | 0.110 |
+| word in 57,000 rows, top 10 | 0.760 | 0.760 |
+| three-word OR, top 10 | 0.303 | 0.308 |
+| `a & !b`, top 10 | 0.768 | 0.780 |
+| two-word OR, top 1000 | 8.263 | 1.483 |
+| two-word AND, `count(*)` | 0.671 | 0.700 |
+
+Each ranked query costs about 5 microseconds more, which shows on the fastest ones.  A
+regex on its own now reads the dictionary instead of every document: 11.8 s to 5 ms on
+another 400,000-row table.
+
+### Known issues
+
+- A distance computed above a UNION ALL or a partitioned table that is joined or sorted
+  as a whole still has no statistics, and treats every word as equally rare.
+- A negation does not match documents without any words through the index (ROADMAP I32).
+- A prefix is matched as written: `covid-1*` does not find `covid-19`.
+
+### Retracted
+
+- 1.18.2 said its plan rewrite made ranked queries come back in BM25 order, apart from
+  the first query of a session.  It missed the plans listed above, and it introduced the
+  `<=>` crash.  The rewrite is gone.
+- 1.14.3 blamed the `vacuum_parallel` size-check failures on other sessions' snapshots.
+  The cause was the single-segment VACUUM bug above.
+- 1.18.7 said the TAP tests had run on PostgreSQL 17, 18 and 19 before the release.
+  They had run on 17 and 18; 19 ran in CI after the push.
+
+### Tests
+
+- New regression tests `cancel_calls`, `doc_io`, `heap_last_offset`, `index_privileges`,
+  `maintenance_edges`, `pattern_scan`, `query_words`, `ranked_any_plan`,
+  `ranked_negation`, `ranked_visibility`, `rescan_mem`, `term_too_long` and `trgm_regex`,
+  and TAP tests `t/016`, `t/017` and `t/018`.
+
 ## 1.18.7 - 2026-12-12
 
 A patch release.  It re-vendors sparsemap at its 5.10.0 release.  1.18.6

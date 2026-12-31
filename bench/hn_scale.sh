@@ -8,8 +8,8 @@
 # memory.
 #
 # Phases, each logged to $OUT:
-#   load    COPY the tier into hn(id bigint, content text), then add the
-#           stored ftsdoc column d and VACUUM ANALYZE
+#   load    COPY the tier, then CREATE TABLE hn(id, content, d) AS with the
+#           stored ftsdoc column d, and VACUUM ANALYZE
 #   build   CREATE INDEX ... USING fts (d): time, index size, peak RSS of the
 #           building backend
 #   check   counts of three terms through the index vs a forced heap scan;
@@ -51,12 +51,14 @@ load)
   want=$(wc -l < "$CORPUS")
   log "load $want rows from $CORPUS"
   q -c "CREATE EXTENSION IF NOT EXISTS pg_fts" -c "DROP TABLE IF EXISTS hn" \
-    -c "CREATE TABLE hn (id bigint, content text)" \
-    -c "\\copy hn FROM '$CORPUS' WITH (FORMAT text)" || { log "LOAD COPY FAILED"; exit 1; }
-  got=$(q -c 'SELECT count(*) FROM hn')
+    -c "DROP TABLE IF EXISTS hn_raw" -c "CREATE UNLOGGED TABLE hn_raw (id bigint, content text)" \
+    -c "\\copy hn_raw FROM '$CORPUS' WITH (FORMAT text)" || { log "LOAD COPY FAILED"; exit 1; }
+  got=$(q -c 'SELECT count(*) FROM hn_raw')
   [ "$got" = "$want" ] || { log "LOAD ROW COUNT MISMATCH loaded=$got file=$want"; exit 1; }
   s=$(date +%s)
-  q -c "ALTER TABLE hn ADD COLUMN d ftsdoc" -c "UPDATE hn SET d = to_ftsdoc('english', content)" \
+  # parallel workers analyze the text; an UPDATE is serial and leaves a dead copy of the table
+  q -c "ALTER TABLE hn_raw SET (parallel_workers = ${LOADERS:-24})" -c "SET max_parallel_workers_per_gather = ${LOADERS:-24}" \
+    -c "CREATE TABLE hn AS SELECT id, content, to_ftsdoc('english', content) AS d FROM hn_raw" -c "DROP TABLE hn_raw" \
     -c "VACUUM (FREEZE, ANALYZE) hn" || { log "LOAD ftsdoc/vacuum FAILED"; exit 1; }
   log "load rows=$got ftsdoc_s=$(( $(date +%s) - s )) heap=$(q -c "SELECT pg_size_pretty(pg_table_size('hn'))")" ;;
 build)
