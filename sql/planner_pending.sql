@@ -13,8 +13,8 @@
 SET client_min_messages = warning;
 SET pg_fts.pending_flush_threshold = 0;
 CREATE TABLE pp (id int PRIMARY KEY, body text) WITH (autovacuum_enabled = off);
--- 'common' in every row, 'rare' in 1 row of 1000 (an odd id, so it survives
--- the even-id delete below)
+-- 'common' in every row, 'rare' in 1 row of 1000 (id % 5 = 2, so it survives
+-- the delete below)
 INSERT INTO pp SELECT g,
   'common w' || (g % 40) || CASE WHEN g % 1000 = 7 THEN ' rare' ELSE '' END
   FROM generate_series(1, 8000) g;
@@ -80,9 +80,10 @@ SELECT pp_est('fresh') = pp_est('rar*') AS fresh_falls_back,
        pp_est('rare:A') = pp_est('rar*') AS weighted_falls_back,
        pp_est('rar*') < 1000 AS default_small;
 
--- segments with many tombstones: delete half the rows; VACUUM folds the pending
--- list in and tombstones the deletes, then new inserts make a pending list again
-DELETE FROM pp WHERE id % 2 = 0;
+-- segments with many tombstones: delete 2 rows in 5 (VACUUM rewrites a segment
+-- once half of it is dead); VACUUM folds the pending list in and tombstones the
+-- deletes, then new inserts make a pending list again
+DELETE FROM pp WHERE id % 5 IN (0, 1);
 VACUUM ANALYZE pp;
 INSERT INTO pp SELECT g, 'common w' || (g % 40) FROM generate_series(10001, 11000) g;
 ANALYZE pp;
