@@ -130,6 +130,8 @@ typedef struct BM25ScanOpaqueData
 	int			nordered;
 	int			ordpos;			/* next result to return */
 	int			curk;			/* current materialized k (grows on demand) */
+	bool		orderMore;		/* the last batch was full: more rows may match */
+	TidSet		emitted;		/* rows returned from earlier batches */
 	double		maxhits;		/* provable upper bound on result size (cap growth) */
 	/* plain-scan (amgettuple, no ORDER BY) state for index-only counts */
 	bool		plainInit;		/* have we materialized the matching TIDs? */
@@ -2042,6 +2044,9 @@ bm25_rescan(IndexScanDesc scan, ScanKey scankey, int nscankeys,
 	so->ordered = NULL;
 	so->nordered = 0;
 	so->ordpos = 0;
+	so->orderMore = false;
+	so->emitted.tids = NULL;
+	so->emitted.n = 0;
 	so->plainInit = false;
 	so->plainTids = NULL;
 	so->nplain = 0;
@@ -2356,6 +2361,57 @@ bm25_order_split(Relation index, FtsQuery where, FtsQuery order, ScoredTid **out
 }
 
 /*
+ * Replace an ordering scan's exhausted batch with the next so->curk rows less
+ * those already returned.  They are matched by TID, not by position: a batch is
+ * ranked with the statistics of the moment, and documents added since the last
+ * one, even if this snapshot cannot see them, can reorder the rest.
+ */
+static void
+bm25_next_batch(Relation index, BM25ScanOpaque so)
+{
+	int			i,
+				n,
+				keep = 0;
+
+	if (so->nordered > 0)
+	{
+		TidSet		done,
+					all;
+
+		done.tids = (ItemPointerData *) FTS_ALLOC_MAYBE_HUGE((Size) so->nordered * sizeof(ItemPointerData));
+		done.n = so->nordered;
+		for (i = 0; i < so->nordered; i++)
+			done.tids[i] = so->ordered[i].tid;
+		tidset_sort_uniq(&done);
+		all = tidset_or(so->emitted, done);
+		pfree(done.tids);
+		if (so->emitted.tids)
+			pfree(so->emitted.tids);
+		so->emitted = all;
+	}
+	if (so->ordered)
+		pfree(so->ordered);
+	so->ordered = NULL;
+
+	n = bm25_topk_visible(index, so->query, so->curk, true, &so->ordered);
+	so->orderMore = (n == so->curk);
+	if (so->emitted.n > 0)
+	{
+		for (i = 0; i < n; i++)
+		{
+			ItemPointerData *tid = &so->ordered[i].tid;
+			int			at = tidset_gallop(so->emitted.tids, so->emitted.n, 0, tid);
+
+			if (at >= so->emitted.n || !ItemPointerEquals(&so->emitted.tids[at], tid))
+				so->ordered[keep++] = so->ordered[i];
+		}
+		n = keep;
+	}
+	so->nordered = n;
+	so->ordpos = 0;
+}
+
+/*
  * bm25_gettuple: ordering scan for ORDER BY (ftsdoc <=> ftsquery) LIMIT k.
  * On the first call it computes the block-max WAND top-k (visibility-filtered)
  * into scan state, then returns tuples one per call in ascending distance
@@ -2450,22 +2506,18 @@ bm25_gettuple(IndexScanDesc scan, ScanDirection dir)
 		so->curk = so->query->flags > 0 ? (int) so->query->flags : 100;
 		if ((double) so->curk > so->maxhits)
 			so->curk = Max((int) so->maxhits, 1);
-		so->nordered = bm25_topk_visible(scan->indexRelation, so->query,
-										 so->curk, true, &so->ordered);
-		so->ordpos = 0;
+		bm25_next_batch(scan->indexRelation, so);
 		so->orderInit = true;
 	}
 
 	/*
-	 * Batch exhausted but it was full (nordered == curk): the executor wants
-	 * more than we materialized.  Grow k and recompute, skipping the rows
-	 * already returned.  (WAND is a batch top-k; this bounds work to demand
-	 * without a full resumable-cursor rewrite.)
+	 * Batch exhausted but it was full: the executor wants more than we
+	 * materialized.  Grow k and recompute, skipping the rows already returned.
+	 * (WAND is a batch top-k; this bounds work to demand without a full
+	 * resumable-cursor rewrite.)
 	 */
-	if (so->ordpos >= so->nordered && so->nordered == so->curk)
+	if (so->ordpos >= so->nordered && so->orderMore)
 	{
-		int			prev = so->ordpos;
-
 		/*
 		 * Grow k for deeper scrolling.  The ONLY correct stop is the query's
 		 * provable max hits: an ORDER BY <=> index scan is an amcanorderbyop
@@ -2481,12 +2533,8 @@ bm25_gettuple(IndexScanDesc scan, ScanDirection dir)
 		 */
 		if ((double) so->curk >= so->maxhits)
 			return false;		/* already have every possible match */
-		so->curk *= 4;
-		if ((double) so->curk > so->maxhits)
-			so->curk = Max((int) so->maxhits, 1);
-		so->nordered = bm25_topk_visible(scan->indexRelation, so->query,
-										 so->curk, true, &so->ordered);
-		so->ordpos = prev;		/* resume after the rows already emitted */
+		so->curk = (int) Min((double) so->curk * 4, Min(so->maxhits, (double) PG_INT32_MAX));
+		bm25_next_batch(scan->indexRelation, so);
 	}
 
 	if (so->ordpos >= so->nordered)
@@ -3183,56 +3231,6 @@ bm25_tidbuf_filter_seg(BM25Tombstones *t, uint32 s, ItemPointerData *tids,
 }
 
 /*
- * bm25_collect_segment: evaluate the query against ONE segment and fold its
- * matches into ctx->acc (or, on the positional fast path, its decided matches
- * into ctx->ptids and its undecided candidates into ctx->utids).
- *
- * Split out of bm25_collect_matches (was a 176-line loop body inside a 412-line
- * function).  The three branches: fuzzy/regex candidates, positional
- * proximity, general boolean.
- */
-/*
- * Does every document matching `q` contain at least one fuzzy/regex operand's
- * term?  (Then the union of those operands' candidates covers the matches.)
- * A leaf is "covered" if it is fuzzy/regex; AND/PHRASE is covered if either
- * side is; OR only if both are; anything under NOT is not.
- */
-static bool
-fuzzy_funnel_ok(FtsQuery q)
-{
-	bool	   *st;
-	int			top = 0;
-	uint32		i;
-	bool		ok;
-
-	if (q->nitems == 0)
-		return false;
-	st = (bool *) palloc(q->nitems * sizeof(bool));
-	for (i = 0; i < q->nitems; i++)
-	{
-		const FtsQueryItem *it = &q->items[i];
-
-		if (it->type == FTS_QI_VAL)
-			st[top++] = (it->flags & (FTS_QF_FUZZY | FTS_QF_REGEX)) != 0;
-		else if (it->op == FTS_OP_NOT)
-		{
-			if (top >= 1)
-				st[top - 1] = false;
-		}
-		else if (top >= 2)
-		{
-			bool		b = st[--top];
-			bool		a = st[--top];
-
-			st[top++] = (it->op == FTS_OP_OR) ? (a && b) : (a || b);
-		}
-	}
-	ok = (top == 1) && st[0];
-	pfree(st);
-	return ok;
-}
-
-/*
  * Estimate the transient memory (bytes) a positional phrase/NEAR decode would
  * take for one segment, to decide whether to use the positional fast path or
  * fall back to the bounded heap recheck (I37).  bm25_lookup_term_pos decodes,
@@ -3268,11 +3266,18 @@ bm25_phrase_pos_decode_estimate(Relation index, const BM25SegMeta *sg,
 	return bytes;
 }
 
+/*
+ * bm25_collect_segment: evaluate the query against ONE segment and fold its
+ * matches into ctx->acc (or, on the positional fast path, its decided matches
+ * into ctx->ptids and its undecided candidates into ctx->utids).
+ *
+ * A fuzzy or regex term is matched against the segment's dictionary, never
+ * against its documents: the terms are few and each is tested once.
+ */
 static void
 bm25_collect_segment(Relation index, BM25SegMeta *sg, uint32 s, BM25CollectCtx *ctx)
 {
 	FtsQuery	query = ctx->query;
-	TidSet		universe;
 
 	if (sg->dictstart == InvalidBlockNumber)
 		return;
@@ -3290,99 +3295,26 @@ bm25_collect_segment(Relation index, BM25SegMeta *sg, uint32 s, BM25CollectCtx *
 
 	if (ctx->has_fuzzy_regex)
 	{
+		/* the query is this one term */
+		FtsQueryItem *it = &query->items[0];
 		TidSet		cands;
-		bool		any_trgm = false;
-		bool		exact = (query->nitems == 1);
-		bool		funnel_ok = fuzzy_funnel_ok(query);	/* one item here: no NOT */
-		uint32		qi;
 
-		cands.tids = NULL;
-		cands.n = 0;
-		/*
-		 * The candidates below are the documents matching ANY fuzzy/regex term.
-		 * That is a superset of the query's matches only when every match must
-		 * contain one of those terms.  Two shapes break it, and returned too few
-		 * rows through the index in every release until 1.12.1 (found while
-		 * fixing GitHub #8):
-		 *  - a NOT: `alpha & !bravo~1` matches documents WITHOUT the term;
-		 *  - a plain term the query could match on alone: `delta | bravo~1`
-		 *    lost every `delta`-only document.
-		 * So the funnel is used only when the query has no NOT and every
-		 * disjunct contains a fuzzy/regex term (fuzzy_funnel_ok); otherwise
-		 * take the universe fallback below, which the recheck narrows.
-		 */
-		for (qi = 0; qi < query->nitems && funnel_ok; qi++)
-		{
-			FtsQueryItem *it = &query->items[qi];
-			TidSet		ts;
-
-			if (it->type != FTS_QI_VAL ||
-				!(it->flags & (FTS_QF_FUZZY | FTS_QF_REGEX)))
-				continue;
-
-			if (it->flags & FTS_QF_FUZZY)
-			{
-				if (!bm25_fuzzy_terms(index, sg,
+		if ((it->flags & FTS_QF_FUZZY) &&
+			bm25_fuzzy_terms(index, sg, FTS_QUERY_ITEMTEXT(query, it),
+							 it->termlen, (int) it->distance, &cands))
+			 /* exact */ ;
+		else if ((it->flags & FTS_QF_REGEX) &&
+				 bm25_trgm_candidates(index, sg->trgmstart, sg->dictstart,
 									  FTS_QUERY_ITEMTEXT(query, it),
-									  it->termlen, (int) it->distance, &ts))
-					ts = bm25_lookup_pattern(index, sg, query, it);
-				cands = tidset_or(cands, ts);
-				any_trgm = true;
-				continue;
-			}
-
-			exact = false;
-			if (bm25_trgm_candidates(index, sg->trgmstart,
-									 sg->dictstart,
-									 FTS_QUERY_ITEMTEXT(query, it),
-									 it->termlen, 3,
-									 (it->flags & FTS_QF_REGEX) != 0,
-									 sg->doclenstart == InvalidBlockNumber, &ts))
-			{
-				cands = tidset_or(cands, ts);
-				any_trgm = true;
-			}
-			else
-			{
-				any_trgm = false;
-				break;
-			}
-		}
-		if (any_trgm && funnel_ok)
-		{
-			if (!exact)
-				ctx->need_recheck = true;
-			if (cands.n > 0)
-			{
-				bm25_filter_tombstoned_seg(ctx->seg_tombs, s, &cands);
-				if (cands.n > 0)
-					ctx->acc = tidset_or(ctx->acc, cands);
-			}
-		}
+									  it->termlen, 3, true,
+									  sg->doclenstart == InvalidBlockNumber, &cands))
+			ctx->need_recheck = true;	/* the trigrams only narrow the terms */
 		else
-		{
-			/*
-			 * No trigram acceleration for this fuzzy/regex term (index built
-			 * without trigrams, or the pattern is too short to yield the
-			 * minimum trigrams).  We fall back to rechecking every document
-			 * in the segment against the pattern -- correct, just slower, and
-			 * the documented behavior of a trigrams-off index (see the
-			 * "trigrams reloption" regression test).  bm25_universe_bounded
-			 * folds duplicates as it goes so the candidate scratch stays
-			 * O(ndocs); the older unbounded collect grew to Sum(df) and could
-			 * reach a multi-gigabyte "invalid memory alloc request size" on a
-			 * high-vocabulary corpus.
-			 */
-			ctx->need_recheck = true;
-			universe = bm25_universe_bounded(index, sg->dictstart, sg->ndocs,
-											 sg->doclenstart == InvalidBlockNumber);
-			if (universe.n > 0)
-			{
-				bm25_filter_tombstoned_seg(ctx->seg_tombs, s, &universe);
-				if (universe.n > 0)
-					ctx->acc = tidset_or(ctx->acc, universe);
-			}
-		}
+			cands = bm25_lookup_pattern(index, sg, query, it);
+
+		bm25_filter_tombstoned_seg(ctx->seg_tombs, s, &cands);
+		if (cands.n > 0)
+			ctx->acc = tidset_or(ctx->acc, cands);
 		return;
 	}
 
