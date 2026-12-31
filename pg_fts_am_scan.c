@@ -24,6 +24,8 @@
  *-------------------------------------------------------------------------
  */
 
+#include "utils/rls.h"
+
 /* A materialized, sorted, duplicate-free set of TIDs. */
 typedef struct TidSet
 {
@@ -4192,12 +4194,83 @@ bm25_lookup_df(Relation index, const BM25SegMeta *seg,
 	return 0;
 }
 
+static void bm25_check_maintainable(Relation index);
+
+/*
+ * May userid read everything this index was built from?  SELECT on the table,
+ * or on each column the index uses (its predicate included), and no row-level
+ * security that would hide rows from them.  The table's owner needs no SELECT.
+ */
+static bool
+bm25_index_readable(Relation index, Oid userid, bool *rls)
+{
+	Oid			heapoid = index->rd_index->indrelid;
+	Bitmapset  *cols = NULL;
+	int			i = -1;
+
+	*rls = false;
+	if (!object_ownercheck(RelationRelationId, heapoid, userid) &&
+		pg_class_aclcheck(heapoid, userid, ACL_SELECT) != ACLCHECK_OK)
+	{
+		int			c;
+
+		for (c = 0; c < index->rd_index->indnatts; c++)
+			if (index->rd_index->indkey.values[c] != 0)
+				cols = bms_add_member(cols, index->rd_index->indkey.values[c] -
+									  FirstLowInvalidHeapAttributeNumber);
+		pull_varattnos((Node *) RelationGetIndexExpressions(index), 1, &cols);
+		pull_varattnos((Node *) RelationGetIndexPredicate(index), 1, &cols);
+		if (bms_is_empty(cols))
+			return false;
+		while ((i = bms_next_member(cols, i)) >= 0)
+		{
+			AttrNumber	att = (AttrNumber) (i + FirstLowInvalidHeapAttributeNumber);
+			AclResult	res = (att == InvalidAttrNumber)	/* the whole row */
+				? pg_attribute_aclcheck_all(heapoid, userid, ACL_SELECT, ACLMASK_ALL)
+				: pg_attribute_aclcheck(heapoid, att, userid, ACL_SELECT);
+
+			if (res != ACLCHECK_OK)
+				return false;
+		}
+	}
+	*rls = (check_enable_rls(heapoid, userid, true) == RLS_ENABLED);
+	return !*rls;
+}
+
+/*
+ * Open an index for an SQL function that returns something derived from the
+ * indexed text.  Such a function reads the index directly, so nothing else
+ * checks the caller's rights to the table, and a count alone is enough to spell
+ * out the text with prefix and regex queries.
+ */
+static Relation
+bm25_open_readable(Oid indexoid)
+{
+	Relation	index = index_open(indexoid, AccessShareLock);
+	bool		rls;
+
+	bm25_check_maintainable(index);
+	if (!bm25_index_readable(index, GetUserId(), &rls))
+	{
+		char	   *table = get_rel_name(index->rd_index->indrelid);
+
+		if (rls)
+			ereport(ERROR,
+					(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+					 errmsg("permission denied for table %s", table),
+					 errdetail("The table's row-level security applies to you, and this function reads the index without it."),
+					 errhint("Query the table with @@@ and <=> instead.")));
+		aclcheck_error(ACLCHECK_NO_PRIV, OBJECT_TABLE, table);
+	}
+	return index;
+}
+
 PG_FUNCTION_INFO_V1(fts_index_nsegments);
 
 /* fts_index_nsegments(regclass) -> int : number of live segments.
  * Works on an in-progress (indisvalid=f) index so a build can be polled; returns
- * NULL if the metapage is not yet a valid pg_fts metapage (very early in a build
- * or a non-fts relation) rather than erroring, so a monitoring query is safe. */
+ * NULL while the metapage is not yet a valid pg_fts metapage (very early in a
+ * build) rather than erroring, so a monitoring query is safe. */
 Datum
 fts_index_nsegments(PG_FUNCTION_ARGS)
 {
@@ -4207,8 +4280,8 @@ fts_index_nsegments(PG_FUNCTION_ARGS)
 	bool		ok = false;
 
 	index = index_open(indexoid, AccessShareLock);
-	if (index->rd_rel->relam == get_index_am_oid("fts", true) &&
-		RelationGetNumberOfBlocks(index) > BM25_METAPAGE_BLKNO)
+	bm25_check_maintainable(index);
+	if (RelationGetNumberOfBlocks(index) > BM25_METAPAGE_BLKNO)
 	{
 		Buffer		buf = ReadBuffer(index, BM25_METAPAGE_BLKNO);
 
@@ -4245,11 +4318,7 @@ fts_index_stats(PG_FUNCTION_ARGS)
 	tupdesc = BlessTupleDesc(tupdesc);
 
 	index = index_open(indexoid, AccessShareLock);
-	if (index->rd_rel->relam != get_index_am_oid("fts", true))
-		ereport(ERROR,
-				(errcode(ERRCODE_WRONG_OBJECT_TYPE),
-				 errmsg("\"%s\" is not an fts index",
-						RelationGetRelationName(index))));
+	bm25_check_maintainable(index);
 	bm25_read_meta(index, &meta);
 	index_close(index, AccessShareLock);
 
@@ -4288,11 +4357,7 @@ fts_index_segments(PG_FUNCTION_ARGS)
 
 	InitMaterializedSRF(fcinfo, 0);
 	index = index_open(indexoid, AccessShareLock);
-	if (index->rd_rel->relam != get_index_am_oid("fts", true))
-		ereport(ERROR,
-				(errcode(ERRCODE_WRONG_OBJECT_TYPE),
-				 errmsg("\"%s\" is not an fts index",
-						RelationGetRelationName(index))));
+	bm25_check_maintainable(index);
 	bm25_read_meta(index, &meta);
 	index_close(index, AccessShareLock);
 
@@ -4337,7 +4402,7 @@ fts_index_df(PG_FUNCTION_ARGS)
 	int			retries = 0;
 	ArrayType  *result;
 
-	index = index_open(indexoid, AccessShareLock);
+	index = bm25_open_readable(indexoid);
 	nterms = fts_query_terms(q, &terms, &lens);
 	elems = (Datum *) palloc(Max(nterms, 1) * sizeof(Datum));	/* alloc-ok: nterms = query term count */
 
@@ -8145,7 +8210,7 @@ fts_count(PG_FUNCTION_ARGS)
 	Relation	index;
 	int64		c;
 
-	index = index_open(indexoid, AccessShareLock);
+	index = bm25_open_readable(indexoid);
 	c = bm25_count_visible(index, q);
 	index_close(index, AccessShareLock);
 	PG_RETURN_INT64(c);
@@ -8176,7 +8241,7 @@ fts_search(PG_FUNCTION_ARGS)
 			elog(ERROR, "return type must be a row type");
 		funcctx->tuple_desc = BlessTupleDesc(tupdesc);
 
-		index = index_open(indexoid, AccessShareLock);
+		index = bm25_open_readable(indexoid);
 		/* This native top-k bypasses the executor's index-scan machinery; count
 		 * the scan and the returned index entries ourselves. */
 		pgstat_count_index_scan(index);
@@ -8338,12 +8403,7 @@ fts_anomalous_docs(PG_FUNCTION_ARGS)
 					(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
 					 errmsg("k must be positive")));
 
-		index = index_open(indexoid, AccessShareLock);
-		if (index->rd_rel->relam != get_index_am_oid("fts", true))
-			ereport(ERROR,
-					(errcode(ERRCODE_WRONG_OBJECT_TYPE),
-					 errmsg("\"%s\" is not an fts index",
-							RelationGetRelationName(index))));
+		index = bm25_open_readable(indexoid);
 		bm25_read_meta(index, &meta);
 		N = meta.ndocs;
 
