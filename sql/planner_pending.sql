@@ -14,7 +14,7 @@ SET client_min_messages = warning;
 SET pg_fts.pending_flush_threshold = 0;
 CREATE TABLE pp (id int PRIMARY KEY, body text) WITH (autovacuum_enabled = off);
 -- 'common' in every row, 'rare' in 1 row of 1000 (id % 5 = 2, so it survives
--- the even-id delete below)
+-- the delete below)
 INSERT INTO pp SELECT g,
   'common w' || (g % 40) || CASE WHEN g % 1000 = 7 THEN ' rare' ELSE '' END
   FROM generate_series(1, 8000) g;
