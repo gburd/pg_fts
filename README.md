@@ -247,7 +247,8 @@ match. `p/N` and `NEAR` retain their historical ordered endpoint semantics.
 AND/NOT directly inside proximity are rejected because they have no span.
 A word that the configuration stores as several terms counts as one position when it is
 an operand, so `a p/1 pkg-config` finds `a pkg-config`.  Each further such word that lies
-between two operands counts as all the positions it takes.
+between two operands counts as all the positions it takes.  The arms of an OR all get the
+reach of the widest one, so `a p/1 (pkg-config | c)` also finds `a x y c`.
 
 A word of the query stands for every term the configuration makes of it, as in
 `plainto_tsquery`: `pkg-config` requires `pkg-config`, `pkg` and `config`.  An e-mail

@@ -79,7 +79,10 @@
       A word that the configuration stores as several terms counts as one
       position when it is an operand, so <literal>a p/1 pkg-config</literal>
       finds <literal>a pkg-config</literal>.  Each further such word that lies
-      between two operands counts as all the positions it takes.
+      between two operands counts as all the positions it takes.  The arms of an
+      OR all get the reach of the widest one, so
+      <literal>a p/1 (pkg-config | c)</literal> also finds
+      <literal>a x y c</literal>.
       Exact <literal>&lt;-&gt;</literal> and <literal>&lt;N&gt;</literal>
       measure the gap from the left match's end to the right match's start.
       <literal>&lt;0&gt;</literal> permits the same position. Quoted phrases

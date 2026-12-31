@@ -55,9 +55,7 @@ typedef struct ParsedItem
 	char	   *term;			/* palloc'd term text when type == FTS_QI_VAL */
 	int			termlen;
 	bool		quoted;			/* written as a quoted 'literal' */
-	bool		spans;			/* in a phrase or an operand of a proximity operator */
-	bool		joined;			/* an operand, perhaps through ORs, of such an operator */
-	bool		width;			/* a p/N counts the positions it takes */
+	bool		spans;			/* inside an operand of a proximity operator */
 } ParsedItem;
 
 /* Token kinds returned by the lexer. */
@@ -193,8 +191,6 @@ emit_dist(ParseState *st, uint8 type, uint8 op, char *term, int termlen,
 	st->items[st->nitems].termlen = termlen;
 	st->items[st->nitems].quoted = false;
 	st->items[st->nitems].spans = false;
-	st->items[st->nitems].joined = false;
-	st->items[st->nitems].width = false;
 	st->nitems++;
 }
 
@@ -812,6 +808,7 @@ parse_primary(ParseState *st)
 			emit_term(st, &p);
 			if (st->error)
 				return;
+			st->items[st->nitems - 1].spans = true;
 			nterms++;
 		}
 		/* optional ", k" (k defaults to 10 like FTS5 when omitted) */
@@ -897,6 +894,7 @@ parse_proximity(ParseState *st)
 		/* OR and proximity retain matching spans; AND/NOT do not. */
 		for (i = start; i < st->nitems; i++)
 		{
+			st->items[i].spans = true;
 			if (st->items[i].type != FTS_QI_OPR)
 				continue;
 			if (st->items[i].op == FTS_OP_AND ||
@@ -1001,14 +999,14 @@ typedef struct Expansion
  *
  * A word of several terms must reach as far as a word of one term would, so the
  * extra positions it takes are added to the distance of a p/N or w/N around it.
- * The arms of an OR can need different amounts.  Such an operand is several of
- * these, one per arm, and join_arms() writes the operator around it once for each.
+ * The arms of an OR can need different amounts, and the largest serves them all:
+ * writing the operator once per arm would repeat its other operand, which BM25
+ * would count again.
  */
 typedef struct Operand
 {
 	bool		empty;			/* elided, has no items */
 	int			start;			/* first item */
-	int			end;			/* one past the last */
 	int			first;			/* a chain of exact steps: end of its first step;
 								 * anything else: -1 */
 	uint64		leftgap;		/* stopword positions removed before it */
@@ -1017,11 +1015,6 @@ typedef struct Operand
 	uint64		rightextra;		/* and those of rightgap */
 	uint64		width;			/* extra positions words take between its ends */
 } Operand;
-
-/* An operator is written once per arm only in a query of up to this many items,
- * and only while that adds no more items than this. */
-#define FTS_MAX_ARM_ITEMS 1000
-#define FTS_MAX_ARMS 16			/* arms one operator can leave */
 
 static const ParsedItem or_operator = {.type = FTS_QI_OPR, .op = FTS_OP_OR};
 
@@ -1067,7 +1060,7 @@ emit_lexemes(ParseState *out, const ParsedItem *src, const FtsLexemes *lx, Opera
 	}
 	o->leftgap = o->leftextra = lx->lex[0].pos - 1;
 	o->rightgap = o->rightextra = lx->npos - lastpos;
-	o->width = src->width ? lastpos - lx->lex[0].pos : 0;
+	o->width = lastpos - lx->lex[0].pos;
 }
 
 /*
@@ -1103,9 +1096,8 @@ lexemes_cover(const FtsLexemes *parts, const FtsLexemes *whole, bool positions)
  *
  * Where one distance has to serve two needs, p/N and w/N use the larger, so that no
  * match is lost: for a w/N, whose operands come in either order, and for the arms
- * of an OR that could not be kept apart.  An exact step has no larger distance to
- * use.  Next to such arms it ignores the stopwords at the ends of their words, and
- * can miss a match.
+ * of an OR.  An exact step has no larger distance to use.  Next to an OR it counts
+ * only the stopwords that every arm has at that end, and can miss a match.
  */
 static void
 join_operands(ParseState *out, const ParsedItem *op, Operand *a, const Operand *b)
@@ -1166,8 +1158,8 @@ join_operands(ParseState *out, const ParsedItem *op, Operand *a, const Operand *
 	a->rightextra = b->rightextra;
 }
 
-/* Append what a word expands to, and return the number of arms. */
-static int
+/* Append what a word expands to. */
+static void
 emit_expansion(ParseState *out, const ParsedItem *src, const Expansion *e, Operand *o)
 {
 	bool		parts = e->parts.n > 0 &&
@@ -1178,14 +1170,10 @@ emit_expansion(ParseState *out, const ParsedItem *src, const Expansion *e, Opera
 	if (parts && e->whole.n > 0)
 	{
 		/* an address also matches a document that has its parts as words */
-		Operand    *whole = o + 1;
+		Operand		whole = {.start = out->nitems, .first = -1};
 
-		*whole = (Operand) {.start = out->nitems, .first = -1};
-		o->end = out->nitems;
-		emit_lexemes(out, src, &e->whole, whole);
-		if (src->joined)
-			return 2;
-		join_operands(out, &or_operator, o, whole);
+		emit_lexemes(out, src, &e->whole, &whole);
+		join_operands(out, &or_operator, o, &whole);
 	}
 	else if (e->whole.n > 0)
 		emit_lexemes(out, src, &e->whole, o);
@@ -1195,209 +1183,37 @@ emit_expansion(ParseState *out, const ParsedItem *src, const Expansion *e, Opera
 		o->leftgap = o->rightgap = Max(e->whole.npos, 1) - 1;
 		o->leftextra = o->rightextra = o->leftgap;
 	}
-	return 1;
 }
 
-/* Do two arms need the same distances around them? */
-static int
-cmp_arms(const void *x, const void *y)
-{
-	const Operand *a = x;
-	const Operand *b = y;
-
-	if (a->leftextra != b->leftextra)
-		return a->leftextra < b->leftextra ? -1 : 1;
-	if (a->rightextra != b->rightextra)
-		return a->rightextra < b->rightextra ? -1 : 1;
-	return a->width < b->width ? -1 : a->width > b->width;
-}
-
-/* Order arms so that those with the same needs are neighbors; count the kinds. */
-static int
-sort_arms(Operand *arms, int n)
-{
-	int			kinds = 1;
-	int			i;
-
-	for (i = 1; i < n; i++)
-		if (cmp_arms(&arms[0], &arms[i]) != 0)
-			break;
-	if (i == n)
-		return 1;
-	qsort(arms, n, sizeof(Operand), cmp_arms);
-	for (i = 1; i < n; i++)
-		kinds += cmp_arms(&arms[i - 1], &arms[i]) != 0;
-	return kinds;
-}
-
-/*
- * Append arms[*i] and those after it that need the same (or all, if `merge`),
- * joined by OR, and move *i past them.  Their items are in `items`, which was
- * copied from out at `base`.
- */
-static Operand
-put_arms(ParseState *out, const ParsedItem *items, int base, const Operand *arms,
-		 int n, int *i, bool merge)
-{
-	Operand		result;
-	int			first = *i;
-
-	do
-	{
-		Operand		arm = arms[*i];
-		int			k;
-
-		if (arm.first >= 0)
-			arm.first += out->nitems - arm.start;
-		arm.start = out->nitems;
-		for (k = arms[*i].start; k < arms[*i].end; k++)
-		{
-			emit(out, 0, 0, NULL, 0, 0);
-			out->items[out->nitems - 1] = items[k - base];
-		}
-		if (*i == first)
-			result = arm;
-		else
-			join_operands(out, &or_operator, &result, &arm);
-		(*i)++;
-	} while (*i < n && (merge || cmp_arms(&arms[first], &arms[*i]) == 0));
-	return result;
-}
-
-/*
- * Join operands of na and nb arms, the last ones in out, with a proximity
- * operator, and return the number of arms left at `a`.  The operator is written
- * once for each pair of arms that need different distances.
- */
-static int
-join_arms(ParseState *out, const ParsedItem *op, Operand *a, int na, int nb)
-{
-	int			base = a[0].start;
-	int			nitems = out->nitems - base;
-	int			total = na + nb;
-	int			n = 0;
-	int			akinds,
-				bkinds;
-	int			i,
-				j;
-	bool		merge;
-	ParsedItem *items;
-	Operand    *arms;
-
-	if (total == 2)
-	{
-		join_operands(out, op, &a[0], &a[1]);
-		return 1;
-	}
-	akinds = sort_arms(a, na);
-	bkinds = sort_arms(a + na, nb);
-	merge = akinds * (uint64) bkinds > FTS_MAX_ARMS ||
-		(Max(akinds, bkinds) - 1) * (uint64) nitems > FTS_MAX_ARM_ITEMS;
-
-	items = (ParsedItem *) palloc(nitems * sizeof(ParsedItem));
-	memcpy(items, &out->items[base], nitems * sizeof(ParsedItem));
-	arms = (Operand *) palloc(total * sizeof(Operand));
-	memcpy(arms, a, total * sizeof(Operand));
-	out->nitems = base;
-
-	for (i = 0; i < na;)
-	{
-		int			next = i;
-
-		for (j = na; j < total;)
-		{
-			Operand		left,
-						right;
-
-			next = i;
-			left = put_arms(out, items, base, arms, na, &next, merge);
-			right = put_arms(out, items, base, arms, total, &j, merge);
-			join_operands(out, op, &left, &right);
-			left.end = out->nitems;
-			if (n > 0 && !op->joined)
-				join_operands(out, &or_operator, &a[0], &left);
-			else
-				a[n++] = left;
-		}
-		i = next;
-	}
-	pfree(items);
-	pfree(arms);
-	return n;
-}
-
-/*
- * Join operands of na and nb arms, of which one or both are elided, and return
- * the number of arms left at `a`.
- */
-static int
-join_elided(const ParsedItem *op, Operand *a, int na, int nb)
+/* Join operands a and b, of which one or both are elided. */
+static void
+join_elided(const ParsedItem *op, Operand *a, const Operand *b)
 {
 	bool		exact = (op->op == FTS_OP_EXACT);
-	Operand		left = a[0];
-	Operand		right = a[na];
-	int			i;
 
-	if (left.empty && right.empty)
+	if (a->empty && b->empty)
 	{
-		a->leftgap = exact ? left.leftgap + op->distance + right.leftgap :
-			Max(left.leftgap, right.leftgap);
-		a->leftextra = exact ? left.leftextra + right.leftextra :
-			Max(left.leftextra, right.leftextra);
+		a->leftgap = exact ? a->leftgap + op->distance + b->leftgap :
+			Max(a->leftgap, b->leftgap);
+		a->leftextra = exact ? a->leftextra + b->leftextra :
+			Max(a->leftextra, b->leftextra);
 		a->rightgap = a->leftgap;
 		a->rightextra = a->leftextra;
-		return 1;
 	}
-	if (right.empty)
+	else if (a->empty)
 	{
-		for (i = 0; exact && i < na; i++)
-		{
-			a[i].rightgap += op->distance + right.rightgap;
-			a[i].rightextra += right.rightextra;
-		}
-		return na;
+		uint64		gap = exact ? a->leftgap + op->distance : 0;
+		uint64		extra = exact ? a->leftextra : 0;
+
+		*a = *b;
+		a->leftgap += gap;
+		a->leftextra += extra;
 	}
-	for (i = 0; i < nb; i++)
+	else if (exact)
 	{
-		a[i] = a[na + i];
-		if (exact)
-		{
-			a[i].leftgap += left.leftgap + op->distance;
-			a[i].leftextra += left.leftextra;
-		}
+		a->rightgap += op->distance + b->rightgap;
+		a->rightextra += b->rightextra;
 	}
-	return nb;
-}
-
-/* Mark what the operators around each item of the parsed query need of it. */
-static void
-mark_operands(ParseState *st)
-{
-	ParsedItem *work = (ParsedItem *) palloc(sizeof(ParsedItem) * (st->nitems + 1));
-	int			depth = 1;
-	int			i;
-
-	work[0] = (ParsedItem) {0};
-	for (i = st->nitems; i-- > 0;)
-	{
-		ParsedItem *it = &st->items[i];
-		ParsedItem	need = work[--depth];
-
-		it->spans |= need.joined;
-		it->joined = need.joined;
-		it->width = need.width;
-		if (it->type != FTS_QI_OPR)
-			continue;
-		if (it->op == FTS_OP_NOT || it->op == FTS_OP_AND)
-			need.joined = need.width = false;
-		else if (it->op != FTS_OP_OR)
-			need.joined = true;
-		if (it->op != FTS_OP_NOT)
-			work[depth++] = need;
-		need.width |= it->op == FTS_OP_PHRASE;	/* the right operand's */
-		work[depth++] = need;
-	}
-	pfree(work);
 }
 
 /* Rewrite the parsed query with every word replaced by its terms. */
@@ -1405,77 +1221,46 @@ static void
 rewrite_query(ParseState *st, const Expansion *exp)
 {
 	ParseState	out = *st;
-	bool		keep_arms = st->nitems <= FTS_MAX_ARM_ITEMS;
-	Operand    *arms = (Operand *)
-		palloc(sizeof(Operand) * (st->nitems * (keep_arms ? FTS_MAX_ARMS : 1) + 1));
-	int		   *narms = (int *) palloc(sizeof(int) * st->nitems);
-	int			top = 0;		/* operands on the stack */
-	int			used = 0;		/* and their arms */
+	Operand    *stack = (Operand *) palloc(sizeof(Operand) * st->nitems);
+	int			top = 0;
 	int			i;
 
-	mark_operands(st);
 	out.items = NULL;
 	out.nitems = out.maxitems = 0;
 	for (i = 0; i < st->nitems; i++)
 	{
-		ParsedItem *it = &st->items[i];
-		int			na,
-					nb;
-		Operand    *a;
+		const ParsedItem *it = &st->items[i];
 
 		CHECK_FOR_INTERRUPTS();
-		it->joined &= keep_arms;
 		if (it->type == FTS_QI_VAL)
 		{
-			a = &arms[used];
-			*a = (Operand) {.start = out.nitems, .first = -1};
-			narms[top] = 1;
+			Operand    *o = &stack[top++];
+
+			*o = (Operand) {.start = out.nitems, .first = -1};
 			if (exp[i].used)
-				narms[top] = emit_expansion(&out, it, &exp[i], a);
+				emit_expansion(&out, it, &exp[i], o);
 			else
 				emit_dist(&out, it->type, 0, it->term, it->termlen, it->flags,
 						  it->distance);
-			used += narms[top++];
-			arms[used - 1].end = out.nitems;
-			continue;
 		}
-		if (it->op == FTS_OP_NOT)
+		else if (it->op == FTS_OP_NOT)
 		{
-			if (!arms[used - 1].empty)
+			if (!stack[top - 1].empty)
 				emit(&out, FTS_QI_OPR, FTS_OP_NOT, NULL, 0, 0);
-			arms[used - 1].first = -1;
-			arms[used - 1].end = out.nitems;
-			continue;
-		}
-
-		nb = narms[--top];
-		na = narms[top - 1];
-		used -= na + nb;
-		a = &arms[used];
-		if (a[0].empty || a[na].empty)
-			na = join_elided(it, a, na, nb);
-		else if (it->op == FTS_OP_OR && it->joined)
-		{
-			int			j;
-
-			/* what a stopword left beside an arm does not reach past the OR */
-			na += nb;
-			for (j = 0; j < na; j++)
-			{
-				a[j].leftgap = a[j].leftextra;
-				a[j].rightgap = a[j].rightextra;
-			}
+			stack[top - 1].first = -1;
 		}
 		else
 		{
-			na = join_arms(&out, it, a, na, nb);
-			a[na - 1].end = out.nitems;
+			Operand    *b = &stack[--top];
+			Operand    *a = b - 1;
+
+			if (a->empty || b->empty)
+				join_elided(it, a, b);
+			else
+				join_operands(&out, it, a, b);
 		}
-		narms[top - 1] = na;
-		used += na;
 	}
-	pfree(arms);
-	pfree(narms);
+	pfree(stack);
 	st->items = out.items;
 	st->nitems = out.nitems;
 }
