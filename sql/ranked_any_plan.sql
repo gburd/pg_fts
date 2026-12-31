@@ -137,6 +137,28 @@ SELECT best(ids('other_rank(id)', ', id LIMIT 20')) AS nested_ranked_query;
 SELECT count(*) AS tablesample_zero FROM ap TABLESAMPLE SYSTEM (0)
  WHERE to_ftsdoc('simple', body) @@@ to_ftsquery('simple', 'alpha');
 
+-- under row-level security EXPLAIN gives no hint of what hidden rows contain
+CREATE TABLE hid (id int PRIMARY KEY, owner text, body text);
+INSERT INTO hid SELECT g, 'other', CASE WHEN g % 2 = 0 THEN 'common' ELSE 'zz' END || ' x' FROM generate_series(1, 4000) g;
+CREATE INDEX hid_fts ON hid USING fts (to_ftsdoc('simple', body));
+VACUUM ANALYZE hid;
+CREATE ROLE regress_fts_reader;
+GRANT SELECT ON hid TO regress_fts_reader;
+ALTER TABLE hid ENABLE ROW LEVEL SECURITY;
+CREATE POLICY own ON hid USING (owner = current_user);
+CREATE FUNCTION est(word text) RETURNS text LANGUAGE plpgsql AS $$
+DECLARE r json; BEGIN
+  EXECUTE format('EXPLAIN (FORMAT JSON) SELECT id FROM hid WHERE to_ftsdoc(''simple'', body) @@@ to_ftsquery(''simple'', %L)', word) INTO r;
+  RETURN r->0->'Plan'->>'Plan Rows';
+END $$;
+SET ROLE regress_fts_reader;
+SELECT est('common') = est('absent') AS estimate_hides_words;
+RESET ROLE;
+SELECT est('common') <> est('absent') AS owner_gets_real_estimate;
+DROP FUNCTION est(text);
+DROP TABLE hid;
+DROP ROLE regress_fts_reader;
+
 -- the first statement of a new session, and one with an empty search_path
 \c -
 SET max_parallel_workers_per_gather = 0;
