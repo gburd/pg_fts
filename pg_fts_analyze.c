@@ -6,7 +6,7 @@
  * Produces an ftsdoc from raw text.  This is the simple, self-contained default
  * analyzer -- to_ftsdoc(text): fold ASCII letters to lowercase, split on any
  * non-alphanumeric byte, and collect the distinct terms with their term
- * frequencies.
+ * frequencies.  Words over MAXSTRLEN bytes are dropped.
  *
  * The configuration-driven analyzer that reuses PostgreSQL's text-search parser
  * and dictionary pipeline (parsetext(), the snowball/ispell dictionaries) lives
@@ -27,6 +27,8 @@
 #include "catalog/pg_collation.h"
 #include "common/unicode_case.h"
 #include "mb/pg_wchar.h"
+#include "miscadmin.h"
+#include "tsearch/ts_type.h"
 #include "utils/builtins.h"
 #include "utils/formatting.h"
 #include "utils/memutils.h"
@@ -218,16 +220,36 @@ fts_analyze_text(const char *str, int len)
 		if (i >= len)
 			break;
 
+		CHECK_FOR_INTERRUPTS();
 		start = i;
 		while (i < len && is_token_byte((unsigned char) str[i]))
 			i++;
-
-		Assert(nraw < maxraw);
-		raw[nraw].term = fold_token(str + start, i - start, &raw[nraw].len);
-		raw[nraw].pos = doclen + 1;	/* 1-based token position */
-		nraw++;
 		doclen++;
+
+		/*
+		 * Drop a word longer than PostgreSQL's text search allows, as the
+		 * configured analyzer does: it could not be stored in the index, whose
+		 * dictionary entries must fit a page.  Unspaced non-Latin text is one
+		 * such word.  It still counts as a position, so the words around it do
+		 * not become adjacent.
+		 */
+		Assert(nraw < maxraw);
+		if (i - start <= MAXSTRLEN)
+			raw[nraw].term = fold_token(str + start, i - start, &raw[nraw].len);
+		if (i - start > MAXSTRLEN || raw[nraw].len > MAXSTRLEN)
+		{
+			ereport(NOTICE,
+					(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+					 errmsg("word is too long to be indexed"),
+					 errdetail("Words longer than %d characters are ignored.",
+							   MAXSTRLEN)));
+			continue;
+		}
+		raw[nraw].pos = doclen; /* 1-based token position */
+		nraw++;
 	}
+	if (nraw == 0)
+		doclen = 0;				/* no terms, no length: see fts_doc_build() */
 
 	/* Sort by (term, pos) so duplicates are adjacent and positions ascend. */
 	if (nraw > 1)

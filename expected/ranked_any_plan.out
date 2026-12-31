@@ -1,0 +1,275 @@
+-- ranked_any_plan: ORDER BY d <=> q ranks with the index's statistics whatever
+-- plan runs it, and no plan shape crashes.  The reference is the forced ordering
+-- scan.  'beta' is rarer than 'alpha', so a score without corpus statistics
+-- gives a visibly different order.
+SET client_min_messages = warning;
+CREATE EXTENSION IF NOT EXISTS pg_fts;
+SET max_parallel_workers_per_gather = 0;
+CREATE TABLE ap (id int PRIMARY KEY, tenant int, body text, qcol ftsquery);
+INSERT INTO ap
+SELECT g, g % 50,
+       (SELECT string_agg('w' || (1 + (g * 7919 + i * 104729) % 199), ' ')
+          FROM generate_series(1, 5 + (g * 37) % 60) i)
+       || CASE WHEN g % 16 = 1 THEN repeat(' alpha', 1 + g % 3) ELSE '' END
+       || CASE WHEN g % 80 IN (3, 51) THEN repeat(' beta', 1 + g % 2) ELSE '' END,
+       to_ftsquery('simple', CASE WHEN g % 2 = 0 THEN 'alpha' ELSE 'beta' END)
+FROM generate_series(1, 20000) g;
+CREATE INDEX ap_fts ON ap USING fts (to_ftsdoc('simple', body));
+CREATE INDEX ap_tenant ON ap (tenant);
+VACUUM ANALYZE ap;
+CREATE VIEW ranked AS
+  SELECT id, tenant, to_ftsdoc('simple', body) AS d FROM ap;
+-- ids in ranked order, for a condition, an extra sort key and a direction
+CREATE FUNCTION ids(cond text, tail text) RETURNS int[] LANGUAGE plpgsql AS $$
+DECLARE r int[]; BEGIN
+  EXECUTE format($q$SELECT array_agg(id) FROM (SELECT id FROM ap
+    WHERE to_ftsdoc('simple', body) @@@ to_ftsquery('simple', 'alpha | beta') AND %s
+    ORDER BY to_ftsdoc('simple', body) <=> to_ftsquery('simple', 'alpha | beta') %s) s$q$, cond, tail) INTO r;
+  RETURN r;
+END $$;
+-- reference: each row's distance as the ordering scan computes it.  Rows with
+-- equal distances may come in any order, so orders are compared by distance.
+SET enable_seqscan = off; SET enable_bitmapscan = off; SET enable_sort = off;
+CREATE TEMP TABLE ref AS SELECT id, tenant, dist, row_number() OVER () AS n FROM
+  (SELECT id, tenant, to_ftsdoc('simple', body) <=> to_ftsquery('simple', 'alpha | beta') AS dist FROM ap
+    WHERE to_ftsdoc('simple', body) @@@ to_ftsquery('simple', 'alpha | beta')
+    ORDER BY to_ftsdoc('simple', body) <=> to_ftsquery('simple', 'alpha | beta')) s;
+RESET enable_seqscan; RESET enable_bitmapscan; RESET enable_sort;
+SELECT count(*) AS rows, count(DISTINCT dist) > 10 AS many_distances FROM ref;
+ rows | many_distances 
+------+----------------
+ 1750 | t
+(1 row)
+
+-- are these ids the best rows of the reference (of one tenant), in order?
+CREATE FUNCTION best(got int[], only_tenant int DEFAULT NULL) RETURNS boolean LANGUAGE sql AS $$
+  SELECT (SELECT array_agg(r.dist ORDER BY g.n) FROM unnest(got) WITH ORDINALITY g(id, n) JOIN ref r USING (id))
+       = (SELECT array_agg(dist ORDER BY dist) FROM (SELECT dist FROM ref
+            WHERE only_tenant IS NULL OR tenant = only_tenant ORDER BY dist LIMIT cardinality(got)) s)
+$$;
+-- every other plan gives the same order
+SET enable_indexscan = off;
+SELECT best(ids('true', '')) AS bitmap_sort, best(ids('tenant = 33', 'LIMIT 10'), 33) AS bitmap_and;
+ bitmap_sort | bitmap_and 
+-------------+------------
+ t           | t
+(1 row)
+
+SET enable_bitmapscan = off;
+SELECT best(ids('true', '')) AS seqscan_sort;
+ seqscan_sort 
+--------------
+ t
+(1 row)
+
+RESET enable_indexscan; RESET enable_bitmapscan;
+SELECT best(ids('true', ', id LIMIT 5000')) AS second_key, best(ids('tenant = 33', 'LIMIT 10'), 33) AS default_filtered;
+ second_key | default_filtered 
+------------+------------------
+ t          | t
+(1 row)
+
+SELECT dist = (SELECT max(dist) FROM ref) AS desc_starts_last FROM ref
+ WHERE id = (SELECT (ids('true', 'DESC LIMIT 1'))[1]);
+ desc_starts_last 
+------------------
+ t
+(1 row)
+
+-- through a view and a CTE
+SELECT best(array_agg(id)) AS via_view FROM
+  (SELECT id FROM ranked WHERE d @@@ to_ftsquery('simple', 'alpha | beta')
+    ORDER BY d <=> to_ftsquery('simple', 'alpha | beta'), id LIMIT 10) s;
+ via_view 
+----------
+ t
+(1 row)
+
+WITH m AS MATERIALIZED (SELECT id, d FROM ranked WHERE d @@@ to_ftsquery('simple', 'alpha | beta'))
+SELECT best(array_agg(id)) AS via_cte FROM
+  (SELECT id FROM m ORDER BY d <=> to_ftsquery('simple', 'alpha | beta'), id LIMIT 10) s;
+ via_cte 
+---------
+ t
+(1 row)
+
+-- above a join, with row locks, and for a prefix query
+CREATE TABLE names (tenant int, name text);
+INSERT INTO names SELECT g, 'tenant ' || g FROM generate_series(1, 40) g;
+SELECT best(array_agg(id)) AS above_join FROM
+  (SELECT ap.id FROM ap LEFT JOIN names USING (tenant)
+    WHERE to_ftsdoc('simple', body) @@@ to_ftsquery('simple', 'alpha | beta')
+    ORDER BY to_ftsdoc('simple', body) <=> to_ftsquery('simple', 'alpha | beta'), id LIMIT 10) s;
+ above_join 
+------------
+ t
+(1 row)
+
+SELECT best(array_agg(id)) AS row_locks FROM
+  (SELECT id FROM ap WHERE to_ftsdoc('simple', body) @@@ to_ftsquery('simple', 'alpha | beta')
+    ORDER BY to_ftsdoc('simple', body) <=> to_ftsquery('simple', 'alpha | beta') LIMIT 10 FOR UPDATE) s;
+ row_locks 
+-----------
+ t
+(1 row)
+
+-- a prefix query is scored by another path in the scan: same distances
+SET enable_seqscan = off; SET enable_bitmapscan = off; SET enable_sort = off;
+CREATE TEMP TABLE pre AS SELECT id, to_ftsdoc('simple', body) <=> to_ftsquery('simple', 'alph* | beta') AS dist FROM ap
+  WHERE to_ftsdoc('simple', body) @@@ to_ftsquery('simple', 'alph* | beta')
+  ORDER BY to_ftsdoc('simple', body) <=> to_ftsquery('simple', 'alph* | beta');
+RESET enable_seqscan; RESET enable_bitmapscan; RESET enable_sort;
+SET enable_indexscan = off;
+SELECT count(*) AS rows, count(*) FILTER (WHERE abs(p.dist - s.dist) > 1e-12) AS prefix_differs FROM pre p JOIN
+  (SELECT id, to_ftsdoc('simple', body) <=> to_ftsquery('simple', 'alph* | beta') AS dist FROM ap
+    WHERE to_ftsdoc('simple', body) @@@ to_ftsquery('simple', 'alph* | beta')) s USING (id);
+ rows | prefix_differs 
+------+----------------
+ 1750 |              0
+(1 row)
+
+RESET enable_indexscan;
+-- the ORDER BY query comes from a column or a subquery (both crashed the server)
+SELECT count(*) AS by_column FROM (SELECT id FROM ap
+  WHERE to_ftsdoc('simple', body) @@@ to_ftsquery('simple', 'beta')
+  ORDER BY to_ftsdoc('simple', body) <=> qcol) s;
+ by_column 
+-----------
+       500
+(1 row)
+
+CREATE TABLE saved (id int, q ftsquery);
+INSERT INTO saved VALUES (1, to_ftsquery('simple', 'alpha | beta'));
+SELECT count(*) AS rows, best(array_agg(id)) AS by_subquery FROM (SELECT id FROM ap
+  WHERE to_ftsdoc('simple', body) @@@ (SELECT q FROM saved WHERE id = 1)
+  ORDER BY to_ftsdoc('simple', body) <=> (SELECT q FROM saved WHERE id = 1) OFFSET 0) s;
+ rows | by_subquery 
+------+-------------
+ 1750 | t
+(1 row)
+
+-- a scroll cursor goes back to the row it came from
+SET cursor_tuple_fraction = 1;
+BEGIN;
+DECLARE c SCROLL CURSOR FOR SELECT (SELECT dist FROM ref WHERE ref.id = ap.id) = (SELECT dist FROM ref WHERE n = 2) AS second FROM ap
+  WHERE to_ftsdoc('simple', body) @@@ to_ftsquery('simple', 'alpha | beta')
+  ORDER BY to_ftsdoc('simple', body) <=> to_ftsquery('simple', 'alpha | beta');
+MOVE 3 FROM c;
+FETCH BACKWARD 1 FROM c;
+ second 
+--------
+ t
+(1 row)
+
+COMMIT;
+RESET cursor_tuple_fraction;
+-- two <=> keys: rows with 'w7' first among equal 'gamma' scores
+CREATE TABLE two (id int PRIMARY KEY, body text);
+INSERT INTO two SELECT g, 'gamma ' || CASE WHEN g % 7 = 0 THEN 'w7 x' ELSE 'x x' END FROM generate_series(1, 300) g;
+INSERT INTO two SELECT 1000 + g, 'zz yy' FROM generate_series(1, 5000) g;
+CREATE INDEX two_fts ON two USING fts (to_ftsdoc('simple', body));
+VACUUM ANALYZE two;
+SELECT bool_and(id % 7 = 0) AS second_distance_key FROM (SELECT id FROM two
+  WHERE to_ftsdoc('simple', body) @@@ to_ftsquery('simple', 'gamma')
+  ORDER BY to_ftsdoc('simple', body) <=> to_ftsquery('simple', 'gamma'),
+           to_ftsdoc('simple', body) <=> to_ftsquery('simple', 'w7') LIMIT 40) s;
+ second_distance_key 
+---------------------
+ t
+(1 row)
+
+-- the selected distance is the one the rows are ordered by
+SELECT count(*) = count(DISTINCT dist) AS distinct_is_distinct, bool_and(dist >= prev) AS ascending FROM
+  (SELECT dist, lag(dist, 1, 0::float8) OVER () AS prev FROM
+    (SELECT DISTINCT to_ftsdoc('simple', body) <=> to_ftsquery('simple', 'alpha') AS dist FROM ap
+      WHERE to_ftsdoc('simple', body) @@@ to_ftsquery('simple', 'alpha') ORDER BY 1 LIMIT 20) s) t;
+ distinct_is_distinct | ascending 
+----------------------+-----------
+ t                    | t
+(1 row)
+
+-- a function that runs its own ranked query does not disturb the outer order
+CREATE FUNCTION other_rank(i int) RETURNS boolean LANGUAGE plpgsql STABLE AS $$
+DECLARE r int; BEGIN
+  SELECT id INTO r FROM two WHERE to_ftsdoc('simple', body) @@@ to_ftsquery('simple', 'gamma')
+   ORDER BY to_ftsdoc('simple', body) <=> to_ftsquery('simple', 'gamma') LIMIT 1;
+  RETURN true;
+END $$;
+SELECT best(ids('other_rank(id)', ', id LIMIT 20')) AS nested_ranked_query;
+ nested_ranked_query 
+---------------------
+ t
+(1 row)
+
+-- count(*) must not skip what the executor would have done
+SELECT count(*) AS tablesample_zero FROM ap TABLESAMPLE SYSTEM (0)
+ WHERE to_ftsdoc('simple', body) @@@ to_ftsquery('simple', 'alpha');
+ tablesample_zero 
+------------------
+                0
+(1 row)
+
+-- under row-level security EXPLAIN gives no hint of what hidden rows contain
+CREATE TABLE hid (id int PRIMARY KEY, owner text, body text);
+INSERT INTO hid SELECT g, 'other', CASE WHEN g % 2 = 0 THEN 'common' ELSE 'zz' END || ' x' FROM generate_series(1, 4000) g;
+CREATE INDEX hid_fts ON hid USING fts (to_ftsdoc('simple', body));
+VACUUM ANALYZE hid;
+CREATE ROLE regress_fts_reader;
+GRANT SELECT ON hid TO regress_fts_reader;
+ALTER TABLE hid ENABLE ROW LEVEL SECURITY;
+CREATE POLICY own ON hid USING (owner = current_user);
+CREATE FUNCTION est(word text) RETURNS text LANGUAGE plpgsql AS $$
+DECLARE r json; BEGIN
+  EXECUTE format('EXPLAIN (FORMAT JSON) SELECT id FROM hid WHERE to_ftsdoc(''simple'', body) @@@ to_ftsquery(''simple'', %L)', word) INTO r;
+  RETURN r->0->'Plan'->>'Plan Rows';
+END $$;
+SET ROLE regress_fts_reader;
+SELECT est('common') = est('absent') AS estimate_hides_words;
+ estimate_hides_words 
+----------------------
+ t
+(1 row)
+
+RESET ROLE;
+SELECT est('common') <> est('absent') AS owner_gets_real_estimate;
+ owner_gets_real_estimate 
+--------------------------
+ t
+(1 row)
+
+DROP FUNCTION est(text);
+DROP TABLE hid;
+DROP ROLE regress_fts_reader;
+-- the first statement of a new session, and one with an empty search_path
+\c -
+SET max_parallel_workers_per_gather = 0;
+SET enable_indexscan = off;
+EXPLAIN (COSTS OFF) SELECT id FROM ap
+ WHERE to_ftsdoc('simple', body) @@@ to_ftsquery('simple', 'alpha | beta') AND tenant = 33
+ ORDER BY to_ftsdoc('simple', body) <=> to_ftsquery('simple', 'alpha | beta') LIMIT 3;
+                                                              QUERY PLAN                                                               
+---------------------------------------------------------------------------------------------------------------------------------------
+ Limit
+   ->  Sort
+         Sort Key: (public.fts_distance(to_ftsdoc('simple'::regconfig, body), '(''alpha'' | ''beta'')'::ftsquery, 'ap_fts'::regclass))
+         ->  Bitmap Heap Scan on ap
+               Recheck Cond: ((tenant = 33) AND (to_ftsdoc('simple'::regconfig, body) @@@ '(''alpha'' | ''beta'')'::ftsquery))
+               ->  BitmapAnd
+                     ->  Bitmap Index Scan on ap_tenant
+                           Index Cond: (tenant = 33)
+                     ->  Bitmap Index Scan on ap_fts
+                           Index Cond: (to_ftsdoc('simple'::regconfig, body) @@@ '(''alpha'' | ''beta'')'::ftsquery)
+(10 rows)
+
+SET search_path = '';
+EXPLAIN (COSTS OFF) SELECT count(*) FROM public.ap
+ WHERE public.to_ftsdoc('simple', body) OPERATOR(public.@@@) public.to_ftsquery('simple', 'alpha');
+       QUERY PLAN       
+------------------------
+ Custom Scan (FtsCount)
+(1 row)
+
+RESET search_path;
+DROP VIEW ranked;
+DROP FUNCTION ids(text, text), best(int[], int), other_rank(int);
+DROP TABLE ap, names, saved, two;

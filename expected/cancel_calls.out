@@ -1,0 +1,74 @@
+-- Calls that took time quadratic in their input, or could not be cancelled
+-- (1.18.8).  Each of these ran for 12 to 27 seconds; the timeout is for a slow
+-- machine.
+\set VERBOSITY terse
+SET statement_timeout = '4s';
+SELECT length(fts_snippet(string_agg('w' || g, ' '), 'w200000', max_tokens => 200000)) > 0 AS snippet
+  FROM generate_series(1, 400000) g;
+ snippet 
+---------
+ t
+(1 row)
+
+SELECT length(string_agg('w' || g, ' ')::ftsquery::text) > 0 AS print_query
+  FROM generate_series(1, 300000) g;
+ print_query 
+-------------
+ t
+(1 row)
+
+SELECT to_ftsquery(repeat($$\'$$, 100000) || ' x')::text AS unclosed_quotes;
+ unclosed_quotes 
+-----------------
+ 'x'
+(1 row)
+
+SELECT ('''' || repeat('a', 100000) || 'b'':1')::ftsdoc @@@ (repeat('a', 100000) || '~50000')::ftsquery AS fuzzy;
+ERROR:  fuzzy term in ftsquery is too long
+SELECT length((repeat('a', 2047) || '~1')::ftsquery::text) AS longest_fuzzy;
+ longest_fuzzy 
+---------------
+          2051
+(1 row)
+
+RESET statement_timeout;
+-- the snippet is still the first window with the most matches
+SELECT fts_snippet('a b x c x d x x e f', 'x', '[', ']', '...', n) FROM unnest(ARRAY[0, 1, 2, 4, 6, 10, 2147483647]) n;
+         fts_snippet         
+-----------------------------
+ ...[x]...
+ ...[x]...
+ ...[x] [x]...
+ ...[x] d [x] [x]...
+ ...[x] c [x] d [x] [x]...
+ a b [x] c [x] d [x] [x] e f
+ a b [x] c [x] d [x] [x] e f
+(7 rows)
+
+SELECT fts_snippet('a b c', 'x', '[', ']', '...', 2);
+ fts_snippet 
+-------------
+ a b...
+(1 row)
+
+-- and printing is unchanged: every operator, nesting on both sides
+SELECT q::ftsquery AS printed, q::ftsquery::text::ftsquery::text = q::ftsquery::text AS reparses
+  FROM unnest(ARRAY['a', '!a', '!!a', 'a b c', 'a & (b | !c)', '!(a | b) & c', '"a b c"', 'a <3> b <0> c',
+    '(a | b) w/3 c p/2 d', 'NEAR(a b c, 4)', 'a* b~2 c:AB d*:D /e.f/', $$'it''s' 'b\\c'$$, '']) q;
+                    printed                     | reparses 
+------------------------------------------------+----------
+ 'a'                                            | t
+ !'a'                                           | t
+ !!'a'                                          | t
+ (('a' & 'b') & 'c')                            | t
+ ('a' & ('b' | !'c'))                           | t
+ (!('a' | 'b') & 'c')                           | t
+ (('a' <-> 'b') <-> 'c')                        | t
+ (('a' <3> 'b') <0> 'c')                        | t
+ ((('a' | 'b') w/3 'c') p/2 'd')                | t
+ ('a' p/4 ('b' p/4 'c'))                        | t
+ (((('a'* & 'b'~2) & 'c':AB) & 'd'*:D) & /e.f/) | t
+ (('it' & 's') & 'b\\c')                        | t
+                                                | t
+(13 rows)
+

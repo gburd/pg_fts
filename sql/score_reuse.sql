@@ -1,10 +1,9 @@
--- score_reuse: the planner replaces the RESJUNK (sort-key-only) copy of an
--- ordering scan's own `d <=> q` with fts_current_distance() (1.9.0), so a ranked
--- query does not re-read and re-score every returned document.  User-visible
--- values must not change: a projected `d <=> q` keeps fts_distance().  Results
--- and their order must equal the unsubstituted plan in every shape where the
--- scan is re-driven: plain, nested-loop inner side (rescan), two ordering scans,
--- and a cursor fetched row by row.
+-- score_reuse: an ordering scan hands over the distance it already computed
+-- (fts_current_distance()), so a ranked query does not re-read and re-score every
+-- returned document.  The value, projected or not, is the one the rows are
+-- ordered by, and equals the one a plan that sorts computes.  Results and their
+-- order must hold in every shape where the scan is re-driven: plain, nested-loop
+-- inner side (rescan), two ordering scans, and a cursor fetched row by row.
 SET client_min_messages = warning;
 SET enable_seqscan = off;
 SET enable_bitmapscan = off;
@@ -15,7 +14,7 @@ FROM generate_series(1, 2000) g;
 CREATE INDEX sr_fts ON sr USING fts (d);
 VACUUM ANALYZE sr;
 
--- the sort-key copy is substituted; a projected copy is NOT
+-- the distance is handed over, whether or not it is also projected
 EXPLAIN (VERBOSE, COSTS OFF)
 SELECT id FROM sr WHERE d @@@ to_ftsquery('simple','alpha')
 ORDER BY d <=> to_ftsquery('simple','alpha') LIMIT 3;
@@ -23,10 +22,18 @@ EXPLAIN (VERBOSE, COSTS OFF)
 SELECT id, d <=> to_ftsquery('simple','alpha') AS dist FROM sr WHERE d @@@ to_ftsquery('simple','alpha')
 ORDER BY d <=> to_ftsquery('simple','alpha') LIMIT 3;
 
--- the visible value is fts_distance() exactly, row for row
-SELECT count(*) FILTER (WHERE dist IS DISTINCT FROM fts_distance(d, to_ftsquery('simple','alpha'))) AS visible_value_changed
-FROM (SELECT d, d <=> to_ftsquery('simple','alpha') AS dist FROM sr WHERE d @@@ to_ftsquery('simple','alpha')
-      ORDER BY d <=> to_ftsquery('simple','alpha') LIMIT 500) s;
+-- the visible value is ascending and equals what a sorting plan computes
+CREATE TEMP TABLE by_scan AS
+SELECT row_number() OVER () AS n, id, dist FROM
+  (SELECT id, d <=> to_ftsquery('simple','alpha') AS dist FROM sr WHERE d @@@ to_ftsquery('simple','alpha')
+    ORDER BY d <=> to_ftsquery('simple','alpha') LIMIT 500) s;
+SET enable_indexscan = off; SET enable_bitmapscan = on;
+CREATE TEMP TABLE by_sort AS
+SELECT id, d <=> to_ftsquery('simple','alpha') AS dist FROM sr WHERE d @@@ to_ftsquery('simple','alpha');
+RESET enable_indexscan; SET enable_bitmapscan = off;
+SELECT count(*) AS rows, count(*) FILTER (WHERE a.dist IS DISTINCT FROM b.dist) AS value_differs
+FROM by_scan a JOIN by_sort b USING (id);
+SELECT count(*) AS out_of_order FROM (SELECT dist, lag(dist) OVER (ORDER BY n) AS prev FROM by_scan) s WHERE dist < prev;
 
 -- the substituted scan returns a correct top-k against an INDEPENDENT reference
 -- (seqscan + fts_bm25 with the index's own N/avgdl/df) under parity_check.sh's

@@ -7,7 +7,7 @@
  * into an ftsquery so existing queries port with minimal churn: & -> AND,
  * | -> OR, ! -> NOT, and the phrase operator <N> (OP_PHRASE) -> ftsquery
  * FTS_OP_EXACT preserving the token gap, so adjacency is carried over
- * faithfully.
+ * faithfully.  A tsquery that ftsquery cannot express raises an error.
  *
  * tsquery is stored in prefix (Polish) order; ftsquery is postfix (RPN).  We
  * walk the tsquery tree recursively and emit postfix items.
@@ -69,9 +69,17 @@ mig_emit(MigState *st, uint8 type, uint8 op, uint16 flags,
 	st->nitems++;
 }
 
-/* Recursively walk the tsquery item at index `pos`, emitting postfix. */
+/*
+ * Recursively walk the tsquery item at `item`, emitting postfix.  in_phrase: it
+ * is an operand of a phrase operator, possibly through ORs and ANDs.
+ *
+ * An ftsquery phrase joins the places where its operands match, which AND and NOT
+ * do not have.  PostgreSQL reads an AND there as "at the same position", which is
+ * <0>, as long as each side is one position wide.  A NOT, or an AND over a longer
+ * phrase, has no equivalent and used to give a query that never matched.
+ */
 static void
-mig_walk(MigState *st, QueryItem *item)
+mig_walk(MigState *st, QueryItem *item, bool in_phrase, bool in_and)
 {
 	check_stack_depth();
 	if (item->type == QI_VAL)
@@ -96,8 +104,13 @@ mig_walk(MigState *st, QueryItem *item)
 
 		if (op->oper == OP_NOT)
 		{
+			if (in_phrase)
+				ereport(ERROR,
+						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						 errmsg("cannot convert a tsquery with NOT inside a phrase to ftsquery"),
+						 errhint("Negate the whole phrase instead.")));
 			/* NOT has a single (right) operand at item+1 */
-			mig_walk(st, item + 1);
+			mig_walk(st, item + 1, false, false);
 			mig_emit(st, FTS_QI_OPR, FTS_OP_NOT, 0, 0, NULL, 0);
 		}
 		else
@@ -107,13 +120,21 @@ mig_walk(MigState *st, QueryItem *item)
 			uint8		ftop;
 			uint32		dist = 0;
 
-			mig_walk(st, left);
-			mig_walk(st, right);
+			if (op->oper == OP_PHRASE && in_and)
+				ereport(ERROR,
+						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						 errmsg("cannot convert a tsquery with a phrase under AND inside a phrase to ftsquery")));
+			if (op->oper == OP_PHRASE)
+				in_phrase = true;
+			else if (op->oper == OP_AND)
+				in_and = in_phrase;
+			mig_walk(st, left, in_phrase, in_and);
+			mig_walk(st, right, in_phrase, in_and);
 
 			switch (op->oper)
 			{
 				case OP_AND:
-					ftop = FTS_OP_AND;
+					ftop = in_phrase ? FTS_OP_EXACT : FTS_OP_AND;
 					break;
 				case OP_OR:
 					ftop = FTS_OP_OR;
@@ -154,7 +175,7 @@ tsquery_to_ftsquery(PG_FUNCTION_ARGS)
 	st.maxitems = 0;
 
 	if (query->size > 0)
-		mig_walk(&st, GETQUERY(query));
+		mig_walk(&st, GETQUERY(query), false, false);
 
 	for (i = 0; i < st.nitems; i++)
 		if (st.items[i].type == FTS_QI_VAL)

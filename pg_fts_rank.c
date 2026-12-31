@@ -336,6 +336,7 @@ fts_bm25_opts(PG_FUNCTION_ARGS)
 }
 
 #include "utils/array.h"
+#include "utils/memutils.h"
 #include "utils/lsyscache.h"
 
 /*
@@ -467,13 +468,61 @@ fts_bm25f(PG_FUNCTION_ARGS)
 }
 
 /*
+ * Score for the `<=>` operator.  On its own the operator knows nothing about the
+ * corpus, so it scores neutrally: every term as rare as any other, the document
+ * of average length.  The planner adds a third argument, the fts index covering
+ * the document expression, wherever there is one (pg_fts_customscan.c); the
+ * score is then the BM25 the index's ordering scan computes.  The statistics are
+ * loaded once per query and kept for the life of the calling expression.
+ */
+typedef struct FtsDistanceCache
+{
+	MemoryContext cxt;
+	FtsQuery	query;			/* what stats below were loaded for */
+	FtsRankStats stats;
+} FtsDistanceCache;
+
+static double
+fts_distance_score(FunctionCallInfo fcinfo, FtsDoc doc, FtsQuery q)
+{
+	FtsDistanceCache *c = (FtsDistanceCache *) fcinfo->flinfo->fn_extra;
+
+	if (PG_NARGS() < 3)
+		return fts_bm25_score(doc, q, 1.0, (double) doc->doclen, NULL, 0,
+							  BM25_DEFAULT_K1, BM25_DEFAULT_B, BM25_LUCENE);
+
+	if (c == NULL)
+	{
+		c = (FtsDistanceCache *) MemoryContextAllocZero(fcinfo->flinfo->fn_mcxt,
+														sizeof(FtsDistanceCache));
+		c->cxt = AllocSetContextCreate(fcinfo->flinfo->fn_mcxt,
+									   "pg_fts distance statistics",
+									   ALLOCSET_SMALL_SIZES);
+		fcinfo->flinfo->fn_extra = c;
+	}
+	if (c->query == NULL || VARSIZE(c->query) != VARSIZE(q) ||
+		memcmp(c->query, q, VARSIZE(q)) != 0)
+	{
+		MemoryContext old;
+		FtsQuery	copy;
+
+		c->query = NULL;		/* stays unset if loading fails */
+		MemoryContextReset(c->cxt);
+		old = MemoryContextSwitchTo(c->cxt);
+		copy = (FtsQuery) palloc(VARSIZE(q));
+		memcpy(copy, q, VARSIZE(q));
+		bm25_rank_stats_oid(PG_GETARG_OID(2), copy, &c->stats);
+		c->query = copy;
+		MemoryContextSwitchTo(old);
+	}
+	return bm25_rank_doc(&c->stats, doc);
+}
+
+/*
  * fts_distance(ftsdoc, ftsquery) -> float8: a BM25 *distance* (smaller = more
- * relevant) for use as an ORDER BY operator.  Distance = 1/(1+score) maps the
- * unbounded BM25 score into (0,1], monotonically decreasing, so ascending
- * distance is descending relevance.  Corpus stats are unknown to a bare
- * operator call, so df is treated as 1 (rare) and avgdl as the doc's own
- * length; the bm25 index's ordering scan computes exact scores internally, and
- * this function is only the fallback the planner requires the operator to have.
+ * relevant), the function of the `<=>` operator.  Distance = 1/(1+score) maps
+ * the unbounded BM25 score into (0,1], monotonically decreasing, so ascending
+ * distance is descending relevance.
  */
 PG_FUNCTION_INFO_V1(fts_distance);
 
@@ -488,11 +537,7 @@ fts_distance(PG_FUNCTION_ARGS)
 		PG_RETURN_NULL();
 	doc = PG_GETARG_FTSDOC(0);
 	q = PG_GETARG_FTSQUERY(1);
-
-	/* N and avgdl unknown here; use N=1, avgdl=|D| so length term is neutral */
-	score = fts_bm25_score(doc, q, 1.0, (double) doc->doclen, NULL, 0,
-						   BM25_DEFAULT_K1, BM25_DEFAULT_B, BM25_LUCENE);
-
+	score = fts_distance_score(fcinfo, doc, q);
 	PG_FREE_IF_COPY(doc, 0);
 	PG_FREE_IF_COPY(q, 1);
 	PG_RETURN_FLOAT8(1.0 / (1.0 + score));
@@ -512,10 +557,7 @@ fts_distance_commutator(PG_FUNCTION_ARGS)
 		PG_RETURN_NULL();
 	q = PG_GETARG_FTSQUERY(0);
 	doc = PG_GETARG_FTSDOC(1);
-
-	score = fts_bm25_score(doc, q, 1.0, (double) doc->doclen, NULL, 0,
-						   BM25_DEFAULT_K1, BM25_DEFAULT_B, BM25_LUCENE);
-
+	score = fts_distance_score(fcinfo, doc, q);
 	PG_FREE_IF_COPY(q, 0);
 	PG_FREE_IF_COPY(doc, 1);
 	PG_RETURN_FLOAT8(1.0 / (1.0 + score));

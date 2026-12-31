@@ -11,25 +11,29 @@
  * document carries token positions, each term's positions, in a stable,
  * human-readable form.  The canonical grammar is:
  *
- *	  doc     := token ( ' ' token )*
+ *	  doc     := token ( ' ' token )* [ ' #' doclen ]
  *	  token   := qterm ':' tf [ '@' pos ( ',' pos )* ]
  *	  qterm   := '\'' ( any char, with '\'' and '\\' backslash-escaped )* '\''
- *	  tf, pos := unsigned decimal integer
+ *	  tf, pos, doclen := unsigned decimal integer
  *
  * Examples:
  *
  *	  position-free:  'brown':1 'fox':2 'quick':1
  *	  with positions: 'brown':1@3 'fox':2@2,5 'quick':1@1
+ *	  with a length:  'brown':1@3 'quick':1@2 #5
  *
  * The '@positions' suffix appears only when the document has stored positions;
  * a term's position count equals its tf.  This mirrors tsvector's rendering
  * closely enough to be familiar while making the (BM25-relevant) term frequency
  * explicit, which tsvector's output hides.
  *
- * ftsdoc_in re-parses this grammar back to a byte-identical FtsDoc, so
- * ftsdoc_in(ftsdoc_out(x)) = x for every x.  Any input that is not a complete
- * sequence of canonical tokens is treated as raw text and analyzed instead, so
- * 'the quick brown fox'::ftsdoc keeps working.
+ * '#doclen' is the document length BM25 uses.  It appears only when it is not
+ * what fts_doc_default_len() derives from the terms, for example when the text
+ * ended in stopwords.
+ *
+ * ftsdoc_in re-parses this grammar back to an equal FtsDoc.  Any input that is
+ * not a complete sequence of canonical tokens is treated as raw text and
+ * analyzed instead, so 'the quick brown fox'::ftsdoc keeps working.
  *
  * Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
  *
@@ -46,6 +50,7 @@
 #include "catalog/pg_collation.h"
 #include "lib/stringinfo.h"
 #include "libpq/pqformat.h"
+#include "miscadmin.h"
 #include "regex/regex.h"
 #include "utils/builtins.h"
 #include "utils/memutils.h"
@@ -113,18 +118,22 @@ fts_doc_is_valid(const FtsDocData *doc, Size sz)
  * positions (tfs[i] of them for term i, in the order the terms appear) and the
  * result carries FTS_DOCF_POSITIONS.  Validates the on-disk invariants at this
  * trust boundary: terms strictly ascending and distinct, tf >= 1, and (with
- * positions) each term's positions strictly ascending.  errctx names the caller
- * for error messages ("ftsdoc" for text input, "binary ftsdoc" for recv).
+ * positions) each term's positions ascending.  A position may repeat: a
+ * dictionary can return the same lexeme twice for one word (a compound split two
+ * ways).  doclen is the document length; a document without terms always gets 0,
+ * because the index counts lengths only for documents that have terms.  errctx
+ * names the caller for error messages ("ftsdoc" for text input, "binary ftsdoc"
+ * for recv).
  *
  * Mirrors fts_analyze_text's second pass and ftsdoc_recv's old assembly so the
  * layout is produced in exactly one style.
  */
 FtsDoc
 fts_doc_build(uint32 nterms, char **terms, const int *lens, const uint32 *tfs,
-			  bool has_pos, const uint32 *positions, const char *errctx)
+			  bool has_pos, const uint32 *positions, uint64 doclen,
+			  const char *errctx)
 {
 	Size		lexbytes = 0;
-	uint64		doclen = 0;
 	uint64		npos = 0;
 	Size		posbase;
 	Size		total;
@@ -156,11 +165,16 @@ fts_doc_build(uint32 nterms, char **terms, const int *lens, const uint32 *tfs,
 						 errmsg("invalid %s: terms must be sorted and distinct", errctx)));
 		}
 		lexbytes += lens[i];
-		doclen += tfs[i];
 		npos += tfs[i];
 	}
+	if (nterms == 0)
+		doclen = 0;
+	else if (doclen < 1 || doclen > PG_INT32_MAX)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_TEXT_REPRESENTATION),
+				 errmsg("invalid %s: document length out of range", errctx)));
 
-	/* validate positions strictly ascending within each term */
+	/* validate positions ascending within each term */
 	if (has_pos)
 	{
 		uint64		p = 0;
@@ -171,7 +185,7 @@ fts_doc_build(uint32 nterms, char **terms, const int *lens, const uint32 *tfs,
 
 			for (k = 0; k < tfs[i]; k++, p++)
 			{
-				if (k > 0 && FTS_POS_ORD(positions[p]) <= FTS_POS_ORD(positions[p - 1]))
+				if (k > 0 && FTS_POS_ORD(positions[p]) < FTS_POS_ORD(positions[p - 1]))
 					ereport(ERROR,
 							(errcode(ERRCODE_INVALID_TEXT_REPRESENTATION),
 							 errmsg("invalid %s: positions must be ascending within a term", errctx)));
@@ -230,6 +244,36 @@ fts_doc_build(uint32 nterms, char **terms, const int *lens, const uint32 *tfs,
 }
 
 /*
+ * The document length text input assumes when none is given: the highest token
+ * position, or the summed term frequencies of a document without positions.
+ */
+static uint32
+fts_doc_default_len(bool has_pos, uint32 maxpos, uint64 sumtf)
+{
+	return has_pos ? Max(maxpos, 1) : (uint32) Min(sumtf, PG_INT32_MAX);
+}
+
+/* The highest token position in a document, 0 if it has none. */
+static uint32
+fts_doc_max_pos(FtsDoc doc)
+{
+	uint32		maxpos = 0;
+	uint32		i;
+
+	if (!FTS_DOC_HAS_POS(doc))
+		return 0;
+	for (i = 0; i < doc->nterms; i++)
+	{
+		FtsTermEntry *e = &FTS_DOC_ENTRIES(doc)[i];
+
+		/* a term's positions ascend, so its last one is its highest */
+		if (e->tf > 0)
+			maxpos = Max(maxpos, FTS_POS_ORD(FTS_DOC_TERMPOS(doc, e)[e->tf - 1]));
+	}
+	return maxpos;
+}
+
+/*
  * Try to parse `in` as the canonical grammar (see the file header).  Returns
  * the reconstructed FtsDoc on success, or NULL if `in` is not a complete
  * sequence of canonical tokens (caller then treats it as raw text).  A string
@@ -252,6 +296,10 @@ fts_doc_parse_canonical(const char *in)
 	uint32	   *positions = (uint32 *) palloc(poscap * sizeof(uint32));
 	bool		has_pos = false;
 	bool		seen_any = false;
+	uint32		maxpos = 0;
+	uint64		sumtf = 0;
+	uint64		doclen = 0;
+	bool		have_doclen = false;
 	FtsDoc		result;
 
 	initStringInfo(&term);
@@ -266,11 +314,28 @@ fts_doc_parse_canonical(const char *in)
 		uint32		tf;
 		const char *save;
 
+		CHECK_FOR_INTERRUPTS();
 		/* skip a single separating space between tokens (and any run) */
 		while (*p == ' ')
 			p++;
 		if (*p == '\0')
 			break;
+
+		/* the document length ends the literal */
+		if (*p == '#' && seen_any)
+		{
+			for (p++; *p >= '0' && *p <= '9' && doclen <= PG_INT32_MAX; p++)
+			{
+				doclen = doclen * 10 + (*p - '0');
+				have_doclen = true;
+			}
+			if (!have_doclen || *p != '\0')
+				ereport(ERROR,
+						(errcode(ERRCODE_INVALID_TEXT_REPRESENTATION),
+						 errmsg("malformed ftsdoc literal"),
+						 errdetail("The document length after \"#\" must be a number in range and end the literal.")));
+			break;
+		}
 
 		/* a token must begin with a quote to be canonical */
 		if (*p != '\'')
@@ -376,6 +441,12 @@ fts_doc_parse_canonical(const char *in)
 		{
 			uint32		k;
 
+			/* an earlier term without positions would be read past the array */
+			if (!has_pos && nterms > 0)
+				ereport(ERROR,
+						(errcode(ERRCODE_INVALID_TEXT_REPRESENTATION),
+						 errmsg("malformed ftsdoc literal"),
+						 errdetail("positions must be given for every term or none.")));
 			has_pos = true;
 			p++;
 			for (k = 0; k < tf; k++)
@@ -408,6 +479,7 @@ fts_doc_parse_canonical(const char *in)
 					v = (uint32) next;
 					p++;
 				}
+				maxpos = Max(maxpos, v);
 				/* optional weight-label char A/B/C/D after the position (v4);
 				 * absent = D (unlabeled), matching v3 rendering */
 				if (*p == 'A' || *p == 'B' || *p == 'C' || *p == 'D')
@@ -435,6 +507,7 @@ fts_doc_parse_canonical(const char *in)
 					 errmsg("malformed ftsdoc literal"),
 					 errdetail("positions must be given for every term or none.")));
 
+		sumtf += tf;
 		nterms++;
 		seen_any = true;
 
@@ -449,7 +522,10 @@ fts_doc_parse_canonical(const char *in)
 	if (!seen_any)
 		return NULL;
 
-	result = fts_doc_build(nterms, terms, lens, tfs, has_pos, positions, "ftsdoc");
+	if (!have_doclen)
+		doclen = fts_doc_default_len(has_pos, maxpos, sumtf);
+	result = fts_doc_build(nterms, terms, lens, tfs, has_pos, positions, doclen,
+						   "ftsdoc");
 	pfree(term.data);
 	return result;
 }
@@ -490,11 +566,14 @@ ftsdoc_out(PG_FUNCTION_ARGS)
 	FtsDoc		doc = PG_GETARG_FTSDOC(0);
 	FtsTermEntry *entries = FTS_DOC_ENTRIES(doc);
 	StringInfoData buf;
+	uint64		sumtf = 0;
 	uint32		i;
 
 	initStringInfo(&buf);
 	for (i = 0; i < doc->nterms; i++)
 	{
+		CHECK_FOR_INTERRUPTS();
+		sumtf += entries[i].tf;
 		if (i > 0)
 			appendStringInfoChar(&buf, ' ');
 		append_quoted_term(&buf, FTS_DOC_TERMTEXT(doc, &entries[i]),
@@ -518,6 +597,10 @@ ftsdoc_out(PG_FUNCTION_ARGS)
 			}
 		}
 	}
+	if (doc->nterms > 0 &&
+		doc->doclen != fts_doc_default_len(FTS_DOC_HAS_POS(doc),
+										   fts_doc_max_pos(doc), sumtf))
+		appendStringInfo(&buf, " #%u", doc->doclen);
 
 	PG_FREE_IF_COPY(doc, 0);
 	PG_RETURN_CSTRING(buf.data);
@@ -547,12 +630,6 @@ ftsdoc_recv(PG_FUNCTION_ARGS)
 
 	version = (uint16) pq_getmsgint(buf, 2);
 	/*
-	 * Accept the current wire version (3, carries positions) and the previous
-	 * one (2, position-free) so a binary dump (pg_dump -Fc) taken under an
-	 * older pg_fts restores into this version.  A v2 message has no has_pos
-	 * byte and no positions region.
-	 */
-	/*
 	 * Accept the current wire version (4: positions + weight labels), v3
 	 * (positions, no labels -- byte-identical to a v4 all-D document), and v2
 	 * (position-free) so a binary dump (pg_dump -Fc) taken under an older pg_fts
@@ -567,7 +644,6 @@ ftsdoc_recv(PG_FUNCTION_ARGS)
 	nterms = (uint32) pq_getmsgint(buf, 4);
 	doclen = (uint32) pq_getmsgint(buf, 4);
 	has_pos = (version >= 3) ? (uint8) pq_getmsgint(buf, 1) : 0;
-	(void) doclen;				/* recomputed from tf in fts_doc_build */
 
 	/*
 	 * Guard against a hostile/corrupt binary message: each term contributes at
@@ -595,6 +671,11 @@ ftsdoc_recv(PG_FUNCTION_ARGS)
 					(errcode(ERRCODE_INVALID_BINARY_REPRESENTATION),
 					 errmsg("invalid ftsdoc term length")));
 		t = pq_getmsgbytes(buf, lens[i]);
+		/* text output of a bad byte sequence could not be read back */
+		if (!pg_verifymbstr(t, lens[i], true))
+			ereport(ERROR,
+					(errcode(ERRCODE_CHARACTER_NOT_IN_REPERTOIRE),
+					 errmsg("invalid ftsdoc: term is not valid in the database encoding")));
 		terms[i] = (char *) palloc(Max(lens[i], 1));
 		memcpy(terms[i], t, lens[i]);
 		npos += tfs[i];
@@ -623,7 +704,7 @@ ftsdoc_recv(PG_FUNCTION_ARGS)
 
 	/* fts_doc_build enforces sorted/distinct terms, tf >= 1 and ascending
 	 * positions -- the same guards as the text input path. */
-	doc = fts_doc_build(nterms, terms, lens, tfs, has_pos != 0, positions,
+	doc = fts_doc_build(nterms, terms, lens, tfs, has_pos != 0, positions, doclen,
 						"binary ftsdoc");
 
 	PG_RETURN_FTSDOC(doc);
@@ -770,6 +851,7 @@ fts_doc_has_fuzzy(FtsDoc doc, const char *term, int termlen, int k)
 		int			candlen = entries[i].len;
 		int			d;
 
+		CHECK_FOR_INTERRUPTS();
 		/* Character counts are a sound lower bound; byte lengths and the old
 		 * trigram overlap heuristic can discard genuine one-character edits. */
 		if (abs(pg_mbstrlen_with_len(cand, candlen) - qchars) > k)
@@ -801,6 +883,7 @@ fts_doc_has_regex(FtsDoc doc, const char *re, int relen)
 		const char *cand = FTS_DOC_TERMTEXT(doc, &entries[i]);
 		int			candlen = entries[i].len;
 
+		CHECK_FOR_INTERRUPTS();
 		if (RE_compile_and_execute(repat, (char *) cand, candlen,
 								   REG_ADVANCED, C_COLLATION_OID,
 								   0, NULL))
@@ -867,21 +950,26 @@ PG_FUNCTION_INFO_V1(ftsdoc_concat);
 /*
  * ftsdoc || ftsdoc -> ftsdoc
  * Concatenate two documents into one, as though their source texts were joined
- * (right after left).  The right operand's token ordinals are re-based by the
- * left operand's doclen so positions stay globally ascending; each side keeps
- * its own weight labels.  Terms are merged (a term in both sides sums its tf
- * and interleaves positions).  Used to build a multi-field document, e.g.
+ * (right after left).  The right operand's token ordinals are re-based past
+ * every position of the left one, so positions stay globally ascending; that is
+ * its doclen, or its highest position where that is larger (a document made from
+ * a tsvector counts lexemes, not positions).  The lengths add up.  Each side
+ * keeps its own weight labels.  Terms are merged (a term in both sides sums its
+ * tf and interleaves positions).  Used to build a multi-field document, e.g.
  *   to_ftsdoc('english', subject, 'A') || to_ftsdoc('english', body, 'C')
- * so a query term can restrict to a field zone (term:A).  If either side lacks
- * positions the result is position-free (labels require positions).
+ * so a query term can restrict to a field zone (term:A).  If either side has
+ * terms without positions the result is position-free (labels require
+ * positions); an empty side, such as an all-stopword field, has none to lack.
  */
 Datum
 ftsdoc_concat(PG_FUNCTION_ARGS)
 {
 	FtsDoc		a = PG_GETARG_FTSDOC(0);
 	FtsDoc		b = PG_GETARG_FTSDOC(1);
-	bool		has_pos = FTS_DOC_HAS_POS(a) && FTS_DOC_HAS_POS(b);
-	uint32		abase = a->doclen;		/* right ordinals shift past the left doc */
+	bool		has_pos = (FTS_DOC_HAS_POS(a) || a->nterms == 0) &&
+		(FTS_DOC_HAS_POS(b) || b->nterms == 0);
+	uint32		abase = Max(a->doclen, fts_doc_max_pos(a));
+	uint64		npos = 0;
 	uint32		na = a->nterms,
 				nb = b->nterms;
 	uint32		ntot = na + nb;
@@ -890,6 +978,7 @@ ftsdoc_concat(PG_FUNCTION_ARGS)
 	uint32	   *tfs;
 	uint32	   *positions = NULL;
 	uint32		pc = 0;
+	uint32		i;
 	FtsDoc		out;
 
 	/* Both operands' entries are already sorted+distinct by term text.  Merge
@@ -899,8 +988,23 @@ ftsdoc_concat(PG_FUNCTION_ARGS)
 	lens = (int *) palloc(sizeof(int) * Max(ntot, 1));
 	tfs = (uint32 *) palloc(sizeof(uint32) * Max(ntot, 1));
 	if (has_pos)
-		positions = (uint32 *) palloc(sizeof(uint32) *
-									  Max(a->doclen + b->doclen, 1u));
+	{
+		/* one position per occurrence, which doclen does not bound: a word that
+		 * yields several lexemes counts once in doclen */
+		for (i = 0; i < na; i++)
+			npos += FTS_DOC_ENTRIES(a)[i].tf;
+		for (i = 0; i < nb; i++)
+			npos += FTS_DOC_ENTRIES(b)[i].tf;
+		if (npos > MaxAllocSize / sizeof(uint32))
+			ereport(ERROR,
+					(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+					 errmsg("ftsdoc document is too large")));
+		if (nb > 0 && (uint64) abase + fts_doc_max_pos(b) > FTS_POS_ORD_MASK)
+			ereport(ERROR,
+					(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+					 errmsg("ftsdoc document has too many token positions")));
+		positions = (uint32 *) palloc(sizeof(uint32) * Max(npos, 1));	/* alloc-ok: capped by the ereport above */
+	}
 	{
 		uint32		ia = 0,
 					ib = 0,
@@ -975,7 +1079,8 @@ ftsdoc_concat(PG_FUNCTION_ARGS)
 		ntot = nout;
 	}
 
-	out = fts_doc_build(ntot, terms, lens, tfs, has_pos, positions, "ftsdoc ||");
+	out = fts_doc_build(ntot, terms, lens, tfs, has_pos, positions,
+						(uint64) a->doclen + b->doclen, "ftsdoc ||");
 	PG_FREE_IF_COPY(a, 0);
 	PG_FREE_IF_COPY(b, 1);
 	PG_RETURN_FTSDOC(out);

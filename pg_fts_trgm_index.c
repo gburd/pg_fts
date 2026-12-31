@@ -340,11 +340,16 @@ bm25_write_trigrams(Relation index, BM25BuildState *bs, BM25SegMeta *seg)
  * to get a set of candidate TERM ORDINALS (small: bounded by the vocabulary);
  * (2) walk the dictionary once, and for each term whose ordinal is a candidate,
  * union its docid postings.  The heap recheck then applies the exact
- * fuzzy/regex test.  No trigrams are skipped at build time, so every query
- * trigram that has a directory entry constrains the candidate set; if the
- * pattern has too few usable trigrams (e.g. it is shorter than a trigram) we
- * return false and the caller falls back to a full scan (always correct).
+ * fuzzy/regex test.  If the pattern has too few usable trigrams (e.g. it is
+ * shorter than a trigram) we return false and the caller falls back to a full
+ * scan (always correct).
+ *
+ * The directory holds every trigram of a term of up to BM25_TRGM_FULL_LEN bytes
+ * but only the first FTS_MAX_TRIGRAMS of a longer one, so stage 2 tests longer
+ * terms itself.
  */
+#define BM25_TRGM_FULL_LEN (FTS_MAX_TRIGRAMS + 2)
+
 static bool
 bm25_trgm_candidates(Relation index, BlockNumber trgmstart,
 					 BlockNumber dictstart,
@@ -364,6 +369,7 @@ bm25_trgm_candidates(Relation index, BlockNumber trgmstart,
 	BlockNumber dblk;
 	uint32		ordinal;
 	int			oi;
+	text	   *pattern = NULL;
 
 	out->tids = NULL;
 	out->n = 0;
@@ -465,12 +471,16 @@ bm25_trgm_candidates(Relation index, BlockNumber trgmstart,
 
 	/* stage 2: walk THIS SEGMENT's dictionary once; for each candidate ordinal,
 	 * union its term's docid postings.  The trigram directory's ordinals index
-	 * into the segment's own dictionary, written in ordinal order. */
+	 * into the segment's own dictionary, written in ordinal order.  The walk
+	 * covers the whole dictionary, for the terms the directory is incomplete
+	 * for. */
+	if (is_regex)
+		pattern = cstring_to_text_with_len(term, termlen);
 	tids = (ItemPointerData *) palloc(cap * sizeof(ItemPointerData));
 	ordinal = 0;
 	oi = 0;
 	dblk = dictstart;
-	while (dblk != InvalidBlockNumber && oi < nords)
+	while (dblk != InvalidBlockNumber)
 	{
 		Buffer		buf;
 		Page		page;
@@ -485,16 +495,26 @@ bm25_trgm_candidates(Relation index, BlockNumber trgmstart,
 		ptr = (char *) PageGetContents(page);
 		end = bm25_page_data_end(page);
 		next = BM25PageGetOpaque(page)->nextblk;
-		while (ptr < end && oi < nords)
+		while (ptr < end)
 		{
 			BM25DictEntry *de = (BM25DictEntry *) ptr;
 			Size		esize;
+			bool		candidate = false;
 
 			if (!bm25_dict_entry_fits(de, end))
 				break;			/* recycled/corrupt page: stop (see bm25_dict_entry_fits) */
 			esize = MAXALIGN(offsetof(BM25DictEntry, term) + de->termlen);
 
-			if (ordinal == (uint32) ords[oi])
+			if (oi < nords && ordinal == (uint32) ords[oi])
+			{
+				candidate = true;
+				oi++;
+			}
+			if (de->termlen > BM25_TRGM_FULL_LEN)
+				candidate = pattern == NULL ||
+					RE_compile_and_execute(pattern, de->term, de->termlen,
+										   REG_ADVANCED, C_COLLATION_OID, 0, NULL);
+			if (candidate)
 			{
 				BM25Posting *post;
 				int			np = bm25_decode_term(index, de->firstposting,
@@ -513,7 +533,6 @@ bm25_trgm_candidates(Relation index, BlockNumber trgmstart,
 					tids[n++] = post[k].tid;
 				}
 				pfree(post);
-				oi++;
 			}
 			ordinal++;
 			ptr += esize;
@@ -521,6 +540,8 @@ bm25_trgm_candidates(Relation index, BlockNumber trgmstart,
 		UnlockReleaseBuffer(buf);
 		dblk = next;
 	}
+	if (pattern)
+		pfree(pattern);
 
 	out->tids = tids;
 	out->n = n;

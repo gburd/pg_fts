@@ -8,7 +8,7 @@
 -- as the average) and ranks differently.  Once the match set is small enough
 -- that sorting it is cheap (LIMIT >= the match count), the planner used to pick
 -- the Sort and silently return rows out of BM25 order (the README example did).
--- A planner-stage rewrite converts that plan back to the ordering index scan.
+-- Now <=> scores with the index's statistics in either plan.
 --
 -- Every other ranked regression test forces the index scan with
 -- enable_bitmapscan/enable_seqscan off, so none of them exercises the plan the
@@ -16,10 +16,8 @@
 -- the plan node and the resulting order against the forced-index-scan truth.
 SET client_min_messages = warning;
 CREATE EXTENSION IF NOT EXISTS pg_fts;
--- The planner-stage rewrite (and the older score-reuse / LIMIT-hint passes) live
--- in pg_fts's planner_hook, which installs when the library loads.  LOAD forces
--- that now so the first ranked query in this backend already sees the hook; a
--- normal session installs it on its first fts query, like those other passes.
+-- LOAD puts pg_fts's planner hooks in place before the first query is planned, so
+-- that the plans below do not depend on which statement loads the library.
 LOAD 'pg_fts';
 CREATE TABLE rpo (id int PRIMARY KEY, body text);
 -- 4000 docs of filler words.  'alpha' appears in ~250 rows, 'beta' in ~50; the
@@ -36,8 +34,6 @@ FROM generate_series(1, 4000) g;
 CREATE INDEX rpo_idx ON rpo USING fts (to_ftsdoc('simple', body));
 VACUUM ANALYZE rpo;
 SET max_parallel_workers_per_gather = 0;
--- warm the planner hook: it installs on first use of a pg_fts object in a
--- backend, so touch the index before the ranked query under test.
 SELECT count(*) AS matches FROM rpo
  WHERE to_ftsdoc('simple', body) @@@ to_ftsquery('simple', 'alpha | beta');
 
@@ -73,10 +69,9 @@ CREATE TEMP TABLE commuted_order AS
 SELECT (SELECT array_agg(id ORDER BY n) FROM commuted_order)
      = (SELECT array_agg(id ORDER BY n) FROM forced_order) AS commuted_order_is_bm25_order;
 
--- A DESC ranked query (least relevant first) must NOT be rewritten: the
--- ordering scan emits only ascending distance, so the rewrite would corrupt a
--- DESC order.  The planner keeps its Sort and returns the correct descending
--- order.  Compare the planner's own DESC result to the seq-scan + Sort truth.
+-- A DESC ranked query (least relevant first) cannot use the ordering scan, which
+-- emits ascending distance only.  The planner sorts, and the order must be the
+-- one a sequential scan and Sort give.
 CREATE TEMP TABLE desc_planner AS
   SELECT id, row_number() OVER () n FROM
     (SELECT id FROM rpo WHERE to_ftsdoc('simple', body) @@@ to_ftsquery('simple', 'alpha | beta')
@@ -92,14 +87,10 @@ RESET enable_bitmapscan;
 SELECT (SELECT array_agg(id ORDER BY n) FROM desc_planner)
      = (SELECT array_agg(id ORDER BY n) FROM desc_truth) AS desc_order_correct;
 
--- A SCROLL cursor over the rewritten plan must serve rows backward correctly.
--- The fts access method cannot scan backward (amcanbackward = false), so the
--- planner places a Materialize above the scan for a scroll cursor; the rewrite
--- swaps the Sort below that Materialize, and FETCH BACKWARD reads from the
--- tuplestore.  The forward rows (positions 1-4) and a backward re-fetch
--- (position 3 after moving to 4) are printed; they must be consistent with a
--- single BM25-ordered sequence (position 3 fetched backward == the 3rd forward
--- row).
+-- A SCROLL cursor must serve rows backward correctly.  The fts access method
+-- cannot scan backward, so the planner puts a Materialize above an ordering scan.
+-- The forward rows (positions 1-4) and a backward re-fetch (position 3 after
+-- moving to 4) must agree.
 BEGIN;
 DECLARE rpo_sc SCROLL CURSOR FOR
   SELECT id FROM rpo WHERE to_ftsdoc('simple', body) @@@ to_ftsquery('simple', 'alpha | beta')

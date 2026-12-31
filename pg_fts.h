@@ -198,8 +198,26 @@ extern bool pg_fts_test_cache_build_error;
 #endif
 extern FtsDoc fts_doc_build(uint32 nterms, char **terms, const int *lens,
 							const uint32 *tfs, bool has_pos,
-							const uint32 *positions, const char *errctx);
-extern char *fts_normalize_term(Oid cfgId, const char *term, int len, int *outlen);
+							const uint32 *positions, uint64 doclen,
+							const char *errctx);
+/* One lexeme a text search configuration makes of a query word. */
+typedef struct FtsLexeme
+{
+	char	   *term;
+	int			len;
+	uint32		pos;			/* 1-based position within the word */
+	uint16		variant;		/* lexemes at one position: alternatives differ */
+} FtsLexeme;
+
+typedef struct FtsLexemes
+{
+	FtsLexeme  *lex;
+	int			n;
+	uint32		npos;			/* positions the word takes, stopwords included */
+} FtsLexemes;
+
+extern FtsLexemes fts_normalize_term(Oid cfgId, const char *term, int len);
+extern char *fts_dict_fold(const char *term, int len, int *outlen);
 
 /* pg_fts_query.c -- parse query text into an ftsquery */
 extern FtsQuery fts_parse_query(const char *str, int len);
@@ -276,5 +294,20 @@ extern bool pg_fts_bestfirst;
 extern void bm25_maint_xact_reset(XactEvent event, void *arg);
 extern bool pg_fts_lazy_phrase;
 extern double fts_current_distance_value;	/* set by bm25_gettuple, read by fts_current_distance() */
+extern bool fts_current_distance_isnull;
+
+/* An index's statistics for one query, to score documents outside a scan. */
+typedef struct FtsRankStats
+{
+	double		avgdl;
+	bool		quantize;		/* score the quantized length, as the index does */
+	int			nterms;
+	const char **terms;			/* point into the query */
+	int		   *lens;
+	double	   *idf;
+} FtsRankStats;
+
+extern void bm25_rank_stats_oid(Oid indexoid, FtsQuery q, FtsRankStats *rs);
+extern double bm25_rank_doc(const FtsRankStats *rs, FtsDoc doc);
 
 #endif							/* PG_FTS_H */

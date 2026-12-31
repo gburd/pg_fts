@@ -24,6 +24,9 @@
  *-------------------------------------------------------------------------
  */
 
+#include "storage/predicate.h"
+#include "utils/rls.h"
+
 /* A materialized, sorted, duplicate-free set of TIDs. */
 typedef struct TidSet
 {
@@ -44,8 +47,7 @@ static void bm25_recheck_exact(Relation index, FtsQuery query, TidSet *set);
 static double bm25_query_maxhits(Relation index, FtsQuery q, double N);
 static double bm25_query_segdf(Relation index, FtsQuery q, BM25MetaPageData *metap,
 							   double cap, bool *noest);
-static TidSet bm25_universe_bounded(Relation index, BlockNumber dictstart,
-									double ndocs, bool has_doclen_col);
+static TidSet bm25_universe(Relation index, BlockNumber dictstart, bool has_doclen_col);
 /* forward decl: blob reader (pg_fts_trgm_index.c, included after this file) */
 static uint8 *bm25_read_blob(Relation index, BlockNumber blk, Size len);
 
@@ -128,6 +130,8 @@ typedef struct BM25ScanOpaqueData
 	int			nordered;
 	int			ordpos;			/* next result to return */
 	int			curk;			/* current materialized k (grows on demand) */
+	bool		orderMore;		/* the last batch was full: more rows may match */
+	TidSet		emitted;		/* rows returned from earlier batches */
 	double		maxhits;		/* provable upper bound on result size (cap growth) */
 	/* plain-scan (amgettuple, no ORDER BY) state for index-only counts */
 	bool		plainInit;		/* have we materialized the matching TIDs? */
@@ -142,8 +146,9 @@ typedef struct BM25ScanOpaqueData
 typedef BM25ScanOpaqueData *BM25ScanOpaque;
 
 /* last <=> distance returned by an ordering scan in this backend (see
- * fts_reuse_distance in pg_fts_customscan.c) */
+ * fts_allow_reuse in pg_fts_customscan.c) */
 double		fts_current_distance_value = 0.0;
+bool		fts_current_distance_isnull = false;
 
 /*
  * IDF for index-side scoring: the SAME formula and clamping as the heap-side
@@ -202,15 +207,6 @@ tidset_sort_uniq(TidSet *s)
 	int			i,
 				j;
 
-	/* A garbage .n (from a stale/recycled read under concurrent merge) would
-	 * qsort/scan s->tids out of bounds; treat an implausible count as empty and
-	 * let the scan's generation re-check restart.  See tidset_sane(). */
-	if (s->n < 0 || (Size) s->n > MaxAllocSize / sizeof(ItemPointerData))
-	{
-		s->tids = NULL;
-		s->n = 0;
-		return;
-	}
 	if (s->n <= 1)
 		return;
 	sort_tids_inline(s->tids, s->n);
@@ -542,14 +538,6 @@ bm25_filter_tombstoned_seg(BM25Tombstones *t, uint32 segidx, TidSet *s)
 
 	if (!t->hasany || s->n == 0 || segidx >= t->nseg || !t->present[segidx])
 		return;
-	if (s->n < 0 || (Size) s->n > MaxAllocSize / sizeof(ItemPointerData))
-	{
-		/* garbage count from a stale/recycled read: treat as empty (the scan's
-		 * generation re-check restarts).  Guards the s->tids[] sweep below. */
-		s->tids = NULL;
-		s->n = 0;
-		return;
-	}
 
 	/*
 	 * Batched membership: extract this set's docids (already ascending, since
@@ -839,27 +827,15 @@ tidset_gallop(const ItemPointerData *t, int n, int lo, const ItemPointerData *ke
 }
 
 /*
- * A TidSet's .n must be a plausible element count.  Under concurrent merge a
- * scan can read a segment whose pages were freed and recycled (pg_fts recycles
- * freed pages with no deletion-xid gate), yielding a decoded set whose .n is
- * garbage (e.g. leftover pointer bytes -> ~1.4 billion).  Feeding that to the
- * set-algebra primitives below made them palloc a multi-gigabyte result
- * ("invalid memory alloc request size") and walk a.tids[]/b.tids[] out of
- * bounds (SIGSEGV) -- the field-reported crash under read+insert+merge.  The
- * primitives treat an implausible operand as EMPTY: a bounded wrong (under-
- * count) result, never a crash, and the scan's generation re-check then detects
- * the stale read and restarts with a fresh directory snapshot.
+ * A TidSet counts its members in an int.  Members are distinct rows, so only a
+ * query matching more than 2^31 of them gets here.
  */
-#define TIDSET_MAX_N ((int) (MaxAllocSize / sizeof(ItemPointerData)))
-static inline TidSet
-tidset_sane(TidSet s)
+static void
+tidset_too_large(void)
 {
-	if (s.n < 0 || s.n > TIDSET_MAX_N)
-	{
-		s.tids = NULL;
-		s.n = 0;
-	}
-	return s;
+	ereport(ERROR,
+			(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+			 errmsg("fts query matches too many rows")));
 }
 
 static TidSet
@@ -870,8 +846,6 @@ tidset_and(TidSet a, TidSet b)
 				j = 0,
 				k = 0;
 
-	a = tidset_sane(a);
-	b = tidset_sane(b);
 	r.tids = FTS_ALLOC_MAYBE_HUGE((Size) Min(a.n, b.n) * sizeof(ItemPointerData) + 1);
 
 	/*
@@ -927,12 +901,12 @@ tidset_or(TidSet a, TidSet b)
 				j = 0,
 				k = 0;
 
-	a = tidset_sane(a);
-	b = tidset_sane(b);
-	r.tids = FTS_ALLOC_MAYBE_HUGE((Size) (a.n + b.n) * sizeof(ItemPointerData) + 1);
+	if ((int64) a.n + b.n > PG_INT32_MAX)
+		tidset_too_large();
+	r.tids = FTS_ALLOC_MAYBE_HUGE(((Size) a.n + b.n) * sizeof(ItemPointerData) + 1);
 	while (i < a.n && j < b.n)
 	{
-		int			c = ItemPointerCompare(&a.tids[i], &b.tids[j]);
+		int			c = tid_key_cmp(&a.tids[i], &b.tids[j]);
 
 		if (c == 0)
 		{
@@ -962,8 +936,6 @@ tidset_andnot(TidSet a, TidSet b)
 				j = 0,
 				k = 0;
 
-	a = tidset_sane(a);
-	b = tidset_sane(b);
 	r.tids = FTS_ALLOC_MAYBE_HUGE((Size) a.n * sizeof(ItemPointerData) + 1);
 	while (i < a.n)
 	{
@@ -989,6 +961,76 @@ tidset_andnot(TidSet a, TidSet b)
 }
 
 /*
+ * Union of many posting lists.  Their total length can be hundreds of times the
+ * number of documents, so duplicates are dropped along the way: postings go to
+ * `buf`, and a full buffer is sorted and merged into `set`.  The buffer grows
+ * with the set, which keeps the merging linear overall and the memory within a
+ * few times the result's.
+ */
+#define TIDUNION_MIN_BUF	(4 * 1024 * 1024)
+#define TIDUNION_MAX_BUF	(16 * 1024 * 1024)
+
+typedef struct TidUnion
+{
+	TidSet		set;			/* what was merged so far */
+	ItemPointerData *buf;
+	int			n;
+	int			cap;
+} TidUnion;
+
+static void
+tidunion_merge(TidUnion *u)
+{
+	TidSet		part;
+
+	part.tids = u->buf;
+	part.n = u->n;
+	tidset_sort_uniq(&part);
+	if (u->set.n > 0)
+	{
+		TidSet		both = tidset_or(u->set, part);
+
+		pfree(u->set.tids);
+		pfree(u->buf);
+		u->set = both;
+	}
+	else
+		u->set = part;
+	u->buf = NULL;
+	u->n = u->cap = 0;
+}
+
+static void
+tidunion_add(TidUnion *u, const BM25Posting *post, int np)
+{
+	int			i;
+
+	for (i = 0; i < np; i++)
+	{
+		if (u->n == u->cap)
+		{
+			int			max = Min(Max(u->set.n, TIDUNION_MIN_BUF), TIDUNION_MAX_BUF);
+
+			if (u->cap >= max)
+				tidunion_merge(u);
+			u->cap = Min(Max(u->cap * 2, 64), max);
+			u->buf = u->buf
+				? (ItemPointerData *) FTS_REALLOC_MAYBE_HUGE(u->buf, (Size) u->cap * sizeof(ItemPointerData))
+				: (ItemPointerData *) FTS_ALLOC_MAYBE_HUGE((Size) u->cap * sizeof(ItemPointerData));
+		}
+		u->buf[u->n++] = post[i].tid;
+	}
+}
+
+static TidSet
+tidunion_finish(TidUnion *u)
+{
+	if (u->n > 0)
+		tidunion_merge(u);
+	return u->set;
+}
+
+/*
  * bm25_lookup_prefix -- union the posting lists of every dictionary term that
  * begins with the given prefix.  Dictionary entries are byte-sorted, so the
  * matching terms are contiguous: seek (via the sparse per-page block index) to
@@ -1001,11 +1043,7 @@ bm25_lookup_prefix(Relation index, const BM25SegMeta *seg,
 				   const char *prefix, int prefixlen, TidSet *out)
 {
 	BlockNumber blk = bm25_dict_seek(index, seg, prefix, prefixlen);
-	int			cap = 32;
-	int			n = 0;
-	/* A common prefix can match a match-set-scale number of TIDs over a large
-	 * corpus, past MaxAllocSize; grow through the huge-safe path. */
-	ItemPointerData *tids = FTS_ALLOC_MAYBE_HUGE((Size) cap * sizeof(ItemPointerData));
+	TidUnion	u = {{NULL, 0}, NULL, 0, 0};
 	bool		done = false;
 
 	while (blk != InvalidBlockNumber && !done)
@@ -1060,17 +1098,8 @@ bm25_lookup_prefix(Relation index, const BM25SegMeta *seg,
 												  de->firstoffset, de->df,
 												  &post, NULL, false, NULL, true,
 												  seg->doclenstart == InvalidBlockNumber);
-				int			k;
 
-				for (k = 0; k < np; k++)
-				{
-					if (n >= cap)
-					{
-						cap *= 2;
-						tids = FTS_REALLOC_MAYBE_HUGE(tids, (Size) cap * sizeof(ItemPointerData));
-					}
-					tids[n++] = post[k].tid;
-				}
+				tidunion_add(&u, post, np);
 				pfree(post);
 			}
 			ptr += esize;
@@ -1079,9 +1108,7 @@ bm25_lookup_prefix(Relation index, const BM25SegMeta *seg,
 		blk = next;
 	}
 
-	out->tids = tids;
-	out->n = n;
-	tidset_sort_uniq(out);
+	*out = tidunion_finish(&u);
 }
 
 /*
@@ -1094,14 +1121,11 @@ static TidSet
 bm25_lookup_pattern(Relation index, const BM25SegMeta *seg,
                     FtsQuery q, FtsQueryItem *it)
 {
-	TidSet result;
+	TidUnion u = {{NULL, 0}, NULL, 0, 0};
 	BlockNumber blk = seg->dictstart;
 	const char *term = FTS_QUERY_ITEMTEXT(q, it);
 	text *pattern = it->flags & FTS_QF_REGEX ?
 		cstring_to_text_with_len(term, it->termlen) : NULL;
-	ItemPointerData *acc = NULL;
-	Size		nacc = 0,
-				capacc = 0;
 
 	while (blk != InvalidBlockNumber)
 	{
@@ -1136,20 +1160,8 @@ bm25_lookup_pattern(Relation index, const BM25SegMeta *seg,
 				int np = bm25_decode_term(index, de->firstposting,
 					de->firstoffset, de->df, &post, NULL, false, NULL, true,
 					seg->doclenstart == InvalidBlockNumber);
-				int j;
 
-				/* append; sorted once below (an OR per matching term copied
-				 * the whole set each time: quadratic in the matching terms) */
-				if ((Size) nacc + np > capacc)
-				{
-					Size		want = Max((Size) capacc * 2, (Size) nacc + np);
-
-					acc = acc ? FTS_REALLOC_MAYBE_HUGE(acc, want * sizeof(ItemPointerData))
-						: FTS_ALLOC_MAYBE_HUGE(want * sizeof(ItemPointerData));
-					capacc = want;
-				}
-				for (j = 0; j < np; j++)
-					acc[nacc++] = post[j].tid;
+				tidunion_add(&u, post, np);
 				pfree(post);
 			}
 			ptr += MAXALIGN(offsetof(BM25DictEntry, term) + de->termlen);
@@ -1159,10 +1171,7 @@ bm25_lookup_pattern(Relation index, const BM25SegMeta *seg,
 	}
 	if (pattern)
 		pfree(pattern);
-	result.tids = acc;
-	result.n = (int) nacc;
-	tidset_sort_uniq(&result);
-	return result;
+	return tidunion_finish(&u);
 }
 
 /*
@@ -1555,8 +1564,8 @@ bm25_eval_query(Relation index, const BM25SegMeta *seg, FtsQuery q)
 		 */
 		TidSet		universe;
 
-		universe = bm25_universe_bounded(index, seg->dictstart, seg->ndocs,
-										 seg->doclenstart == InvalidBlockNumber);
+		universe = bm25_universe(index, seg->dictstart,
+								 seg->doclenstart == InvalidBlockNumber);
 		result = tidset_andnot(universe, stack[0].set);
 	}
 	else
@@ -1861,40 +1870,12 @@ done:
 }
 
 /* Build the universe: the set of DISTINCT TIDs present in any posting list of
- * the segment.  Used by top-level NOT and by the regex/fuzzy fallback when no
- * trigram acceleration is available.
- *
- * The distinct TID count is bounded by the segment's live+dead doc count
- * (ndocs), but the raw postings summed across every term total Sum(df) -- the
- * whole expanded inverted index, often two orders of magnitude larger than
- * ndocs.  Accumulating all of them before a single final sort_uniq made the
- * scratch buffer grow to Sum(df) TIDs and could reach a multi-gigabyte
- * "invalid memory alloc request size" on a high-vocabulary corpus.  We instead
- * fold (sort_uniq) whenever the buffer grows past a small multiple of ndocs,
- * so peak memory stays O(ndocs) regardless of Sum(df). */
+ * the segment, for a query that is a negation as a whole. */
 static TidSet
-bm25_universe_bounded(Relation index, BlockNumber dictstart, double ndocs,
-					  bool has_doclen_col)
+bm25_universe(Relation index, BlockNumber dictstart, bool has_doclen_col)
 {
-	TidSet		u;
+	TidUnion	u = {{NULL, 0}, NULL, 0, 0};
 	BlockNumber blk = dictstart;
-	int			cap = 64;
-	int			n = 0;
-	ItemPointerData *tids = palloc(cap * sizeof(ItemPointerData));	/* alloc-ok: grows under the > MaxAllocSize ereport below */
-
-	/* Fold threshold: once the buffer holds more than fold_at raw TIDs,
-	 * sort_uniq collapses it back to the <= ndocs distinct ones.  A distinct
-	 * count can never exceed ndocs, so this keeps peak memory O(ndocs) instead
-	 * of O(Sum(df)).  Guard against a bogus/zero ndocs with a floor. */
-	int			fold_at;
-
-	{
-		double		f = ndocs * 2.0 + 1024.0;
-
-		if (f > (double) TIDSET_MAX_N)
-			f = (double) TIDSET_MAX_N;
-		fold_at = (f < 1024.0) ? 1024 : (int) f;
-	}
 
 	while (blk != InvalidBlockNumber)
 	{
@@ -1921,7 +1902,6 @@ bm25_universe_bounded(Relation index, BlockNumber dictstart, double ndocs,
 			Size		esize;
 			BM25Posting *post;
 			int			np;
-			int			k;
 
 			if (!bm25_dict_entry_fits(de, end))
 				break;		/* recycled/corrupt page: stop (see bm25_dict_entry_fits) */
@@ -1930,37 +1910,7 @@ bm25_universe_bounded(Relation index, BlockNumber dictstart, double ndocs,
 								  de->firstoffset, de->df,
 								  &post, NULL, false, NULL, true,
 								  has_doclen_col);
-
-			for (k = 0; k < np; k++)
-			{
-				if (n >= cap)
-				{
-					/* Fold before growing past the ndocs-relative threshold:
-					 * collapse duplicates so the buffer stays O(ndocs), never
-					 * O(Sum df).  After folding, either there is now room (the
-					 * common case -- fall through to store) or the distinct set
-					 * itself is genuinely near cap, in which case we grow. */
-					if (n >= fold_at)
-					{
-						u.tids = tids;
-						u.n = n;
-						tidset_sort_uniq(&u);
-						tids = u.tids;
-						n = u.n;
-					}
-					if (n >= cap)
-					{
-						if ((Size) cap * 2 * sizeof(ItemPointerData) > MaxAllocSize)
-							ereport(ERROR,
-									(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
-									 errmsg("pg_fts: candidate set for this query is too large"),
-									 errhint("Build the index WITH (trigrams = on) so fuzzy/regex/NOT queries can be accelerated.")));
-						cap *= 2;
-						tids = repalloc(tids, cap * sizeof(ItemPointerData));	/* alloc-ok: bounded by the > MaxAllocSize ereport above */
-					}
-				}
-				tids[n++] = post[k].tid;
-			}
+			tidunion_add(&u, post, np);
 			pfree(post);
 			ptr += esize;
 		}
@@ -1968,10 +1918,7 @@ bm25_universe_bounded(Relation index, BlockNumber dictstart, double ndocs,
 		blk = next;
 	}
 
-	u.tids = tids;
-	u.n = n;
-	tidset_sort_uniq(&u);
-	return u;
+	return tidunion_finish(&u);
 }
 
 IndexScanDesc
@@ -2039,6 +1986,9 @@ bm25_rescan(IndexScanDesc scan, ScanKey scankey, int nscankeys,
 	so->ordered = NULL;
 	so->nordered = 0;
 	so->ordpos = 0;
+	so->orderMore = false;
+	so->emitted.tids = NULL;
+	so->emitted.n = 0;
 	so->plainInit = false;
 	so->plainTids = NULL;
 	so->nplain = 0;
@@ -2069,6 +2019,13 @@ bm25_rescan(IndexScanDesc scan, ScanKey scankey, int nscankeys,
 	 *  - NULL ORDER BY argument: every distance is NULL; the WHERE rows are
 	 *    returned with NULL distances, as GiST does.
 	 */
+	/* bm25_costestimate prices such a scan out; never answer it wrongly */
+	if (scan->numberOfOrderBys > 1)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("an fts index scan cannot order by more than one <=> expression"),
+				 errhint("Leave enable_seqscan, enable_bitmapscan or enable_sort on for this query.")));
+
 	so->queryValid = false;
 	so->keysRecheck = false;
 	so->orderNull = false;
@@ -2175,6 +2132,8 @@ static double *bm25_rank_idf(Relation index, const BM25MetaPageData *meta,
 							 const char **terms, const int *lens, int nterms,
 							 double N);
 
+static bool fts_query_has_modifier(FtsQuery q);
+
 static int
 cmp_scored_dist(const void *a, const void *b)
 {
@@ -2186,21 +2145,78 @@ cmp_scored_dist(const void *a, const void *b)
 	return ItemPointerCompare((ItemPointer) &x->tid, (ItemPointer) &y->tid);
 }
 
+/*
+ * Load what scoring `q` needs from the index: average length and one idf per
+ * term.  Allocates in the current context; the result points into q.  Repeats
+ * if a merge replaced the segments while their dictionaries were being read.
+ */
+static void
+bm25_rank_stats(Relation index, FtsQuery q, FtsRankStats *rs)
+{
+	BM25MetaPageData meta;
+	uint32		s;
+
+	rs->nterms = fts_query_terms(q, &rs->terms, &rs->lens);
+	for (;;)
+	{
+		CHECK_FOR_INTERRUPTS();
+		bm25_read_meta(index, &meta);
+		rs->idf = bm25_rank_idf(index, &meta, rs->terms, rs->lens, rs->nterms,
+								Max(meta.ndocs, 1.0));
+		if (bm25_read_meta_generation(index) == meta.generation)
+			break;
+		pfree(rs->idf);
+	}
+	rs->avgdl = meta.ndocs > 0 && meta.sumdoclen > 0 ? meta.sumdoclen / meta.ndocs : 1.0;	/* as fts_bm25_score */
+	/* as the scan does: bm25_topk_exact scores the length in the document */
+	rs->quantize = false;
+	if (!fts_query_has_modifier(q))
+		for (s = 0; s < meta.nsegments; s++)
+			if (meta.segs[s].doclenstart != InvalidBlockNumber)
+				rs->quantize = true;
+}
+
+void
+bm25_rank_stats_oid(Oid indexoid, FtsQuery q, FtsRankStats *rs)
+{
+	Relation	index = index_open(indexoid, AccessShareLock);
+
+	bm25_rank_stats(index, q, rs);
+	index_close(index, AccessShareLock);
+}
+
+double
+bm25_rank_doc(const FtsRankStats *rs, FtsDoc doc)
+{
+	const double k1 = 1.2,
+				b = 0.75;
+	double		dl = rs->quantize
+		? (double) fts_byte_to_doclen(fts_doclen_to_byte(doc->doclen))
+		: (double) doc->doclen;
+	double		score = 0.0;
+	int			t;
+
+	for (t = 0; t < rs->nterms; t++)
+	{
+		FtsTermEntry *e = fts_doc_lookup(doc, rs->terms[t], rs->lens[t]);
+
+		if (e != NULL && rs->idf[t] > 0.0)
+		{
+			double		tf = (double) e->tf;
+
+			score += rs->idf[t] * (k1 + 1.0) * tf /
+				(tf + k1 * (1.0 - b) + k1 * b / rs->avgdl * dl);
+		}
+	}
+	return score;
+}
+
 static int
 bm25_order_split(Relation index, FtsQuery where, FtsQuery order, ScoredTid **out)
 {
 	TidSet		matches;
 	bool		recheck;
-	BM25MetaPageData meta;
-	const char **terms = NULL;
-	int		   *lens = NULL;
-	int			nterms = 0;
-	double	   *idf = NULL;
-	double		N,
-				avgdl,
-				k1 = 1.2,
-				b = 0.75;
-	bool		quantize = false;
+	FtsRankStats rs = {0};
 	Relation	heap;
 	IndexInfo  *indexInfo;
 	EState	   *estate;
@@ -2210,7 +2226,6 @@ bm25_order_split(Relation index, FtsQuery where, FtsQuery order, ScoredTid **out
 	Snapshot	snap = GetActiveSnapshot();
 	ScoredTid  *res;
 	int			i,
-				t,
 				n = 0;
 
 	*out = NULL;
@@ -2218,17 +2233,8 @@ bm25_order_split(Relation index, FtsQuery where, FtsQuery order, ScoredTid **out
 	if (matches.n == 0)
 		return 0;
 
-	bm25_read_meta(index, &meta);
-	N = meta.ndocs < 1.0 ? 1.0 : meta.ndocs;
-	avgdl = meta.ndocs > 0 && meta.sumdoclen > 0 ? meta.sumdoclen / meta.ndocs : 1.0;	/* as fts_bm25_score */
-	for (i = 0; i < (int) meta.nsegments; i++)
-		if (meta.segs[i].doclenstart != InvalidBlockNumber)
-			quantize = true;	/* v4: the index scores the quantized length */
 	if (order != NULL)
-	{
-		nterms = fts_query_terms(order, &terms, &lens);
-		idf = bm25_rank_idf(index, &meta, terms, lens, nterms, N);
-	}
+		bm25_rank_stats(index, order, &rs);
 
 	res = (ScoredTid *) FTS_ALLOC_MAYBE_HUGE((Size) matches.n * sizeof(ScoredTid));
 	heap = table_open(index->rd_index->indrelid, AccessShareLock);
@@ -2272,25 +2278,10 @@ bm25_order_split(Relation index, FtsQuery where, FtsQuery order, ScoredTid **out
 
 				if (!recheck || fts_doc_matches(doc, where))
 				{
-					double		score = 0.0;
-					double		dl = (double) doc->doclen;
-
-					if (quantize)
-						dl = (double) fts_byte_to_doclen(fts_doclen_to_byte(doc->doclen));
-					for (t = 0; t < nterms; t++)
-					{
-						FtsTermEntry *e = fts_doc_lookup(doc, terms[t], lens[t]);
-
-						if (e != NULL && idf[t] > 0.0)
-						{
-							double		tf = (double) e->tf;
-
-							score += idf[t] * (k1 + 1.0) * tf /
-								(tf + k1 * (1.0 - b) + k1 * b / avgdl * dl);
-						}
-					}
-					res[n].tid = tid;
-					res[n].score = 1.0 / (1.0 + score);
+					/* not `tid`: the fetch moved it to the visible HOT member, and
+					 * the executor can only follow a chain from its root */
+					res[n].tid = matches.tids[i];
+					res[n].score = 1.0 / (1.0 + bm25_rank_doc(&rs, doc));
 					n++;
 				}
 			}
@@ -2309,6 +2300,57 @@ bm25_order_split(Relation index, FtsQuery where, FtsQuery order, ScoredTid **out
 		qsort(res, n, sizeof(ScoredTid), cmp_scored_dist);
 	*out = res;
 	return n;
+}
+
+/*
+ * Replace an ordering scan's exhausted batch with the next so->curk rows less
+ * those already returned.  They are matched by TID, not by position: a batch is
+ * ranked with the statistics of the moment, and documents added since the last
+ * one, even if this snapshot cannot see them, can reorder the rest.
+ */
+static void
+bm25_next_batch(Relation index, BM25ScanOpaque so)
+{
+	int			i,
+				n,
+				keep = 0;
+
+	if (so->nordered > 0)
+	{
+		TidSet		done,
+					all;
+
+		done.tids = (ItemPointerData *) FTS_ALLOC_MAYBE_HUGE((Size) so->nordered * sizeof(ItemPointerData));
+		done.n = so->nordered;
+		for (i = 0; i < so->nordered; i++)
+			done.tids[i] = so->ordered[i].tid;
+		tidset_sort_uniq(&done);
+		all = tidset_or(so->emitted, done);
+		pfree(done.tids);
+		if (so->emitted.tids)
+			pfree(so->emitted.tids);
+		so->emitted = all;
+	}
+	if (so->ordered)
+		pfree(so->ordered);
+	so->ordered = NULL;
+
+	n = bm25_topk_visible(index, so->query, so->curk, true, &so->ordered);
+	so->orderMore = (n == so->curk);
+	if (so->emitted.n > 0)
+	{
+		for (i = 0; i < n; i++)
+		{
+			ItemPointerData *tid = &so->ordered[i].tid;
+			int			at = tidset_gallop(so->emitted.tids, so->emitted.n, 0, tid);
+
+			if (at >= so->emitted.n || !ItemPointerEquals(&so->emitted.tids[at], tid))
+				so->ordered[keep++] = so->ordered[i];
+		}
+		n = keep;
+	}
+	so->nordered = n;
+	so->ordpos = 0;
 }
 
 /*
@@ -2406,22 +2448,18 @@ bm25_gettuple(IndexScanDesc scan, ScanDirection dir)
 		so->curk = so->query->flags > 0 ? (int) so->query->flags : 100;
 		if ((double) so->curk > so->maxhits)
 			so->curk = Max((int) so->maxhits, 1);
-		so->nordered = bm25_topk_visible(scan->indexRelation, so->query,
-										 so->curk, true, &so->ordered);
-		so->ordpos = 0;
+		bm25_next_batch(scan->indexRelation, so);
 		so->orderInit = true;
 	}
 
 	/*
-	 * Batch exhausted but it was full (nordered == curk): the executor wants
-	 * more than we materialized.  Grow k and recompute, skipping the rows
-	 * already returned.  (WAND is a batch top-k; this bounds work to demand
-	 * without a full resumable-cursor rewrite.)
+	 * Batch exhausted but it was full: the executor wants more than we
+	 * materialized.  Grow k and recompute, skipping the rows already returned.
+	 * (WAND is a batch top-k; this bounds work to demand without a full
+	 * resumable-cursor rewrite.)
 	 */
-	if (so->ordpos >= so->nordered && so->nordered == so->curk)
+	if (so->ordpos >= so->nordered && so->orderMore)
 	{
-		int			prev = so->ordpos;
-
 		/*
 		 * Grow k for deeper scrolling.  The ONLY correct stop is the query's
 		 * provable max hits: an ORDER BY <=> index scan is an amcanorderbyop
@@ -2437,12 +2475,8 @@ bm25_gettuple(IndexScanDesc scan, ScanDirection dir)
 		 */
 		if ((double) so->curk >= so->maxhits)
 			return false;		/* already have every possible match */
-		so->curk *= 4;
-		if ((double) so->curk > so->maxhits)
-			so->curk = Max((int) so->maxhits, 1);
-		so->nordered = bm25_topk_visible(scan->indexRelation, so->query,
-										 so->curk, true, &so->ordered);
-		so->ordpos = prev;		/* resume after the rows already emitted */
+		so->curk = (int) Min((double) so->curk * 4, Min(so->maxhits, (double) PG_INT32_MAX));
+		bm25_next_batch(scan->indexRelation, so);
 	}
 
 	if (so->ordpos >= so->nordered)
@@ -2462,6 +2496,7 @@ bm25_gettuple(IndexScanDesc scan, ScanDirection dir)
 		/* the planner may have replaced the target-list copy of this same
 		 * <=> expression with fts_current_distance(); see pg_fts_customscan.c */
 		fts_current_distance_value = dist.value;
+		fts_current_distance_isnull = dist.isnull;
 	}
 	so->ordpos++;
 	return true;
@@ -2834,6 +2869,8 @@ bm25_tidbuf_push(ItemPointerData **tids, int *ntids, int *captids,
 {
 	if (*ntids >= *captids)
 	{
+		if (*captids > PG_INT32_MAX / 2)
+			tidset_too_large();
 		*captids = Max(*captids * 2, 16);
 		/* A candidate TID buffer (phrase/proximity path) can grow to match-set
 		 * scale on a common term over a large corpus, past MaxAllocSize; use the
@@ -3138,56 +3175,6 @@ bm25_tidbuf_filter_seg(BM25Tombstones *t, uint32 s, ItemPointerData *tids,
 }
 
 /*
- * bm25_collect_segment: evaluate the query against ONE segment and fold its
- * matches into ctx->acc (or, on the positional fast path, its decided matches
- * into ctx->ptids and its undecided candidates into ctx->utids).
- *
- * Split out of bm25_collect_matches (was a 176-line loop body inside a 412-line
- * function).  The three branches: fuzzy/regex candidates, positional
- * proximity, general boolean.
- */
-/*
- * Does every document matching `q` contain at least one fuzzy/regex operand's
- * term?  (Then the union of those operands' candidates covers the matches.)
- * A leaf is "covered" if it is fuzzy/regex; AND/PHRASE is covered if either
- * side is; OR only if both are; anything under NOT is not.
- */
-static bool
-fuzzy_funnel_ok(FtsQuery q)
-{
-	bool	   *st;
-	int			top = 0;
-	uint32		i;
-	bool		ok;
-
-	if (q->nitems == 0)
-		return false;
-	st = (bool *) palloc(q->nitems * sizeof(bool));
-	for (i = 0; i < q->nitems; i++)
-	{
-		const FtsQueryItem *it = &q->items[i];
-
-		if (it->type == FTS_QI_VAL)
-			st[top++] = (it->flags & (FTS_QF_FUZZY | FTS_QF_REGEX)) != 0;
-		else if (it->op == FTS_OP_NOT)
-		{
-			if (top >= 1)
-				st[top - 1] = false;
-		}
-		else if (top >= 2)
-		{
-			bool		b = st[--top];
-			bool		a = st[--top];
-
-			st[top++] = (it->op == FTS_OP_OR) ? (a && b) : (a || b);
-		}
-	}
-	ok = (top == 1) && st[0];
-	pfree(st);
-	return ok;
-}
-
-/*
  * Estimate the transient memory (bytes) a positional phrase/NEAR decode would
  * take for one segment, to decide whether to use the positional fast path or
  * fall back to the bounded heap recheck (I37).  bm25_lookup_term_pos decodes,
@@ -3223,11 +3210,18 @@ bm25_phrase_pos_decode_estimate(Relation index, const BM25SegMeta *sg,
 	return bytes;
 }
 
+/*
+ * bm25_collect_segment: evaluate the query against ONE segment and fold its
+ * matches into ctx->acc (or, on the positional fast path, its decided matches
+ * into ctx->ptids and its undecided candidates into ctx->utids).
+ *
+ * A fuzzy or regex term is matched against the segment's dictionary, never
+ * against its documents: the terms are few and each is tested once.
+ */
 static void
 bm25_collect_segment(Relation index, BM25SegMeta *sg, uint32 s, BM25CollectCtx *ctx)
 {
 	FtsQuery	query = ctx->query;
-	TidSet		universe;
 
 	if (sg->dictstart == InvalidBlockNumber)
 		return;
@@ -3245,99 +3239,26 @@ bm25_collect_segment(Relation index, BM25SegMeta *sg, uint32 s, BM25CollectCtx *
 
 	if (ctx->has_fuzzy_regex)
 	{
+		/* the query is this one term */
+		FtsQueryItem *it = &query->items[0];
 		TidSet		cands;
-		bool		any_trgm = false;
-		bool		exact = (query->nitems == 1);
-		bool		funnel_ok = fuzzy_funnel_ok(query);	/* one item here: no NOT */
-		uint32		qi;
 
-		cands.tids = NULL;
-		cands.n = 0;
-		/*
-		 * The candidates below are the documents matching ANY fuzzy/regex term.
-		 * That is a superset of the query's matches only when every match must
-		 * contain one of those terms.  Two shapes break it, and returned too few
-		 * rows through the index in every release until 1.12.1 (found while
-		 * fixing GitHub #8):
-		 *  - a NOT: `alpha & !bravo~1` matches documents WITHOUT the term;
-		 *  - a plain term the query could match on alone: `delta | bravo~1`
-		 *    lost every `delta`-only document.
-		 * So the funnel is used only when the query has no NOT and every
-		 * disjunct contains a fuzzy/regex term (fuzzy_funnel_ok); otherwise
-		 * take the universe fallback below, which the recheck narrows.
-		 */
-		for (qi = 0; qi < query->nitems && funnel_ok; qi++)
-		{
-			FtsQueryItem *it = &query->items[qi];
-			TidSet		ts;
-
-			if (it->type != FTS_QI_VAL ||
-				!(it->flags & (FTS_QF_FUZZY | FTS_QF_REGEX)))
-				continue;
-
-			if (it->flags & FTS_QF_FUZZY)
-			{
-				if (!bm25_fuzzy_terms(index, sg,
+		if ((it->flags & FTS_QF_FUZZY) &&
+			bm25_fuzzy_terms(index, sg, FTS_QUERY_ITEMTEXT(query, it),
+							 it->termlen, (int) it->distance, &cands))
+			 /* exact */ ;
+		else if ((it->flags & FTS_QF_REGEX) &&
+				 bm25_trgm_candidates(index, sg->trgmstart, sg->dictstart,
 									  FTS_QUERY_ITEMTEXT(query, it),
-									  it->termlen, (int) it->distance, &ts))
-					ts = bm25_lookup_pattern(index, sg, query, it);
-				cands = tidset_or(cands, ts);
-				any_trgm = true;
-				continue;
-			}
-
-			exact = false;
-			if (bm25_trgm_candidates(index, sg->trgmstart,
-									 sg->dictstart,
-									 FTS_QUERY_ITEMTEXT(query, it),
-									 it->termlen, 3,
-									 (it->flags & FTS_QF_REGEX) != 0,
-									 sg->doclenstart == InvalidBlockNumber, &ts))
-			{
-				cands = tidset_or(cands, ts);
-				any_trgm = true;
-			}
-			else
-			{
-				any_trgm = false;
-				break;
-			}
-		}
-		if (any_trgm && funnel_ok)
-		{
-			if (!exact)
-				ctx->need_recheck = true;
-			if (cands.n > 0)
-			{
-				bm25_filter_tombstoned_seg(ctx->seg_tombs, s, &cands);
-				if (cands.n > 0)
-					ctx->acc = tidset_or(ctx->acc, cands);
-			}
-		}
+									  it->termlen, 3, true,
+									  sg->doclenstart == InvalidBlockNumber, &cands))
+			ctx->need_recheck = true;	/* the trigrams only narrow the terms */
 		else
-		{
-			/*
-			 * No trigram acceleration for this fuzzy/regex term (index built
-			 * without trigrams, or the pattern is too short to yield the
-			 * minimum trigrams).  We fall back to rechecking every document
-			 * in the segment against the pattern -- correct, just slower, and
-			 * the documented behavior of a trigrams-off index (see the
-			 * "trigrams reloption" regression test).  bm25_universe_bounded
-			 * folds duplicates as it goes so the candidate scratch stays
-			 * O(ndocs); the older unbounded collect grew to Sum(df) and could
-			 * reach a multi-gigabyte "invalid memory alloc request size" on a
-			 * high-vocabulary corpus.
-			 */
-			ctx->need_recheck = true;
-			universe = bm25_universe_bounded(index, sg->dictstart, sg->ndocs,
-											 sg->doclenstart == InvalidBlockNumber);
-			if (universe.n > 0)
-			{
-				bm25_filter_tombstoned_seg(ctx->seg_tombs, s, &universe);
-				if (universe.n > 0)
-					ctx->acc = tidset_or(ctx->acc, universe);
-			}
-		}
+			cands = bm25_lookup_pattern(index, sg, query, it);
+
+		bm25_filter_tombstoned_seg(ctx->seg_tombs, s, &cands);
+		if (cands.n > 0)
+			ctx->acc = tidset_or(ctx->acc, cands);
 		return;
 	}
 
@@ -4149,12 +4070,85 @@ bm25_lookup_df(Relation index, const BM25SegMeta *seg,
 	return 0;
 }
 
+static void bm25_check_maintainable(Relation index);
+
+/*
+ * May userid read everything this index was built from?  SELECT on the table,
+ * or on each column the index uses (its predicate included), and no row-level
+ * security that would hide rows from them.  The table's owner needs no SELECT.
+ */
+static bool
+bm25_index_readable(Relation index, Oid userid, bool *rls)
+{
+	Oid			heapoid = index->rd_index->indrelid;
+	Bitmapset  *cols = NULL;
+	int			i = -1;
+
+	*rls = false;
+	if (!object_ownercheck(RelationRelationId, heapoid, userid) &&
+		pg_class_aclcheck(heapoid, userid, ACL_SELECT) != ACLCHECK_OK)
+	{
+		int			c;
+
+		for (c = 0; c < index->rd_index->indnatts; c++)
+			if (index->rd_index->indkey.values[c] != 0)
+				cols = bms_add_member(cols, index->rd_index->indkey.values[c] -
+									  FirstLowInvalidHeapAttributeNumber);
+		pull_varattnos((Node *) RelationGetIndexExpressions(index), 1, &cols);
+		pull_varattnos((Node *) RelationGetIndexPredicate(index), 1, &cols);
+		if (bms_is_empty(cols))
+			return false;
+		while ((i = bms_next_member(cols, i)) >= 0)
+		{
+			AttrNumber	att = (AttrNumber) (i + FirstLowInvalidHeapAttributeNumber);
+			AclResult	res = (att == InvalidAttrNumber)	/* the whole row */
+				? pg_attribute_aclcheck_all(heapoid, userid, ACL_SELECT, ACLMASK_ALL)
+				: pg_attribute_aclcheck(heapoid, att, userid, ACL_SELECT);
+
+			if (res != ACLCHECK_OK)
+				return false;
+		}
+	}
+	*rls = (check_enable_rls(heapoid, userid, true) == RLS_ENABLED);
+	return !*rls;
+}
+
+/*
+ * Open an index for an SQL function that returns something derived from the
+ * indexed text.  Such a function reads the index directly, so nothing else
+ * checks the caller's rights to the table, and a count alone is enough to spell
+ * out the text with prefix and regex queries.
+ */
+static Relation
+bm25_open_readable(Oid indexoid)
+{
+	Relation	index = index_open(indexoid, AccessShareLock);
+	bool		rls;
+
+	bm25_check_maintainable(index);
+	if (!bm25_index_readable(index, GetUserId(), &rls))
+	{
+		char	   *table = get_rel_name(index->rd_index->indrelid);
+
+		if (rls)
+			ereport(ERROR,
+					(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+					 errmsg("permission denied for table %s", table),
+					 errdetail("The table's row-level security applies to you, and this function reads the index without it."),
+					 errhint("Query the table with @@@ and <=> instead.")));
+		aclcheck_error(ACLCHECK_NO_PRIV, OBJECT_TABLE, table);
+	}
+	/* index_beginscan() does this for an index scan */
+	PredicateLockRelation(index, GetActiveSnapshot());
+	return index;
+}
+
 PG_FUNCTION_INFO_V1(fts_index_nsegments);
 
 /* fts_index_nsegments(regclass) -> int : number of live segments.
  * Works on an in-progress (indisvalid=f) index so a build can be polled; returns
- * NULL if the metapage is not yet a valid pg_fts metapage (very early in a build
- * or a non-fts relation) rather than erroring, so a monitoring query is safe. */
+ * NULL while the metapage is not yet a valid pg_fts metapage (very early in a
+ * build) rather than erroring, so a monitoring query is safe. */
 Datum
 fts_index_nsegments(PG_FUNCTION_ARGS)
 {
@@ -4164,8 +4158,8 @@ fts_index_nsegments(PG_FUNCTION_ARGS)
 	bool		ok = false;
 
 	index = index_open(indexoid, AccessShareLock);
-	if (index->rd_rel->relam == get_index_am_oid("fts", true) &&
-		RelationGetNumberOfBlocks(index) > BM25_METAPAGE_BLKNO)
+	bm25_check_maintainable(index);
+	if (RelationGetNumberOfBlocks(index) > BM25_METAPAGE_BLKNO)
 	{
 		Buffer		buf = ReadBuffer(index, BM25_METAPAGE_BLKNO);
 
@@ -4202,11 +4196,7 @@ fts_index_stats(PG_FUNCTION_ARGS)
 	tupdesc = BlessTupleDesc(tupdesc);
 
 	index = index_open(indexoid, AccessShareLock);
-	if (index->rd_rel->relam != get_index_am_oid("fts", true))
-		ereport(ERROR,
-				(errcode(ERRCODE_WRONG_OBJECT_TYPE),
-				 errmsg("\"%s\" is not an fts index",
-						RelationGetRelationName(index))));
+	bm25_check_maintainable(index);
 	bm25_read_meta(index, &meta);
 	index_close(index, AccessShareLock);
 
@@ -4245,11 +4235,7 @@ fts_index_segments(PG_FUNCTION_ARGS)
 
 	InitMaterializedSRF(fcinfo, 0);
 	index = index_open(indexoid, AccessShareLock);
-	if (index->rd_rel->relam != get_index_am_oid("fts", true))
-		ereport(ERROR,
-				(errcode(ERRCODE_WRONG_OBJECT_TYPE),
-				 errmsg("\"%s\" is not an fts index",
-						RelationGetRelationName(index))));
+	bm25_check_maintainable(index);
 	bm25_read_meta(index, &meta);
 	index_close(index, AccessShareLock);
 
@@ -4294,7 +4280,7 @@ fts_index_df(PG_FUNCTION_ARGS)
 	int			retries = 0;
 	ArrayType  *result;
 
-	index = index_open(indexoid, AccessShareLock);
+	index = bm25_open_readable(indexoid);
 	nterms = fts_query_terms(q, &terms, &lens);
 	elems = (Datum *) palloc(Max(nterms, 1) * sizeof(Datum));	/* alloc-ok: nterms = query term count */
 
@@ -4384,6 +4370,95 @@ cmp_scored_desc(const void *a, const void *b)
 	 */
 	return ItemPointerCompare((ItemPointer) &((const ScoredTid *) a)->tid,
 							  (ItemPointer) &((const ScoredTid *) b)->tid);
+}
+
+/*
+ * The best k (score, TID) pairs offered so far.  Every top-k path keeps its
+ * results in one of these, so they all break ties the same way (scored_worse).
+ * The entries are in arrival order until there are k of them, and a binary heap
+ * with the worst at the root from then on.  Memory follows the entries held,
+ * not k, which a query without a LIMIT makes as large as it likes.
+ */
+typedef struct TopK
+{
+	ScoredTid  *h;
+	int			n;
+	int			k;
+	int			cap;
+	double		threshold;		/* the worst score held once n == k; negative before */
+} TopK;
+
+static inline void
+topk_init(TopK *t, int k)
+{
+	t->k = Max(k, 1);
+	t->n = 0;
+	t->cap = Min(t->k, 256);
+	t->h = (ScoredTid *) palloc((Size) t->cap * sizeof(ScoredTid));
+	t->threshold = -1.0;
+}
+
+static inline void
+topk_siftdown(TopK *t, int i)
+{
+	ScoredTid	e = t->h[i];
+
+	for (;;)
+	{
+		int			c = 2 * i + 1;
+
+		if (c >= t->n)
+			break;
+		if (c + 1 < t->n && scored_worse(&t->h[c + 1], &t->h[c]))
+			c++;
+		if (!scored_worse(&t->h[c], &e))
+			break;
+		t->h[i] = t->h[c];
+		i = c;
+	}
+	t->h[i] = e;
+}
+
+/* Offer one document; it stays while it is among the best k. */
+static inline void
+topk_add(TopK *t, const ItemPointerData *tid, double score)
+{
+	ScoredTid	e;
+
+	e.tid = *tid;
+	e.score = score;
+	if (t->n < t->k)
+	{
+		int			i;
+
+		if (t->n == t->cap)
+		{
+			t->cap = (t->cap > t->k / 2) ? t->k : t->cap * 2;
+			t->h = (ScoredTid *) FTS_REALLOC_MAYBE_HUGE(t->h, (Size) t->cap * sizeof(ScoredTid));
+		}
+		t->h[t->n++] = e;
+		if (t->n < t->k)
+			return;
+		for (i = t->n / 2 - 1; i >= 0; i--)
+			topk_siftdown(t, i);
+	}
+	else if (scored_worse(&t->h[0], &e))
+	{
+		t->h[0] = e;
+		topk_siftdown(t, 0);
+	}
+	else
+		return;
+	t->threshold = t->h[0].score;
+}
+
+/* The entries, best first; returns how many. */
+static int
+topk_finish(TopK *t, ScoredTid **out)
+{
+	qsort(t->h, t->n, sizeof(ScoredTid), cmp_scored_desc);
+	*out = t->h;
+	return t->n;
 }
 
 /*
@@ -5402,14 +5477,12 @@ static int
 fts_search_bmw(WandCursor *cursors, int nterms, int k, const DocidFilter *filter,
 			   BoolGate *gate, ScoredTid **out)
 {
-	ScoredTid  *heap;			/* min-heap of current top-k by score */
-	int			nheap = 0;
-	double		threshold = 0.0;
+	TopK		top;
 	int			t;
 	int			nq = cursors_nq(cursors, nterms);
 	double	   *acc = (double *) palloc0(Max(nq, 1) * sizeof(double));	/* alloc-ok: nq = query term count */
 
-	heap = (ScoredTid *) palloc(Max(k, 1) * sizeof(ScoredTid));
+	topk_init(&top, k);
 
 	/* prime each cursor with its first page */
 	for (t = 0; t < nterms; t++)
@@ -5450,7 +5523,7 @@ fts_search_bmw(WandCursor *cursors, int nterms, int k, const DocidFilter *filter
 			if (cursors[i].docid == UINT64_MAX)
 				break;
 			maxsum += cursors[i].max_contrib;
-			if (maxsum > threshold || nheap < k)
+			if (maxsum > top.threshold || top.n < top.k)
 			{
 				pivot_docid = cursors[i].docid;
 				break;
@@ -5467,7 +5540,7 @@ fts_search_bmw(WandCursor *cursors, int nterms, int k, const DocidFilter *filter
 		 * top-k, so skip the earliest cursor past its current 128-block instead
 		 * of scoring.  Sound because block max_tf >= every tf in the block.
 		 */
-		if (nheap >= k)
+		if (top.n == top.k)
 		{
 			double		blocksum = 0.0;
 			int			nle = 0;		/* cursors with docid <= pivot */
@@ -5484,7 +5557,7 @@ fts_search_bmw(WandCursor *cursors, int nterms, int k, const DocidFilter *filter
 					lei = i;
 				}
 			}
-			if (blocksum <= threshold)
+			if (blocksum <= top.threshold)
 			{
 				/*
 				 * FAST PATH -- exactly one cursor is at/before the pivot AND
@@ -5607,40 +5680,12 @@ fts_search_bmw(WandCursor *cursors, int nterms, int k, const DocidFilter *filter
 			 * (the threshold may just stay lower longer, costing pruning only,
 			 * never correctness). */
 			/* a doc that cannot enter a full heap (score <= threshold: the
-			 * replace branch below needs score > threshold) never needs the
+			 * later docid loses a tie) never needs the
 			 * gate -- for the lazy phrase gate that skips a positions decode */
-			if ((nheap < k || score > threshold) &&
+			if ((top.n < top.k || score > top.threshold) &&
 				docid_admitted(filter, pivot_docid) &&
 				bmw_gate_admits(gate, cursors, nterms, pivot_docid))
-			{
-			if (nheap < k)
-			{
-				heap[nheap].tid = tid;
-				heap[nheap].score = score;
-				nheap++;
-				if (nheap == k)
-				{
-					threshold = heap[0].score;
-					for (i = 1; i < nheap; i++)
-						if (heap[i].score < threshold)
-							threshold = heap[i].score;
-				}
-			}
-			else if (score > threshold)
-			{
-				int			minpos = 0;
-
-				for (i = 1; i < nheap; i++)
-					if (scored_worse(&heap[i], &heap[minpos]))
-						minpos = i;
-				heap[minpos].tid = tid;
-				heap[minpos].score = score;
-				threshold = heap[0].score;
-				for (i = 1; i < nheap; i++)
-					if (heap[i].score < threshold)
-						threshold = heap[i].score;
-			}
-			}					/* end docid_admitted gate */
+				topk_add(&top, &tid, score);
 
 			/* advance every cursor positioned at the pivot */
 			for (i = 0; i < nterms; i++)
@@ -5678,9 +5723,7 @@ fts_search_bmw(WandCursor *cursors, int nterms, int k, const DocidFilter *filter
 	}
 
 	pfree(acc);
-	qsort(heap, nheap, sizeof(ScoredTid), cmp_scored_desc);
-	*out = heap;
-	return nheap;
+	return topk_finish(&top, out);
 }
 
 /*
@@ -5699,9 +5742,7 @@ static int
 fts_search_maxscore(WandCursor *cursors, int nterms, int k,
 					const DocidFilter *filter, BoolGate *gate, ScoredTid **out)
 {
-	ScoredTid  *heap;
-	int			nheap = 0;
-	double		threshold = 0.0;
+	TopK		top;
 	double	   *suffix;			/* suffix[i] = sum of max_contrib over [0, i) (a
 								 * prefix sum; name kept for the diff) */
 	int			t,
@@ -5711,7 +5752,7 @@ fts_search_maxscore(WandCursor *cursors, int nterms, int k,
 	int			nq = cursors_nq(cursors, nterms);
 	double	   *acc = (double *) palloc0(Max(nq, 1) * sizeof(double));	/* alloc-ok: nq = query term count */
 
-	heap = (ScoredTid *) palloc(Max(k, 1) * sizeof(ScoredTid));
+	topk_init(&top, k);
 	suffix = (double *) palloc((nterms + 1) * sizeof(double));	/* alloc-ok: nterms = query term count */
 
 	for (t = 0; t < nterms; t++)
@@ -5752,12 +5793,12 @@ fts_search_maxscore(WandCursor *cursors, int nterms, int k,
 		/* recompute the essential boundary from the current threshold: the
 		 * longest low-impact prefix whose max_contrib sum <= threshold is
 		 * non-essential */
-		if (nheap >= k)
+		if (top.n == top.k)
 		{
 			/* terms [0, first_essential] together cannot beat the threshold:
 			 * a document containing only those terms cannot enter the top-k */
 			while (first_essential < nterms &&
-				   suffix[first_essential + 1] <= threshold)
+				   suffix[first_essential + 1] <= top.threshold)
 				first_essential++;
 		}
 
@@ -5783,7 +5824,7 @@ fts_search_maxscore(WandCursor *cursors, int nterms, int k,
 		/* early-exit check: essential score + every non-essential term's max
 		 * (prefix sum over [0, first_essential)) <= threshold => cand cannot
 		 * make the top-k, skip the non-essential lookups */
-		if (nheap >= k && score + suffix[first_essential] <= threshold)
+		if (top.n == top.k && score + suffix[first_essential] <= top.threshold)
 			(void) sum_term_order(acc, nq);	/* clears acc */
 		else
 		{
@@ -5802,43 +5843,15 @@ fts_search_maxscore(WandCursor *cursors, int nterms, int k,
 			 * and never raises the threshold.  The essential/non-essential
 			 * traversal (incl. the non-essential seeks above) is unchanged --
 			 * only heap insertion is gated. */
-			if ((nheap < k || score > threshold) &&
+			if ((top.n < top.k || score > top.threshold) &&
 				docid_admitted(filter, cand) &&
 				bmw_gate_admits(gate, cursors, nterms, cand))
 			{
-			if (nheap < k)
-			{
 				ItemPointerData tid;
 
 				bm25_docid_to_tid(cand, &tid);
-				heap[nheap].tid = tid;
-				heap[nheap].score = score;
-				nheap++;
-				if (nheap == k)
-				{
-					threshold = heap[0].score;
-					for (i = 1; i < nheap; i++)
-						if (heap[i].score < threshold)
-							threshold = heap[i].score;
-				}
+				topk_add(&top, &tid, score);
 			}
-			else if (score > threshold)
-			{
-				ItemPointerData tid;
-				int			minpos = 0;
-
-				bm25_docid_to_tid(cand, &tid);
-				for (i = 1; i < nheap; i++)
-					if (scored_worse(&heap[i], &heap[minpos]))
-						minpos = i;
-				heap[minpos].tid = tid;
-				heap[minpos].score = score;
-				threshold = heap[0].score;
-				for (i = 1; i < nheap; i++)
-					if (heap[i].score < threshold)
-						threshold = heap[i].score;
-			}
-			}					/* end docid_admitted gate */
 		}
 
 		/* advance every essential cursor sitting at cand */
@@ -5862,9 +5875,7 @@ fts_search_maxscore(WandCursor *cursors, int nterms, int k,
 	}
 
 	pfree(acc);
-	qsort(heap, nheap, sizeof(ScoredTid), cmp_scored_desc);
-	*out = heap;
-	return nheap;
+	return topk_finish(&top, out);
 }
 
 /*
@@ -5903,12 +5914,10 @@ fts_search_maxscore(WandCursor *cursors, int nterms, int k,
 pg_noinline static int
 fts_search_dense1(WandCursor *c, int k, ScoredTid **out)
 {
-	ScoredTid  *heap = (ScoredTid *) palloc(Max(k, 1) * sizeof(ScoredTid));
-	int			nheap = 0;
-	int			minpos = 0;
-	double		threshold = -1.0;
+	TopK		top;
 	uint64		tfs[BM25_BLOCK_SIZE];
 
+	topk_init(&top, k);
 	wand_prime(c);
 	while (c->docid != UINT64_MAX)
 	{
@@ -5922,7 +5931,7 @@ fts_search_dense1(WandCursor *c, int k, ScoredTid **out)
 			double		tf,
 						dl,
 						score;
-			ScoredTid	st;
+			ItemPointerData tid;
 
 			if (docid >= c->docid_hi)
 				break;
@@ -5938,35 +5947,10 @@ fts_search_dense1(WandCursor *c, int k, ScoredTid **out)
 				? (double) wand_inline_dl(c, i)
 				: (double) bm25_doclen_cursor_lookup(&c->doclenc, docid);
 			score = c->idf_k1p1 * tf / (tf + c->k1_1mb + c->k1b_inv_avgdl * dl);
-			if (nheap == k && score < threshold)
+			if (score < top.threshold)
 				continue;		/* cannot enter: strictly below the k-th score */
-			bm25_docid_to_tid(docid, &st.tid);
-			st.score = score;
-			if (nheap < k)
-			{
-				heap[nheap++] = st;
-				if (nheap == k)
-				{
-					int			j;
-
-					minpos = 0;
-					for (j = 1; j < nheap; j++)
-						if (scored_worse(&heap[j], &heap[minpos]))
-							minpos = j;
-					threshold = heap[minpos].score;
-				}
-			}
-			else if (scored_worse(&heap[minpos], &st))
-			{
-				int			j;
-
-				heap[minpos] = st;
-				minpos = 0;
-				for (j = 1; j < nheap; j++)
-					if (scored_worse(&heap[j], &heap[minpos]))
-						minpos = j;
-				threshold = heap[minpos].score;
-			}
+			bm25_docid_to_tid(docid, &tid);
+			topk_add(&top, &tid, score);
 		}
 		if (c->blkcount > 0 && c->docids[c->blkcount - 1] >= c->docid_hi)
 			break;
@@ -5976,9 +5960,7 @@ fts_search_dense1(WandCursor *c, int k, ScoredTid **out)
 		pfree(c->blkbuf);
 	c->blkbuf = NULL;
 	bm25_doclen_cursor_free(&c->doclenc);
-	qsort(heap, nheap, sizeof(ScoredTid), cmp_scored_desc);
-	*out = heap;
-	return nheap;
+	return topk_finish(&top, out);
 }
 
 /*
@@ -6144,10 +6126,7 @@ fts_search_bestfirst_n(WandCursor *cs, int ncur, int k, ScoredTid **out)
 	int			nb = 0,
 				bi,
 				ci;
-	ScoredTid  *heap;
-	int			nheap = 0;
-	int			minpos = 0;
-	double		threshold = -1.0;
+	TopK		best;
 	uint64		tfs[BM25_BLOCK_SIZE];
 
 	for (ci = 0; ci < ncur; ci++)
@@ -6178,7 +6157,7 @@ fts_search_bestfirst_n(WandCursor *cs, int ncur, int k, ScoredTid **out)
 	}
 	for (bi = nb / 2 - 1; bi >= 0; bi--)
 		bestfirst_siftdown(v, nb, bi);
-	heap = (ScoredTid *) palloc(Max(k, 1) * sizeof(ScoredTid));
+	topk_init(&best, k);
 
 	while (nb > 0)
 	{
@@ -6188,7 +6167,7 @@ fts_search_bestfirst_n(WandCursor *cs, int ncur, int k, ScoredTid **out)
 
 		/* every remaining block is bounded by top.bound: once that cannot beat
 		 * the k-th score, nothing left can enter (strict, see above) */
-		if (nheap == k && top.bound < threshold)
+		if (top.bound < best.threshold)
 			break;
 		v[0] = v[--nb];
 		bestfirst_siftdown(v, nb, 0);
@@ -6219,7 +6198,7 @@ fts_search_bestfirst_n(WandCursor *cs, int ncur, int k, ScoredTid **out)
 			double		tf,
 						dl,
 						score;
-			ScoredTid	st;
+			ItemPointerData tid;
 
 			if (docid < c->docid_lo || docid >= c->docid_hi)
 				continue;
@@ -6235,35 +6214,10 @@ fts_search_bestfirst_n(WandCursor *cs, int ncur, int k, ScoredTid **out)
 				? (double) wand_inline_dl(c, i)
 				: (double) bm25_doclen_cursor_lookup(&c->doclenc, docid);
 			score = c->idf_k1p1 * tf / (tf + c->k1_1mb + c->k1b_inv_avgdl * dl);
-			if (nheap == k && score < threshold)
+			if (score < best.threshold)
 				continue;
-			bm25_docid_to_tid(docid, &st.tid);
-			st.score = score;
-			if (nheap < k)
-			{
-				heap[nheap++] = st;
-				if (nheap == k)
-				{
-					int			j;
-
-					minpos = 0;
-					for (j = 1; j < nheap; j++)
-						if (scored_worse(&heap[j], &heap[minpos]))
-							minpos = j;
-					threshold = heap[minpos].score;
-				}
-			}
-			else if (scored_worse(&heap[minpos], &st))
-			{
-				int			j;
-
-				heap[minpos] = st;
-				minpos = 0;
-				for (j = 1; j < nheap; j++)
-					if (scored_worse(&heap[j], &heap[minpos]))
-						minpos = j;
-				threshold = heap[minpos].score;
-			}
+			bm25_docid_to_tid(docid, &tid);
+			topk_add(&best, &tid, score);
 		}
 	}
 	for (ci = 0; ci < ncur; ci++)
@@ -6280,42 +6234,13 @@ fts_search_bestfirst_n(WandCursor *cs, int ncur, int k, ScoredTid **out)
 	}
 	if (v)
 		pfree(v);
-	qsort(heap, nheap, sizeof(ScoredTid), cmp_scored_desc);
-	*out = heap;
-	return nheap;
+	return topk_finish(&best, out);
 }
 
 pg_noinline static int
 fts_search_bestfirst1(WandCursor *c, int k, ScoredTid **out)
 {
 	return fts_search_bestfirst_n(c, 1, k, out);
-}
-
-/* Admit (tid, score) into the k-entry top-k heap; same rule as bestfirst1. */
-static inline void
-topk_admit(ScoredTid *heap, int *nheap, int k, int *minpos, double *threshold,
-		   uint64 docid, double score)
-{
-	ScoredTid	st;
-	int			j;
-
-	bm25_docid_to_tid(docid, &st.tid);
-	st.score = score;
-	if (*nheap < k)
-	{
-		heap[(*nheap)++] = st;
-		if (*nheap < k)
-			return;
-	}
-	else if (scored_worse(&heap[*minpos], &st))
-		heap[*minpos] = st;
-	else
-		return;
-	*minpos = 0;
-	for (j = 1; j < *nheap; j++)
-		if (scored_worse(&heap[j], &heap[*minpos]))
-			*minpos = j;
-	*threshold = heap[*minpos].score;
 }
 
 /* Position c on the block of hdr[0..n) covering docid lo (or the first block
@@ -6396,10 +6321,7 @@ fts_search_and_bestfirst(WandCursor *cursors, int ncur, int k, BoolGate *gate,
 				i;
 	uint32		maxseg = 0;
 	BestFirstBlock *v;
-	ScoredTid  *heap;
-	int			nheap = 0,
-				minpos = 0;
-	double		threshold = -1.0;
+	TopK		best;
 	bool		bad = false;
 
 	for (i = 0; i < ncur; i++)
@@ -6524,7 +6446,7 @@ fts_search_and_bestfirst(WandCursor *cursors, int ncur, int k, BoolGate *gate,
 	}
 	for (i = nv / 2 - 1; i >= 0; i--)
 		bestfirst_siftdown(v, nv, i);
-	heap = (ScoredTid *) palloc(Max(k, 1) * sizeof(ScoredTid));
+	topk_init(&best, k);
 
 	while (nv > 0)
 	{
@@ -6534,7 +6456,7 @@ fts_search_and_bestfirst(WandCursor *cursors, int ncur, int k, BoolGate *gate,
 					gi;
 		WandCursor *c = &cursors[dc];
 
-		if (top.bound < 0.0 || (nheap == k && top.bound < threshold))
+		if (top.bound < 0.0 || top.bound < best.threshold)
 			break;
 		v[0] = v[--nv];
 		bestfirst_siftdown(v, nv, 0);
@@ -6558,6 +6480,7 @@ fts_search_and_bestfirst(WandCursor *cursors, int ncur, int k, BoolGate *gate,
 			uint64		d = c->docids[i];
 			double		score = 0.0;
 			bool		all = true;
+			ItemPointerData tid;
 
 			if (d < c->docid_lo || d >= c->docid_hi)
 				continue;
@@ -6579,7 +6502,7 @@ fts_search_and_bestfirst(WandCursor *cursors, int ncur, int k, BoolGate *gate,
 				continue;
 			for (gi = grpstart[g]; gi < grpstart[g + 1]; gi++)
 				score += wand_contrib_cur(&cursors[grpidx[gi]]);
-			if (nheap == k && score < threshold)
+			if (score < best.threshold)
 				continue;
 			/* a pure AND is satisfied by presence; a phrase also needs
 			 * adjacency, checked on THIS segment's cursors only (the group is
@@ -6599,7 +6522,8 @@ fts_search_and_bestfirst(WandCursor *cursors, int ncur, int k, BoolGate *gate,
 					continue;
 				}
 			}
-			topk_admit(heap, &nheap, k, &minpos, &threshold, d, score);
+			bm25_docid_to_tid(d, &tid);
+			topk_add(&best, &tid, score);
 		}
 		if (gate->phrase != NULL && gate->phrase->unknown)
 			break;
@@ -6626,9 +6550,7 @@ fts_search_and_bestfirst(WandCursor *cursors, int ncur, int k, BoolGate *gate,
 	pfree(grpidx);
 	pfree(drv);
 	pfree(v);
-	qsort(heap, nheap, sizeof(ScoredTid), cmp_scored_desc);
-	*out = heap;
-	return nheap;
+	return topk_finish(&best, out);
 }
 
 /* GUC (1.11.0): single-term and conjunctive (AND, phrase) ranked queries visit
@@ -6765,13 +6687,12 @@ pg_noinline static int
 fts_search_driven(WandCursor *cursors, int nterms, int k, BoolGate *gate,
 				  const bool *drv, ScoredTid **out)
 {
-	ScoredTid  *heap = (ScoredTid *) palloc(Max(k, 1) * sizeof(ScoredTid));
-	int			nheap = 0;
-	double		threshold = 0.0;
+	TopK		top;
 	int			nq = cursors_nq(cursors, nterms);
 	double	   *acc = (double *) palloc0(Max(nq, 1) * sizeof(double));	/* alloc-ok: nq = query term count */
 	int			i;
 
+	topk_init(&top, k);
 	for (i = 0; i < nterms; i++)
 		wand_prime(&cursors[i]);
 	for (;;)
@@ -6793,35 +6714,13 @@ fts_search_driven(WandCursor *cursors, int nterms, int k, BoolGate *gate,
 				acc[cursors[i].termidx] += wand_contrib_cur(&cursors[i]);
 		}
 		score = sum_term_order(acc, nq);
-		if ((nheap < k || score > threshold) &&
+		if ((top.n < top.k || score > top.threshold) &&
 			bmw_gate_admits(gate, cursors, nterms, cand))
 		{
 			ItemPointerData tid;
 
 			bm25_docid_to_tid(cand, &tid);
-			if (nheap < k)
-			{
-				heap[nheap].tid = tid;
-				heap[nheap].score = score;
-				nheap++;
-			}
-			else
-			{
-				int			minpos = 0;
-
-				for (i = 1; i < nheap; i++)
-					if (scored_worse(&heap[i], &heap[minpos]))
-						minpos = i;
-				heap[minpos].tid = tid;
-				heap[minpos].score = score;
-			}
-			if (nheap == k)
-			{
-				threshold = heap[0].score;
-				for (i = 1; i < nheap; i++)
-					if (heap[i].score < threshold)
-						threshold = heap[i].score;
-			}
+			topk_add(&top, &tid, score);
 		}
 		for (i = 0; i < nterms; i++)
 			if (drv[cursors[i].termidx] && cursors[i].docid == cand)
@@ -6841,9 +6740,7 @@ fts_search_driven(WandCursor *cursors, int nterms, int k, BoolGate *gate,
 		bm25_doclen_cursor_free(&cursors[i].doclenc);
 	}
 	pfree(acc);
-	qsort(heap, nheap, sizeof(ScoredTid), cmp_scored_desc);
-	*out = heap;
-	return nheap;
+	return topk_finish(&top, out);
 }
 
 /* drive from the AND's cheapest operand when it is at most 1/this of all postings */
@@ -7027,8 +6924,6 @@ fts_query_has_modifier(FtsQuery q)
  * heap in those cases, keeping only k results.  Expansion-only matches can
  * have zero literal-term BM25 score; term-expansion scoring is a separate
  * ranking change.
- * ponytail: O(matches * k) selection with bounded storage; use a binary heap
- * if large-k fallback profiling shows selection dominating heap matching.
  */
 static int
 bm25_topk_exact(Relation index, FtsQuery q, const BM25MetaPageData *meta,
@@ -7042,7 +6937,7 @@ bm25_topk_exact(Relation index, FtsQuery q, const BM25MetaPageData *meta,
 	double	   *dfs = palloc0((Size) Max(nterms, 1) * sizeof(double)); /* alloc-ok: query terms */
 	double		N = Max(meta->ndocs, 1.0);
 	double		avgdl = meta->ndocs > 0 && meta->sumdoclen > 0 ? meta->sumdoclen / meta->ndocs : 1.0;	/* as fts_bm25_score */
-	ScoredTid  *best = palloc((Size) k * sizeof(ScoredTid));
+	TopK		best;
 	Relation	heap;
 	IndexInfo  *indexInfo;
 	EState	   *estate;
@@ -7052,10 +6947,10 @@ bm25_topk_exact(Relation index, FtsQuery q, const BM25MetaPageData *meta,
 	Snapshot	snap = GetActiveSnapshot();
 	Datum		values[INDEX_MAX_KEYS];
 	bool		isnull[INDEX_MAX_KEYS];
-	int			nbest = 0;
 	int			i;
 	uint64	   *pdf = bm25_pending_df(index, meta, terms, lens, nterms);
 
+	topk_init(&best, k);
 	for (i = 0; i < nterms; i++)
 	{
 		uint32		s;
@@ -7127,29 +7022,9 @@ bm25_topk_exact(Relation index, FtsQuery q, const BM25MetaPageData *meta,
 			MemoryContextSwitchTo(oldctx);
 			ResetExprContext(econtext);
 		}
-		if (nbest < k)
-		{
-			best[nbest].tid = tid;
-			best[nbest++].score = score;
-		}
-		else
-		{
-			int			worst = 0;
-			int			j;
-
-			for (j = 1; j < nbest; j++)
-				if (best[j].score < best[worst].score ||
-					(best[j].score == best[worst].score &&
-					 ItemPointerCompare(&best[j].tid, &best[worst].tid) > 0))
-					worst = j;
-			if (score > best[worst].score ||
-				(score == best[worst].score &&
-				 ItemPointerCompare(&tid, &best[worst].tid) < 0))
-			{
-				best[worst].tid = tid;
-				best[worst].score = score;
-			}
-		}
+		/* not `tid`: the fetch moved it to the visible HOT member, and the
+		 * executor can only follow a chain from its root */
+		topk_add(&best, &matches.tids[i], score);
 	}
 	table_index_fetch_end(fetch);
 	ExecDropSingleTupleTableSlot(slot);
@@ -7160,9 +7035,7 @@ bm25_topk_exact(Relation index, FtsQuery q, const BM25MetaPageData *meta,
 	pfree(dfs);
 	pfree(terms);
 	pfree(lens);
-	qsort(best, nbest, sizeof(ScoredTid), cmp_scored_desc);
-	*out = best;
-	return nbest;
+	return topk_finish(&best, out);
 }
 
 /*
@@ -7271,7 +7144,7 @@ bm25_topk_add_pending(Relation index, FtsQuery q, const BM25MetaPageData *meta,
 		*out = cand;
 		return ncand;
 	}
-	merged = (ScoredTid *) palloc((Size) (ncand + pr.nhits) * sizeof(ScoredTid));	/* alloc-ok: wantk + pending matches */
+	merged = (ScoredTid *) FTS_ALLOC_MAYBE_HUGE(((Size) ncand + pr.nhits) * sizeof(ScoredTid));
 	if (ncand > 0)
 		memcpy(merged, cand, (Size) ncand * sizeof(ScoredTid));
 	memcpy(merged + ncand, pr.hits, (Size) pr.nhits * sizeof(ScoredTid));
@@ -7293,6 +7166,77 @@ bm25_topk_add_pending(Relation index, FtsQuery q, const BM25MetaPageData *meta,
 	pfree(pr.hits);
 	*out = merged;
 	return Min(n, wantk);
+}
+
+/* Does a document holding none of the query's terms match (`!a`, `a | !b`)? */
+static bool
+fts_query_matches_without_terms(FtsQuery q)
+{
+	FtsMatchValue *values = (FtsMatchValue *) palloc0(Max(q->nitems, 1) * sizeof(FtsMatchValue));
+	bool		overflow;
+	bool		result = fts_match_eval(q, values, 0, &overflow);
+
+	pfree(values);
+	return result;
+}
+
+/*
+ * Add the matches that hold none of the query's terms to a top-k that has room
+ * for them.  The cursors only reach documents holding a term.  The others score
+ * 0, below every document the cursors return, so they are needed only once
+ * fewer than wantk documents have a positive score; then `cand` already has all
+ * of those, and the rest of `matches` (the whole match set) scores 0.
+ */
+static int
+bm25_topk_add_termless(TidSet matches, int wantk, ScoredTid *cand, int ncand,
+					   ScoredTid **out)
+{
+	TidSet		held,
+				rest;
+	int			i,
+				nadd;
+
+	held.tids = (ItemPointerData *) FTS_ALLOC_MAYBE_HUGE((Size) Max(ncand, 1) * sizeof(ItemPointerData));
+	held.n = ncand;
+	for (i = 0; i < ncand; i++)
+		held.tids[i] = cand[i].tid;
+	tidset_sort_uniq(&held);
+	rest = tidset_andnot(matches, held);
+	pfree(held.tids);
+
+	nadd = Min(rest.n, wantk);
+	*out = (ScoredTid *) FTS_ALLOC_MAYBE_HUGE((Size) Max((Size) ncand + nadd, 1) * sizeof(ScoredTid));
+	if (ncand > 0)
+		memcpy(*out, cand, (Size) ncand * sizeof(ScoredTid));
+	for (i = 0; i < nadd; i++)
+	{
+		(*out)[ncand + i].tid = rest.tids[i];
+		(*out)[ncand + i].score = 0.0;
+	}
+	pfree(rest.tids);
+	if (cand)
+		pfree(cand);
+	/* pending documents without a term are in `cand` with score 0 as well */
+	qsort(*out, ncand + nadd, sizeof(ScoredTid), cmp_scored_desc);
+	return Min(ncand + nadd, wantk);
+}
+
+/* The query's exact match set: candidates the index cannot decide are settled
+ * against the heap. */
+static TidSet
+bm25_collect_exact(Relation index, FtsQuery q)
+{
+	TidSet		matches,
+				unsure;
+
+	bm25_collect_matches_split(index, q, &matches, &unsure);
+	if (unsure.n > 0)
+	{
+		bm25_recheck_exact(index, q, &unsure);
+		if (unsure.n > 0)
+			matches = tidset_or(matches, unsure);
+	}
+	return matches;
 }
 
 static int
@@ -7317,6 +7261,7 @@ bm25_topk_candidates_range(Relation index, FtsQuery q, int wantk,
 	DocidFilter filter;
 	DocidFilter *filterp = NULL;
 	uint64	   *filter_docids = NULL;
+	TidSet		matches = {NULL, 0};	/* the match set, with filterp only */
 	BoolGate	gate;
 	BoolGate   *gatep = NULL;
 	PhraseGate	phrase;
@@ -7387,21 +7332,18 @@ bm25_topk_candidates_range(Relation index, FtsQuery q, int wantk,
 	}
 	else if (!fts_query_is_pure_or(q))
 	{
-		TidSet		matches,
-					unsure;
 		int			i;
 
-		bm25_collect_matches_split(index, q, &matches, &unsure);
+		matches = bm25_collect_exact(index, q);
 		/*
 		 * matches is the SAME boolean set @@@ uses through this index (it is
-		 * built by the identical evaluator); unsure holds the candidates the
-		 * index cannot decide -- a phrase/proximity query's documents whose
-		 * positions were not stored or whose span set exceeds the index
-		 * evaluator's bound.  The bitmap-heap scan resolves those with an
-		 * executor recheck of @@@; the ranked scan has none, so we recheck them
-		 * here against the heap ftsdoc and keep the ones that match.  After
-		 * this the docid filter is precise, so the ranked scan never admits a
-		 * doc "WHERE d @@@ q" would reject.
+		 * built by the identical evaluator).  The candidates the index cannot
+		 * decide -- a phrase/proximity query's documents whose positions were
+		 * not stored or whose span set exceeds the index evaluator's bound --
+		 * a bitmap-heap scan leaves to the executor's recheck of @@@; the
+		 * ranked scan has none, so bm25_collect_exact rechecks them against
+		 * the heap ftsdoc.  The docid filter is then precise, and the ranked
+		 * scan never admits a doc "WHERE d @@@ q" would reject.
 		 *
 		 * Modifier queries use bm25_topk_exact above: the literal-only WAND
 		 * cursors cannot generate documents that match only an expanded term.
@@ -7409,12 +7351,6 @@ bm25_topk_candidates_range(Relation index, FtsQuery q, int wantk,
 		 * TidSet is TID-sorted and bm25_tid_to_docid is monotonic in TID
 		 * order, so the docid array comes out sorted (binary-searchable).
 		 */
-		if (unsure.n > 0)
-		{
-			bm25_recheck_exact(index, q, &unsure);
-			if (unsure.n > 0)
-				matches = tidset_or(matches, unsure);
-		}
 		if (matches.n > 0)
 		{
 			/*
@@ -7594,6 +7530,15 @@ bm25_topk_candidates_range(Relation index, FtsQuery q, int wantk,
 	if (meta.npending > 0)
 		ncand = bm25_topk_add_pending(index, q, &meta, terms, lens, nterms, tidf,
 									  avgdl, wantk, cand, ncand, &cand);
+	if ((ncand < wantk || cand[ncand - 1].score <= 0.0) &&
+		fts_query_matches_without_terms(q))
+	{
+		if (filterp == NULL)
+			matches = bm25_collect_exact(index, q);
+		ncand = bm25_topk_add_termless(matches, wantk, cand, ncand, &cand);
+	}
+	if (matches.tids)
+		pfree(matches.tids);
 	if (filter_docids)
 		pfree(filter_docids);
 	if (gatep != NULL)
@@ -7646,12 +7591,11 @@ bm25_topk_candidates_range(Relation index, FtsQuery q, int wantk,
  * ordering distance 1/(1+score).  Returns visible results (palloc'd) sorted by
  * descending score.
  *
- * A heavy-delete workload can make more than the over-fetch fraction of the
- * top candidates invisible, leaving nvis < k.  The amgettuple path retries and
- * grows on its own, but the fts_search SRF calls this once, so we grow wantk
- * and re-generate here: double wantk (capped) and retry whenever the loop ends
- * short AND the last batch was full (ncand == wantk, i.e. more candidates
- * existed).  If ncand < wantk the corpus is exhausted, so we stop.
+ * Any number of the top candidates can be invisible: another session's
+ * uncommitted bulk insert, or a bulk delete before its VACUUM.  Fewer than k
+ * results mean to every caller that no more rows match, so a short batch is
+ * generated again with a larger wantk until k rows are visible or generation
+ * returns fewer candidates than asked for, which means it has no more.
  */
 static int
 bm25_topk_visible(Relation index, FtsQuery q, int k, bool as_distance,
@@ -7662,8 +7606,7 @@ bm25_topk_visible(Relation index, FtsQuery q, int k, bool as_distance,
 	int			ncand;
 	int			nvis = 0;
 	int			i;
-	int			wantk = Max(k * 4, 64);
-	int			wantk_cap;
+	int			wantk;
 	int			pfwin,
 				pfnext;
 	Snapshot	snap = GetActiveSnapshot();
@@ -7673,7 +7616,7 @@ bm25_topk_visible(Relation index, FtsQuery q, int k, bool as_distance,
 
 	if (k < 1)
 		k = 1;
-	wantk_cap = Max(k * 64, 4096);
+	wantk = Max((int) Min((int64) k * 4, PG_INT32_MAX), 64);
 
 	/*
 	 * Over-fetch only where visibility is uncertain (1.9.0).  The x4 margin (and
@@ -7722,7 +7665,7 @@ bm25_topk_visible(Relation index, FtsQuery q, int k, bool as_distance,
 		/* Drop any results from a prior (short) attempt before re-filling. */
 		if (results)
 			pfree(results);
-		results = (ScoredTid *) palloc(k * sizeof(ScoredTid));
+		results = (ScoredTid *) FTS_ALLOC_MAYBE_HUGE((Size) Max(Min(k, ncand), 1) * sizeof(ScoredTid));
 		nvis = 0;
 
 		heap = table_open(index->rd_index->indrelid, AccessShareLock);
@@ -7748,6 +7691,7 @@ bm25_topk_visible(Relation index, FtsQuery q, int k, bool as_distance,
 			bool		all_dead = false;
 			TupleTableSlot *slot;
 
+			CHECK_FOR_INTERRUPTS();
 			while (pfnext < ncand && pfnext <= i + pfwin)
 			{
 				PrefetchBuffer(heap, MAIN_FORKNUM,
@@ -7762,6 +7706,8 @@ bm25_topk_visible(Relation index, FtsQuery q, int k, bool as_distance,
 				results[nvis] = cand[i];
 				if (as_distance)
 					results[nvis].score = 1.0 / (1.0 + cand[i].score);
+				else
+					results[nvis].tid = tid;	/* the visible HOT member: a ctid */
 				nvis++;
 			}
 			ExecDropSingleTupleTableSlot(slot);
@@ -7771,14 +7717,9 @@ bm25_topk_visible(Relation index, FtsQuery q, int k, bool as_distance,
 		if (cand)
 			pfree(cand);
 
-		/*
-		 * Enough visible rows, or the corpus is exhausted (ncand < wantk means
-		 * generation returned fewer than we asked for -- no more candidates),
-		 * or we have hit the growth cap: stop.  Otherwise double wantk and redo.
-		 */
-		if (nvis >= k || ncand < wantk || wantk >= wantk_cap)
+		if (nvis >= k || ncand < wantk || wantk == PG_INT32_MAX)
 			break;
-		wantk = Min(wantk * 2, wantk_cap);
+		wantk = (int) Min((int64) wantk * 4, PG_INT32_MAX);
 	}
 
 	*out = results;
@@ -7926,33 +7867,82 @@ bm25_count_dictdf_fastpath(Relation index, FtsQuery q)
 	if (bm25_read_meta_generation(index) != gen0)
 		return -1;
 
+	/* the count depends on every row the index covers and has read none */
+	heap = table_open(index->rd_index->indrelid, AccessShareLock);
+	PredicateLockRelation(heap, GetActiveSnapshot());
+	table_close(heap, AccessShareLock);
 	return (int64) sumdf;
+}
+
+/*
+ * How many of the sorted, distinct TIDs are visible to the snapshot.  With
+ * `usevm`, those on a page the visibility map marks all-visible are counted
+ * without reading it; the map is asked once per page.
+ */
+static int64
+bm25_count_tids(Relation heap, TidSet set, Snapshot snap, bool usevm)
+{
+	IndexFetchTableData *fetch;
+	TupleTableSlot *slot = table_slot_create(heap, NULL);
+	Buffer		vmbuf = InvalidBuffer;
+	BlockNumber lastblk = InvalidBlockNumber;
+	bool		lastvis = false;
+	int64		count = 0;
+	int			i;
+
+#if PG_VERSION_NUM >= 190000
+	fetch = table_index_fetch_begin(heap, SO_NONE);
+#else
+	fetch = table_index_fetch_begin(heap);
+#endif
+	for (i = 0; i < set.n; i++)
+	{
+		ItemPointerData tid = set.tids[i];
+		BlockNumber blk = ItemPointerGetBlockNumber(&tid);
+		bool		call_again = false,
+					all_dead = false;
+
+		if (usevm && blk != lastblk)
+		{
+			CHECK_FOR_INTERRUPTS();
+			lastvis = VM_ALL_VISIBLE(heap, blk, &vmbuf);
+			lastblk = blk;
+			/* rows counted unread are read all the same, as in an index-only
+			 * scan; the fetch below locks the rows it finds itself */
+			if (lastvis)
+				PredicateLockPage(heap, blk, snap);
+		}
+		if (lastvis)
+		{
+			count++;
+			continue;
+		}
+		CHECK_FOR_INTERRUPTS();
+		if (table_index_fetch_tuple(fetch, &tid, snap, slot, &call_again, &all_dead))
+			count++;
+		ExecClearTuple(slot);
+	}
+	table_index_fetch_end(fetch);
+	ExecDropSingleTupleTableSlot(slot);
+	if (vmbuf != InvalidBuffer)
+		ReleaseBuffer(vmbuf);
+	return count;
 }
 
 /*
  * bm25_count_visible: MVCC-correct count of documents matching `q`, computed in
  * bulk from the index without the per-tuple executor round-trips of an
- * index(-only) scan.  Collect the matching TIDs (sorted), then count those
- * visible to the snapshot: on an all-visible heap page (visibility map) the
- * whole run of TIDs counts without touching the heap; only pages the VM does
- * not mark all-visible are probed with table_index_fetch_tuple.  This is the
- * count-pushdown path the CustomScan uses to answer count(*) at index speed.
- * The candidates the index cannot decide (fuzzy/regex funnel, weight-restricted
- * terms, phrase/NEAR candidates whose positions were not stored) are rechecked
- * by bm25_recheck_exact() (recomputing the heap ftsdoc and re-running @@@)
- * before the visibility count; the exact matches only need visibility.
+ * index(-only) scan: collect the exact match set, then count the visible ones.
+ * The caller has predicate-locked the index.
  */
 static int64
 bm25_count_visible(Relation index, FtsQuery q)
 {
-	TidSet		matches,
-				unsure;
+	TidSet		matches;
 	Snapshot	snap = GetActiveSnapshot();
 	Relation	heap;
-	IndexFetchTableData *fetch = NULL;
-	Buffer		vmbuf = InvalidBuffer;
-	int64		count = 0;
-	int			i;
+	int64		count;
+	uint32		gen0;
 
 	/*
 	 * The count pushdown (CustomScan), fts_count() and bm25_count_visible_oid()
@@ -7967,101 +7957,32 @@ bm25_count_visible(Relation index, FtsQuery q)
 	 * pending-free index is counted from the dictionary df alone -- no posting
 	 * decode, no heap probe.  Returns -1 (fall through) on any doubt.
 	 */
+	count = bm25_count_dictdf_fastpath(index, q);
+	if (count >= 0)
 	{
-		int64		fast = bm25_count_dictdf_fastpath(index, q);
-
-		if (fast >= 0)
-		{
-			pgstat_count_index_tuples(index, fast);
-			return fast;
-		}
+		pgstat_count_index_tuples(index, count);
+		return count;
 	}
 
-	bm25_collect_matches_split(index, q, &matches, &unsure);
-	/*
-	 * Decide the undecided candidates against the heap ftsdoc and keep the ones
-	 * that match; after this the count is precise.
-	 */
-	if (unsure.n > 0)
-	{
-		bm25_recheck_exact(index, q, &unsure);
-		if (unsure.n > 0)
-			matches = tidset_or(matches, unsure);
-	}
+	gen0 = bm25_read_meta_generation(index);
+	matches = bm25_collect_exact(index, q);
 	pgstat_count_index_tuples(index, matches.n);
 	if (matches.n == 0)
 		return 0;
 
-	heap = table_open(index->rd_index->indrelid, AccessShareLock);
-
 	/*
-	 * The collected TIDs are now exactly the matches (over-generation already
-	 * rechecked above), so we only need visibility.  Count visible via the VM,
-	 * heap-probing only pages the map does not mark all-visible.
-	 *
-	 * ONE VM LOOKUP PER BLOCK RUN, not per TID.  tidset_sort_uniq() has sorted
-	 * these by (block, offset) and de-duplicated them, and a docid is
-	 * block * MaxHeapTuplesPerPage + offset -- monotonic in (block, offset) -- so
-	 * every match on a given heap page forms a strictly contiguous run.  The
-	 * previous loop asked the VM about the same block once for every matching
-	 * tuple on it; a page holding 32 matches paid 32 identical lookups.
-	 * (PostgreSQL's own visibility map is page-granular, which is what makes this
-	 * safe: the answer cannot differ between two TIDs on one page within a scan.)
-	 *
-	 * The tuple slot is likewise created ONCE for the whole call rather than per
-	 * probed TID; it is only reset between probes.  Both are pure overhead
-	 * removals -- the set of counted tuples is unchanged.
+	 * No index page stays pinned between collecting the TIDs and reading the
+	 * visibility map, so a VACUUM can remove dead rows among them and then mark
+	 * their pages all-visible.  It records its tombstones in the index first,
+	 * which moves the generation: if that happened, take nothing from the map.
+	 * The heap knows which of these TIDs are visible, whatever became of them.
 	 */
-	{
-		BlockNumber lastblk = InvalidBlockNumber;
-		bool		lastvis = false;
-		TupleTableSlot *slot = NULL;
-
-		for (i = 0; i < matches.n; i++)
-		{
-			BlockNumber blk = ItemPointerGetBlockNumber(&matches.tids[i]);
-
-			if (blk != lastblk)
-			{
-				lastvis = VM_ALL_VISIBLE(heap, blk, &vmbuf);
-				lastblk = blk;
-			}
-			if (lastvis)
-			{
-				/* whole page visible: this TID counts, no heap access */
-				count++;
-				continue;
-			}
-			/* page not all-visible: probe the heap for this TID's visibility */
-			if (fetch == NULL)
-			{
-#if PG_VERSION_NUM >= 190000
-				fetch = table_index_fetch_begin(heap, SO_NONE);
-#else
-				fetch = table_index_fetch_begin(heap);
-#endif
-			}
-			if (slot == NULL)
-				slot = table_slot_create(heap, NULL);
-			else
-				ExecClearTuple(slot);
-			{
-				ItemPointerData tid = matches.tids[i];
-				bool		ca = false,
-							ad = false;
-
-				if (table_index_fetch_tuple(fetch, &tid, snap, slot, &ca, &ad))
-					count++;
-			}
-		}
-		if (slot != NULL)
-			ExecDropSingleTupleTableSlot(slot);
-	}
-	if (fetch != NULL)
-		table_index_fetch_end(fetch);
-	if (vmbuf != InvalidBuffer)
-		ReleaseBuffer(vmbuf);
+	heap = table_open(index->rd_index->indrelid, AccessShareLock);
+	count = bm25_count_tids(heap, matches, snap, true);
+	if (bm25_read_meta_generation(index) != gen0)
+		count = bm25_count_tids(heap, matches, snap, false);
 	table_close(heap, AccessShareLock);
+	pfree(matches.tids);
 	return count;
 }
 
@@ -8074,8 +7995,10 @@ int64
 bm25_count_visible_oid(Oid indexoid, FtsQuery q)
 {
 	Relation	index = index_open(indexoid, AccessShareLock);
-	int64		c = bm25_count_visible(index, q);
+	int64		c;
 
+	PredicateLockRelation(index, GetActiveSnapshot());
+	c = bm25_count_visible(index, q);
 	index_close(index, AccessShareLock);
 	return c;
 }
@@ -8158,7 +8081,7 @@ fts_count(PG_FUNCTION_ARGS)
 	Relation	index;
 	int64		c;
 
-	index = index_open(indexoid, AccessShareLock);
+	index = bm25_open_readable(indexoid);
 	c = bm25_count_visible(index, q);
 	index_close(index, AccessShareLock);
 	PG_RETURN_INT64(c);
@@ -8189,7 +8112,7 @@ fts_search(PG_FUNCTION_ARGS)
 			elog(ERROR, "return type must be a row type");
 		funcctx->tuple_desc = BlessTupleDesc(tupdesc);
 
-		index = index_open(indexoid, AccessShareLock);
+		index = bm25_open_readable(indexoid);
 		/* This native top-k bypasses the executor's index-scan machinery; count
 		 * the scan and the returned index entries ourselves. */
 		pgstat_count_index_scan(index);
@@ -8248,11 +8171,8 @@ fts_search(PG_FUNCTION_ARGS)
  * defaults to max(N/1000, 1) -- a small fraction of the corpus, keeping the
  * walk on the low-df tail.
  *
- * MVCC: the returned ctids are index-resident heap pointers (like fts_search);
- * this is an analytic/heuristic result, not a query result, so no per-doc heap
- * visibility check is done -- the caller should join ctid back to the table and
- * filter for visibility if needed.  Per-segment tombstones ARE honored so
- * deleted docs are not reported as anomalies.
+ * MVCC: only documents visible to the caller's snapshot are returned, each with
+ * the ctid of its visible row version, so the ctid joins back to the table.
  */
 
 /* term -> summed-across-segments df; key is the NUL-terminated term text.
@@ -8329,7 +8249,12 @@ fts_anomalous_docs(PG_FUNCTION_ARGS)
 		HASH_SEQ_STATUS seq;
 		AnomDoc    *dslot;
 		int			ndocs_found;
+		int			nfound;
 		int			nout;
+		int			i;
+		Relation	heap;
+		TupleTableSlot *slot;
+		IndexFetchTableData *fetch;
 
 		funcctx = SRF_FIRSTCALL_INIT();
 		oldctx = MemoryContextSwitchTo(funcctx->multi_call_memory_ctx);
@@ -8349,12 +8274,7 @@ fts_anomalous_docs(PG_FUNCTION_ARGS)
 					(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
 					 errmsg("k must be positive")));
 
-		index = index_open(indexoid, AccessShareLock);
-		if (index->rd_rel->relam != get_index_am_oid("fts", true))
-			ereport(ERROR,
-					(errcode(ERRCODE_WRONG_OBJECT_TYPE),
-					 errmsg("\"%s\" is not an fts index",
-							RelationGetRelationName(index))));
+		index = bm25_open_readable(indexoid);
 		bm25_read_meta(index, &meta);
 		N = meta.ndocs;
 
@@ -8548,27 +8468,49 @@ fts_anomalous_docs(PG_FUNCTION_ARGS)
 		}
 
 		bm25_tombstones_free(&tombs);
-		index_close(index, AccessShareLock);
 
 		/* collect the rare-tail doc set and take the top-k by score */
 		ndocs_found = (int) hash_get_num_entries(docht);
 		results = (AnomResult *) palloc(Max(ndocs_found, 1) *	/* alloc-ok: rare-tail result set (low-df anomaly scan) */
 										sizeof(AnomResult));
-		nout = 0;
+		nfound = 0;
 		hash_seq_init(&seq, docht);
 		while ((dslot = (AnomDoc *) hash_seq_search(&seq)) != NULL)
 		{
-			bm25_docid_to_tid(dslot->docid, &results[nout].tid);
-			results[nout].score = dslot->score;
-			results[nout].min_df = (int32) dslot->min_df;
-			results[nout].rarest_term = dslot->rarest_term;
-			results[nout].rarest_len = dslot->rarest_len;
-			nout++;
+			bm25_docid_to_tid(dslot->docid, &results[nfound].tid);
+			results[nfound].score = dslot->score;
+			results[nfound].min_df = (int32) dslot->min_df;
+			results[nfound].rarest_term = dslot->rarest_term;
+			results[nfound].rarest_len = dslot->rarest_len;
+			nfound++;
 		}
 
-		qsort(results, nout, sizeof(AnomResult), cmp_anom_desc);
-		if (nout > k)
-			nout = k;
+		qsort(results, nfound, sizeof(AnomResult), cmp_anom_desc);
+
+		/* keep the first k visible ones, under their visible version's ctid */
+		heap = table_open(index->rd_index->indrelid, AccessShareLock);
+		slot = table_slot_create(heap, NULL);
+#if PG_VERSION_NUM >= 190000
+		fetch = table_index_fetch_begin(heap, SO_NONE);
+#else
+		fetch = table_index_fetch_begin(heap);
+#endif
+		nout = 0;
+		for (i = 0; i < nfound && nout < k; i++)
+		{
+			bool		call_again = false;
+			bool		all_dead = false;
+
+			CHECK_FOR_INTERRUPTS();
+			if (table_index_fetch_tuple(fetch, &results[i].tid, GetActiveSnapshot(),
+										slot, &call_again, &all_dead))
+				results[nout++] = results[i];
+			ExecClearTuple(slot);
+		}
+		table_index_fetch_end(fetch);
+		ExecDropSingleTupleTableSlot(slot);
+		table_close(heap, AccessShareLock);
+		index_close(index, AccessShareLock);
 
 		funcctx->max_calls = nout;
 		funcctx->user_fctx = results;

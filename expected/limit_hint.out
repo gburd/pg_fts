@@ -191,7 +191,7 @@ EXECUTE p10; EXECUTE p10; EXECUTE p10; EXECUTE p10; EXECUTE p10; EXECUTE p10; EX
 
 DEALLOCATE p;
 DEALLOCATE p10;
--- shapes the hook must leave correct (each runs a guard branch in fts_hint_walk)
+-- shapes the hook must leave correct (each runs a guard branch in fts_adjust_plan)
 -- 1. LIMIT with a non-constant OFFSET / LIMIT: no hint, still exact
 SELECT lh_check(10, 5, 'tie') AS const_off_ok;
  const_off_ok 
@@ -317,7 +317,7 @@ EXPLAIN (COSTS OFF) SELECT id FROM lhp WHERE d @@@ to_ftsquery('simple','rare')
 --------------------------------------------------------
  Limit
    ->  Merge Append
-         Sort Key: ((lhp.d <=> '''rare'''::ftsquery))
+         Sort Key: (fts_current_distance())
          ->  Index Scan using lhp1_d_idx on lhp1 lhp_1
                Index Cond: (d @@@ '''rare'''::ftsquery)
                Order By: (d <=> '''rare'''::ftsquery)
