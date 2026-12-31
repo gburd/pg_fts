@@ -40,7 +40,9 @@ an earlier release computed wrongly.  README "Upgrading" lists which.
   its index entry.  Existing indexes are read correctly without a REINDEX.
 - `ORDER BY d <=> q` ranked without corpus statistics in plans that sort: a filter with
   its own index, a second sort key, `DESC`, a join, or the first query of a session.
-  Every such plan now uses the statistics of the index that covers the document.
+  Every plan now uses the statistics of the index that covers the document.
+- An index with segments of both length formats (`doclen_sidecar` switched on later, or
+  built before 1.5.0) could change a document's score when a merge moved it.
 - Ranked prefix, fuzzy, regex and weighted queries, and queries ranked by something
   other than their filter, lost rows that had been HOT-updated.
 - A ranked query with a LIMIT returned too few rows, or none, when more than about
@@ -93,8 +95,9 @@ an earlier release computed wrongly.  README "Upgrading" lists which.
   splits a word at `-`, `.` and `/`, as `to_ftsdoc(text)` does.  On an index built with a
   configuration, pass the configuration or quote the word.
 - A selected `d <=> q` shows the distance the rows are ordered by, and changes as the
-  table does.  EXPLAIN shows it as `fts_distance(..., 'index'::regclass)` or
-  `fts_current_distance()`.
+  table does.  This starts when `ALTER EXTENSION pg_fts UPDATE` has run.
+- A partitioned table ranks with the statistics of all its partitions together, so
+  scores there change.  `fts_search` on one partition still uses that partition's own.
 - Casting a `tsquery` that has a NOT inside a phrase is an error.  It used to give a query
   that never matched.
 - The length of joined documents counts stopwords in every part, so scores move as rows
@@ -124,8 +127,8 @@ another 400,000-row table.
 
 ### Known issues
 
-- A distance computed above a UNION ALL or a partitioned table that is joined or sorted
-  as a whole still has no statistics, and treats every word as equally rare.
+- A distance over a UNION ALL or an inheritance parent has no statistics when the plan
+  sorts, and treats every word as equally rare.
 - A negation does not match documents without any words through the index (ROADMAP I32).
 - A prefix is matched as written: `covid-1*` does not find `covid-19`.
 

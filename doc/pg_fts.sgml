@@ -139,18 +139,15 @@
        distance is computed with the statistics of the <literal>fts</literal>
        index that covers the document expression.  A selected
        <literal>d &lt;=&gt; q</literal> is therefore the value the rows are
-       ordered by.  <command>EXPLAIN VERBOSE</command> shows it as
-       <literal>fts_current_distance()</literal> where the index scan does the
-       ordering, and otherwise as
-       <literal>fts_distance(doc, query, 'index'::regclass)</literal>.  Where
-       no <literal>fts</literal> index covers the expression, inside the body of
-       a function that only receives the document, or above a <literal>UNION
-       ALL</literal> or a partitioned table that is joined or sorted as a whole,
-       the operator has no statistics and returns a neutral score that treats
-       every term as equally rare.  The value changes as the table does, so do
-       not build an index on it or compare stored copies.  The statistics are those of the whole table, also under row-level
-       security, so distances can hint at how common a word is in rows a policy
-       hides.
+       ordered by.  A partitioned table uses the statistics of all its
+       partitions together.  Where no <literal>fts</literal> index covers the
+       expression, inside the body of a function that only receives the
+       document, or over a <literal>UNION ALL</literal> or an inheritance
+       parent, the operator has no statistics and returns a neutral score that
+       treats every term as equally rare.  The value changes as the table does,
+       so do not build an index on it or compare stored copies.  The statistics
+       are those of the whole table, also under row-level security, so distances
+       can hint at how common a word is in rows a policy hides.
       </entry>
      </row>
     </tbody>
