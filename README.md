@@ -60,7 +60,7 @@ PostgreSQL install:
 
 ```sh
 nix build .#default              # build against nixpkgs PostgreSQL 17
-nix flake check                  # build + regression/isolation tests, PG 17 and 18
+nix flake check                  # build + regression/isolation/TAP tests, PG 17, 18 and 19
 nix develop                      # dev shell with the toolchain + pg_config
 nix run .#docs                   # validate doc/pg_fts.sgml
 ```
@@ -90,8 +90,8 @@ CREATE INDEX docs_bm25 ON docs USING fts (to_ftsdoc('english', body));
 SELECT id FROM docs
  WHERE to_ftsdoc('english', body) @@@ to_ftsquery('english', 'quick & fox');
 
--- BM25-ranked top-k (index-only ordering scan).  The @@@ predicate is required
--- to use the index for the ORDER BY d <=> q KNN scan.
+-- BM25-ranked top-k.  The @@@ predicate is required for the index to drive the
+-- ORDER BY.  Any other plan (a sort, a second sort key, a join) ranks the same way.
 SELECT id FROM docs
  WHERE to_ftsdoc('english', body) @@@ to_ftsquery('english', 'quick fox')
  ORDER BY to_ftsdoc('english', body) <=> to_ftsquery('english', 'quick fox')
@@ -113,7 +113,21 @@ SELECT fts_vacuum('docs_bm25');   -- reclaim disk space (compact + truncate)
 -- regex / long-fuzzy acceleration is opt-in (default off):
 --   CREATE INDEX ... USING fts (to_ftsdoc('english', body)) WITH (trigrams = on);
 -- fts_search()/fts_anomalous_docs() emit indexed content and are REVOKEd from
--- PUBLIC; the index owner and superusers keep access (GRANT to widen).
+-- PUBLIC, index owners included: a superuser has to GRANT EXECUTE on them.
+```
+
+Pass the same configuration to `to_ftsquery` as to `to_ftsdoc`.  `to_ftsquery('fox')`
+without one does not stem or drop stopwords, so it misses rows in an `'english'` index.
+
+To search several columns, join one document per column, and wrap each nullable column in
+`coalesce`: a NULL column makes the whole document NULL, and such a row is not indexed.
+
+```sql
+CREATE TABLE messages (id bigint, subject text, sender text, body text);
+CREATE INDEX messages_fts ON messages USING fts ((
+    to_ftsdoc('english', coalesce(subject, ''), 'A') ||
+    to_ftsdoc('english', coalesce(sender, ''),  'B') ||
+    to_ftsdoc('english', coalesce(body, ''),    'C'))) WITH (positions = on);
 ```
 
 See `doc/pg_fts.sgml` for the full reference (rendered to HTML and published to
@@ -138,8 +152,8 @@ ranking needs no heap recheck.
 The extension is developed as a qualified feature series (each stage builds
 clean under --enable-cassert and passes its regression test).  The internal
 series was squashed to a single install script for the first public release
-(0.1.0); the public line has since iterated through 0.2.x to 0.3.2, with
-in-place `ALTER EXTENSION pg_fts UPDATE` upgrade scripts between releases.
+(0.1.0).  Every release from 0.2.0 on upgrades in place with `ALTER EXTENSION pg_fts
+UPDATE` (see Upgrading).
 
 Features
 --------
@@ -170,8 +184,9 @@ Features
     > enable it at CREATE INDEX time.
     >
     > Note also that phrase syntax uses **double** quotes:
-    > `to_ftsquery('english', '"united states"')`. Single quotes produce a
-    > plain conjunction (`('unit' & 'state')`), which matches many more rows.
+    > `to_ftsquery('english', '"united states"')`.  Without them, or with single
+    > quotes, the words are only ANDed (`('unit' & 'state')`), which matches many
+    > more rows.
   * external-content indexing via an expression index on to_ftsdoc(col)
   * incremental maintenance (INSERT appends to a pending list, no REINDEX);
     background/on-demand merge (fts_merge()) and compaction (fts_vacuum())
@@ -230,6 +245,14 @@ For example, `(a w/3 b) w/5 c` puts `c` near either outside edge of the `a`/`b`
 match. `p/N` and `NEAR` retain their historical ordered endpoint semantics.
 AND/NOT directly inside proximity are rejected because they have no span.
 
+A word of the query stands for every term the configuration makes of it, as in
+`to_tsquery`: `pkg-config` requires `pkg-config`, `pkg` and `config`.  An e-mail
+address or a plain URL works unquoted.  Put a file path, or a URL with a port, `?`, `#`
+or `_`, in single quotes, because those characters are query syntax or separators:
+`to_ftsquery('english', $$'/etc/passwd'$$)`.  Words over
+2,047 bytes are not indexed (a NOTICE says so); PostgreSQL's own text search has the
+same limit.
+
 Quoted phrases use exact adjacency, with removed stopwords preserving their
 spacing: `to_ftsquery('english','"breach of contract"')` yields
 `'breach' <2> 'contract'`. Exact `<N>` includes `<0>` for the same position.
@@ -259,7 +282,7 @@ Example
                   fts_index_df('docs_bm25', q)) AS score,
          fts_snippet(body, q) AS excerpt
   FROM docs, fts_index_stats('docs_bm25') s,
-       to_ftsquery('postgres & "query planner" & index*') q
+       to_ftsquery('english', 'postgres & "query planner" & index*') q
   WHERE to_ftsdoc('english', body) @@@ q
   ORDER BY score DESC
   LIMIT 10;
@@ -355,8 +378,6 @@ Known limitations / future work
     the batch shape is natural; the adaptive-k form already bounds work to the
     LIMIT actually requested and starts at a full page so common LIMITs are one
     pass.
-  * Impact-ordered postings, to let ranked scans over a very common term stop
-    earlier than docid-ordered block-max WAND allows.
   * Richer regex trigram tiling (full Navarro (k+1)-tiling / Mihov-Schulz
     automaton, as in pg_tre) beyond the literal-run tiling implemented here.
   * A+C for the trigram index: option C would store the *complement* of a dense
@@ -364,7 +385,9 @@ Known limitations / future work
     flag, keeping every stored set <= half the vocabulary.
 
   Evaluated and deliberately not done: patched-FOR (PFOR) block encoding
-  (measured ~<0.5% index saving, not worth the decode complexity); a chained
+  (measured ~<0.5% index saving, not worth the decode complexity);
+  impact-ordered postings (counts, AND, phrases and prefixes need docid order);
+  a chained
   overflow segment directory (the size-tiered merge keeps the count far below
   the 128 cap, and the cap raises a clear error rather than corrupting).
 
@@ -392,6 +415,11 @@ Query execution
 ---------------
 
   * @@@ boolean/phrase/NEAR/prefix/fuzzy/regex plans as a bitmap scan.
+  * `d <=> q` is the BM25 distance under the statistics of the fts index that covers
+    `d`, whatever plan computes it, so a selected `d <=> q` is the value the rows are
+    ordered by.  EXPLAIN shows it as `fts_distance(doc, query, 'index'::regclass)`.
+    If no fts index covers the expression, or inside a function that only receives
+    the document, it is a neutral score that treats every term as equally rare.
   * ORDER BY d <=> q LIMIT k plans as an index scan (no Sort) driven by
     document-at-a-time block-max WAND (short queries) or MaxScore (>= 4 terms),
     with lazy per-column posting decode so pruned blocks never decode tf/doclen.
@@ -464,7 +492,7 @@ Query execution
 Vendored dependencies
 ---------------------
 
-  * sparsemap 5.8.5 (vendor/), a compressed-bitmap library used for the trigram
+  * sparsemap 5.10.0 (vendor/), a compressed-bitmap library used for the trigram
     posting sets and per-segment livedocs tombstones.  All its
     public symbols are namespaced to __pg_bm25_* (via SPARSEMAP_PREFIX in
     vendor/sm.c and the pg_fts_sm.h wrapper), so a second copy loaded by another
@@ -500,6 +528,26 @@ AccessExclusiveLock), so a REINDEX is no longer the only way to reclaim them.  A
 index with segments merged by 1.5.0-1.5.2 that was never reindexed (1.5.3 asked for
 it) now ranks them without reading past a block, but their length normalisation is
 still approximate: REINDEX them (CHANGELOG 1.16.0).
+
+1.18.8 does not change the on-disk format.  It fixes how some documents are analyzed,
+and values an earlier release computed stay as they are until recomputed:
+
+  * An index over three or more joined documents (`to_ftsdoc(...) || to_ftsdoc(...) ||
+    ...`) built `WITH (positions = on)`: phrase, `<N>`, `w/N`, `p/N` and NEAR queries can
+    miss or add rows that have a stopword in any field but the last.  Without positions
+    these queries are correct at once.
+  * An index over two or more joined documents: new rows count stopwords in their length
+    and old rows do not, which shifts scores.
+  * An index over one-argument `to_ftsdoc(text)` with words over 2,047 bytes: a query
+    for such a word, or a prefix of it, still finds the old rows.
+  * A stored `ftsdoc` column keeps its values.  Recompute it to gain the fixes.
+
+`REINDEX INDEX CONCURRENTLY` settles all but the last.  Trigram indexes need nothing.
+
+Queries changed too.  Without a configuration, `to_ftsquery(text)` and `'...'::ftsquery`
+now split a word at `-`, `.` and `/` as `to_ftsdoc(text)` does.  If you search a
+configured index that way, `python3.14` or `example.com` no longer matches: pass the
+configuration, or put the word in single quotes.
 
 1.18.0 needs nothing after the upgrade (no SQL or on-disk change).  It vendors
 sparsemap 5.9.0 and supports PostgreSQL 19.0; an assert-enabled server no longer
