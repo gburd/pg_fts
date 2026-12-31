@@ -116,6 +116,7 @@ static int bm25_topk_candidates_range(Relation index, FtsQuery q, int wantk,
 
 typedef struct BM25ScanOpaqueData
 {
+	MemoryContext cxt;			/* what the scan allocates; emptied by a rescan */
 	FtsQuery	query;			/* the WHERE query the scan evaluates (bm25_rescan) */
 	bool		queryValid;
 	bool		keysRecheck;	/* more than one WHERE key, or an ORDER BY query
@@ -198,6 +199,7 @@ tid_key_cmp(const ItemPointerData *a, const ItemPointerData *b)
 #define ST_ELEMENT_TYPE ItemPointerData
 #define ST_COMPARE(a, b) tid_key_cmp(a, b)
 #define ST_SCOPE static
+#define ST_CHECK_FOR_INTERRUPTS
 #define ST_DEFINE
 #include "lib/sort_template.h"
 
@@ -559,6 +561,8 @@ bm25_filter_tombstoned_seg(BM25Tombstones *t, uint32 segidx, TidSet *s)
 		{
 			int			bn = Min((int) lengthof(stackids), s->n - off);
 			int			b;
+
+			CHECK_FOR_INTERRUPTS();
 
 			for (b = 0; b < bn; b++)
 				stackids[b] = bm25_tid_to_docid(&s->tids[off + b]);
@@ -1927,6 +1931,8 @@ bm25_beginscan(Relation r, int nkeys, int norderbys)
 	IndexScanDesc scan = RelationGetIndexScan(r, nkeys, norderbys);
 	BM25ScanOpaque so = (BM25ScanOpaque) palloc0(sizeof(BM25ScanOpaqueData));
 
+	so->cxt = AllocSetContextCreate(CurrentMemoryContext, "pg_fts scan",
+									ALLOCSET_DEFAULT_SIZES);
 	so->query = NULL;
 	so->queryValid = false;
 	so->keysRecheck = false;
@@ -1974,6 +1980,7 @@ bm25_rescan(IndexScanDesc scan, ScanKey scankey, int nscankeys,
 	int			i;
 	bool		nullkey = false;
 	FtsQuery	where = NULL;
+	MemoryContext old;
 
 	if (scankey && scan->numberOfKeys > 0)
 		memmove(scan->keyData, scankey,
@@ -1982,6 +1989,8 @@ bm25_rescan(IndexScanDesc scan, ScanKey scankey, int nscankeys,
 		memmove(scan->orderByData, orderbys,
 				scan->numberOfOrderBys * sizeof(ScanKeyData));
 
+	MemoryContextReset(so->cxt);
+	so->plainItup = NULL;
 	so->orderInit = false;
 	so->ordered = NULL;
 	so->nordered = 0;
@@ -2037,6 +2046,7 @@ bm25_rescan(IndexScanDesc scan, ScanKey scankey, int nscankeys,
 			nullkey = true;
 	if (nullkey)
 		return;
+	old = MemoryContextSwitchTo(so->cxt);	/* for the detoasted keys */
 	if (scan->numberOfKeys >= 1)
 		where = DatumGetFtsQuery(scan->keyData[0].sk_argument);
 	if (scan->numberOfKeys > 1)
@@ -2059,6 +2069,7 @@ bm25_rescan(IndexScanDesc scan, ScanKey scankey, int nscankeys,
 		if (so->orderNull || so->orderQuery != NULL)
 			so->keysRecheck = true;
 	}
+	MemoryContextSwitchTo(old);
 	so->queryValid = (so->query != NULL);
 }
 
@@ -2360,8 +2371,8 @@ bm25_next_batch(Relation index, BM25ScanOpaque so)
  * (descending relevance), setting xs_orderbyvals so the executor can honor the
  * ORDER BY without a sort.  Only forward scans are supported.
  */
-bool
-bm25_gettuple(IndexScanDesc scan, ScanDirection dir)
+static bool
+bm25_gettuple_internal(IndexScanDesc scan, ScanDirection dir)
 {
 	BM25ScanOpaque so = (BM25ScanOpaque) scan->opaque;
 
@@ -2500,6 +2511,16 @@ bm25_gettuple(IndexScanDesc scan, ScanDirection dir)
 	}
 	so->ordpos++;
 	return true;
+}
+
+bool
+bm25_gettuple(IndexScanDesc scan, ScanDirection dir)
+{
+	MemoryContext old = MemoryContextSwitchTo(((BM25ScanOpaque) scan->opaque)->cxt);
+	bool		found = bm25_gettuple_internal(scan, dir);
+
+	MemoryContextSwitchTo(old);
+	return found;
 }
 
 /*
@@ -3819,6 +3840,8 @@ bm25_getbitmap(IndexScanDesc scan, TIDBitmap *tbm)
 	BM25ScanOpaque so = (BM25ScanOpaque) scan->opaque;
 	TidSet		exact,
 				unsure;
+	MemoryContext work,
+				old;
 
 	if (!so->queryValid || so->query == NULL)
 		return 0;
@@ -3827,11 +3850,15 @@ bm25_getbitmap(IndexScanDesc scan, TIDBitmap *tbm)
 	pgstat_count_index_scan(scan->indexRelation);
 	/* only the rows the index could not decide carry the recheck flag; every
 	 * row does when the executor must re-apply more than one key */
+	work = AllocSetContextCreate(so->cxt, "pg_fts bitmap", ALLOCSET_DEFAULT_SIZES);
+	old = MemoryContextSwitchTo(work);
 	bm25_collect_matches_split(scan->indexRelation, so->query, &exact, &unsure);
+	MemoryContextSwitchTo(old);
 	if (exact.n > 0)
 		tbm_add_tuples(tbm, exact.tids, exact.n, so->keysRecheck);
 	if (unsure.n > 0)
 		tbm_add_tuples(tbm, unsure.tids, unsure.n, true);
+	MemoryContextDelete(work);
 	return (int64) exact.n + unsure.n;
 }
 
@@ -3934,7 +3961,7 @@ bm25_recheck_exact(Relation index, FtsQuery query, TidSet *set)
 void
 bm25_endscan(IndexScanDesc scan)
 {
-	/* memory is freed with the scan's context */
+	MemoryContextDelete(((BM25ScanOpaque) scan->opaque)->cxt);
 }
 
 /* ----- index-maintained corpus statistics (stage 5) ----- */
