@@ -59,8 +59,9 @@ an earlier release computed wrongly.  README "Upgrading" lists which.
 - With `trigrams = on`, a regex with an alternation, an optional group or an escape
   missed matches, and so did text late in a word over 66 bytes.
 - A query word stands for every term the configuration makes of it, so a phrase around
-  `pkg-config` matches.  `_` joins a word, an unquoted e-mail address matches itself,
-  and `error:dead` is no longer read as a weight.
+  `pkg-config` matches, and `p/N`, `w/N` and NEAR reach across such a word.  `_` joins a
+  word, so `-pg_class` and `-pg_cl*` exclude only documents that have both parts.  An
+  unquoted e-mail address matches itself, and `error:dead` is no longer read as a weight.
 - Index counts, `fts_search` and `fts_index_df` now take predicate locks, so
   SERIALIZABLE catches write skew through them.
 - `ftsdoc` values keep their length and positions through `||`, COPY and dump.
@@ -138,6 +139,10 @@ another 400,000-row table.
   the plan sorts.
 - A negation does not match documents without any words through the index (ROADMAP I32).
 - A prefix is matched as written: `covid-1*` does not find `covid-19`.
+- `-std::vector`, `-10:30` and `-k1=v1` negate only the first part.  Quote such a word:
+  `-'10:30'`.
+- `pkg-config <2> pkg-config` does not match three in a row, because the index stores
+  `pkg-config` as three positions.
 
 ### Retracted
 
