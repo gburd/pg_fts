@@ -8735,6 +8735,54 @@ bm25_reanchor_corpus(Relation index)
 	UnlockReleaseBuffer(mb);
 }
 
+/*
+ * Rewrite the segments of which at least half the documents are dead.
+ *
+ * Tombstoned documents leave the index only when a merge reads their segment,
+ * and the tiered merge leaves a segment alone until its level fills.  An index
+ * that is one segment, which is what a build makes, therefore kept every deleted
+ * document through any number of VACUUMs.  Waiting for half bounds the cost:
+ * each rewrite copies no more documents than it removes.
+ *
+ * This is an ordinary merge, safe beside scans and inserts for the same reasons:
+ * the caller holds the maintenance lock, the inputs are freed only once the
+ * output is published, and the horizon gate keeps scans that still read them
+ * safe.  The space comes back in a later VACUUM, when that horizon has passed.
+ */
+static void
+bm25_expunge_mostly_dead(Relation index)
+{
+	BM25MetaPageData meta;
+	uint32		sel[BM25_MAX_SEGMENTS];
+	uint32		nsel = 0;
+	uint32		i;
+	BM25AllocCtx prev_alloc;
+	Buffer		mb = bm25_readbuf(index, BM25_METAPAGE_BLKNO);
+
+	bm25_assert_merge_serialized(index);
+	LockBuffer(mb, BUFFER_LOCK_SHARE);
+	bm25_meta_from_page(BufferGetPage(mb), &meta);
+	UnlockReleaseBuffer(mb);
+	for (i = 0; i < meta.nsegments; i++)
+		if (meta.segs[i].dictstart != InvalidBlockNumber &&
+			meta.segs[i].ndeleted > 0 &&
+			meta.segs[i].ndeleted >= meta.segs[i].ndocs / 2)
+			sel[nsel++] = i;
+	if (nsel == 0)
+		return;
+
+	prev_alloc = bm25_alloc_scope_enter(index, BM25_ALLOC_SNAPSHOT);
+	PG_TRY();
+	{
+		(void) bm25_merge_selected(index, sel, nsel);
+	}
+	PG_FINALLY();
+	{
+		bm25_alloc_scope_exit(prev_alloc);
+	}
+	PG_END_TRY();
+}
+
 static IndexBulkDeleteResult *
 bm25_vacuumcleanup(IndexVacuumInfo *info, IndexBulkDeleteResult *stats)
 {
@@ -8753,6 +8801,10 @@ bm25_vacuumcleanup(IndexVacuumInfo *info, IndexBulkDeleteResult *stats)
 		{
 			(void) bm25_flush_pending(info->index);
 			bm25_merge_segments(info->index);
+			/* not in a parallel VACUUM, which cannot truncate (bm25_truncate_lock):
+			 * the rewrite would only grow the file */
+			if (!IsInParallelMode())
+				bm25_expunge_mostly_dead(info->index);
 
 			/*
 			 * If the relation carries substantial dead space (physical size well
