@@ -25,16 +25,18 @@ CREATE FUNCTION pg_temp.ok(idx regclass) RETURNS boolean LANGUAGE sql AS $$
   SELECT s.ndocs = t.n AND abs(s.avgdl::numeric - t.avgdl) <= 0.001 * t.avgdl
     FROM fts_index_stats(idx) s, pg_temp.truth() t $$;
 
--- the report's shape: even ids 10 words, odd ids 100 words, delete the odd
+-- the report's shape: even ids 10 words, odd ids 100 words, delete the odd.
+-- One more even id than odd (0 to 4000): with half its documents dead, VACUUM
+-- rewrites the segment, and the tombstones checked below would be gone.
 INSERT INTO cs_t SELECT g, (SELECT string_agg('w' || ((g * 7 + s) % 500), ' ')
     FROM generate_series(1, CASE WHEN g % 2 = 0 THEN 10 ELSE 100 END) s)
-  FROM generate_series(1, 4000) g;
+  FROM generate_series(0, 4000) g;
 CREATE INDEX cs_on ON cs_t USING fts (to_ftsdoc('simple', body)) WITH (doclen_sidecar = on);
 CREATE INDEX cs_off ON cs_t USING fts (to_ftsdoc('simple', body)) WITH (doclen_sidecar = off);
 SELECT pg_temp.stats('cs_on') AS built_on, pg_temp.stats('cs_off') AS built_off;
 DELETE FROM cs_t WHERE id % 2 = 1;
 VACUUM cs_t;
--- 1.16.0: ndocs 2000 avgdl 110.000 for both
+-- 1.16.0 kept the deleted rows' lengths: avgdl 110 for both
 SELECT pg_temp.stats('cs_on') AS vacuumed_on, pg_temp.stats('cs_off') AS vacuumed_off,
        pg_temp.ok('cs_on') AND pg_temp.ok('cs_off') AS agree;
 SELECT segment, ndocs, ndeleted, doclen_sidecar, tombstone_bytes > 0 AS has_tombstones
