@@ -261,6 +261,10 @@ characters are query syntax or separators:
 2,047 bytes are not indexed (a NOTICE says so); PostgreSQL's own text search has the
 same limit.
 
+A NOT covers everything up to the next white space or query syntax, so `-10:30` and
+`-std::vector` exclude only the documents that have both parts.  A weight ends the word:
+`-foo:A` negates `foo` in zone A.
+
 Quoted phrases use exact adjacency, with removed stopwords preserving their
 spacing: `to_ftsquery('english','"breach of contract"')` yields
 `'breach' <2> 'contract'`. Exact `<N>` includes `<0>` for the same position.

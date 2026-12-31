@@ -123,6 +123,12 @@
       <literal>#</literal>, <literal>%</literal> or <literal>+</literal>.  Those
       characters are query syntax or separators.
      </para>
+     <para>
+      A NOT covers everything up to the next white space or query syntax, so
+      <literal>-10:30</literal> and <literal>-std::vector</literal> exclude only
+      the documents that have both parts.  A weight ends the word:
+      <literal>-foo:A</literal> negates <literal>foo</literal> in zone A.
+     </para>
     </listitem>
    </varlistentry>
   </variablelist>

@@ -42,6 +42,7 @@
 #include "libpq/pqformat.h"
 #include "mb/pg_wchar.h"
 #include "miscadmin.h"
+#include "parser/scansup.h"
 #include "tsearch/ts_type.h"
 #include "utils/builtins.h"
 
@@ -79,6 +80,8 @@ typedef struct Token
 	TokKind		kind;
 	char	   *term;			/* term text for TOK_TERM (see lex_text) */
 	int			termlen;
+	int			start;			/* where a bare word is in the query text */
+	int			end;
 	bool		prefix;			/* TOK_TERM followed by '*' */
 	int			fuzzy_k;		/* TOK_TERM followed by ~k (0 = not fuzzy) */
 	bool		regex;			/* TOK_TERM holds a regex (from /.../ ) */
@@ -297,6 +300,30 @@ address_len(ParseState *st)
 	return found ? p - st->pos : 0;
 }
 
+/*
+ * Does a word follow at st->pos after bytes that the lexer only skips, with no white
+ * space or query syntax between?
+ */
+static bool
+word_follows(ParseState *st)
+{
+	int			p;
+
+	for (p = st->pos; p < st->len; p++)
+	{
+		unsigned char c = (unsigned char) st->buf[p];
+
+		if (is_token_byte(c))
+			return p > st->pos;
+		if (scanner_isspace(c) || strchr("&|!-(),\"</", c) != NULL)
+			return false;
+		/* anywhere but after a word byte a ' can open a quoted literal */
+		if (c == '\'' && !is_token_byte((unsigned char) st->buf[p - 1]))
+			return false;
+	}
+	return false;
+}
+
 /* Suffixes are valid on both bare terms and quoted output terms. */
 static void
 lex_term_suffix(ParseState *st, Token *tok)
@@ -397,7 +424,7 @@ lex_term_suffix(ParseState *st, Token *tok)
 static Token
 lex_raw(ParseState *st)
 {
-	Token		tok = {TOK_EOF, NULL, 0, false, 0, false};
+	Token		tok = {.kind = TOK_EOF};
 	int			start;
 	int			flen;
 	char	   *folded;
@@ -577,16 +604,16 @@ lex_raw(ParseState *st)
 	 * 'pkg-config', 'foo/bar' and 'python3.14' whole, while a trailing or leading
 	 * separator still terminates the term.
 	 */
-	start = st->pos;
+	start = tok.start = st->pos;
 	if (OidIsValid(st->cfgId) && (flen = address_len(st)) > 0)
 	{
-		st->pos += flen;
+		st->pos = tok.end = start + flen;
 		tok.kind = TOK_TERM;
 		tok.term = lex_text(st, st->buf + start, flen, &tok.termlen);
 		lex_term_suffix(st, &tok);
 		return tok;
 	}
-	st->pos = word_end(st);
+	st->pos = tok.end = word_end(st);
 	flen = st->pos - start;
 
 	/* fold for the keyword checks; the folded length may differ from the raw run
@@ -853,6 +880,40 @@ parse_primary(ParseState *st)
 	}
 }
 
+/*
+ * Let the word after a NOT run on to the next white space or query syntax.  In
+ * -10:30 the lexer sees two words, and the NOT must cover both.  expand_words()
+ * gets the text whole, as the document analyzer did, since that can store it in
+ * other pieces: c++11 as 'c' and '+11', x.com:80 as one term.
+ */
+static void
+extend_negated_word(ParseState *st)
+{
+	Token		word = peek(st);
+	int			start = word.start;
+	bool		extended = false;
+
+	while (word.kind == TOK_TERM && !word.quoted && !word.regex && !word.prefix &&
+		   word.fuzzy_k == 0 && word.weightmask == 0 && word_follows(st))
+	{
+		int			pos = st->pos;
+		Token		next = lex_raw(st);
+
+		if (next.kind != TOK_TERM)
+		{
+			st->pos = pos;		/* a keyword is an operator here too */
+			break;
+		}
+		word = next;
+		extended = true;
+	}
+	if (extended)
+	{
+		word.term = lex_text(st, st->buf + start, word.end - start, &word.termlen);
+		st->peeked = word;
+	}
+}
+
 /* unary := NOT unary | primary */
 static void
 parse_unary(ParseState *st)
@@ -863,6 +924,7 @@ parse_unary(ParseState *st)
 	if (tok.kind == TOK_NOT)
 	{
 		(void) next_token(st);
+		extend_negated_word(st);
 		parse_unary(st);
 		emit(st, FTS_QI_OPR, FTS_OP_NOT, NULL, 0, 0);
 	}
@@ -1331,8 +1393,9 @@ word_lexemes(Oid cfgId, const char *s, int len, bool address)
 
 /*
  * The terms of a prefix or fuzzy word.  Its end is compared with the stored terms
- * as written, but for case.  Whatever stands before the last '_' or '@' is a word
- * of its own to the document analyzer.  A URL is stored without its scheme.
+ * as written, but for case.  Whatever stands before the last '_' or '@', or another
+ * separator in a negated word, is a word of its own to the document analyzer.  A URL
+ * is stored without its scheme.
  */
 static FtsLexemes
 pattern_lexemes(Oid cfgId, const ParsedItem *it)
@@ -1342,20 +1405,25 @@ pattern_lexemes(Oid cfgId, const ParsedItem *it)
 	FtsLexemes	last = {&one, 1, 1};
 	int			head = 0;
 	int			tail = 0;
+	int			before = 0;		/* end of what precedes an address */
 	int			i;
 
 	for (i = 0; i < it->termlen && !it->quoted; i++)
 	{
-		if (it->term[i] == '_' || it->term[i] == '@')
+		unsigned char c = (unsigned char) it->term[i];
+
+		if (i + 3 <= it->termlen && memcmp(it->term + i, "://", 3) == 0)
+		{
+			head = before;
+			tail = i + 3;
+			break;
+		}
+		if (!is_token_byte(c) && !is_term_infix_byte(c))
 		{
 			head = i;
 			tail = i + 1;
-		}
-		else if (i + 3 <= it->termlen && memcmp(it->term + i, "://", 3) == 0)
-		{
-			head = 0;
-			tail = i + 3;
-			break;
+			if (c != '_' && c != '@')
+				before = i;
 		}
 	}
 	if (head > 0)
