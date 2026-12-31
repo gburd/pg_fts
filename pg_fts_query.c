@@ -977,7 +977,7 @@ parse_or(ParseState *st)
  *
  * Exact phrase distances accumulate across removed stopwords, so
  * (X <-> empty) <-> Y becomes X <2> Y.  As in PostgreSQL, a retained Boolean
- * operator is a boundary for these adjustments; legacy p/N remains unchanged.
+ * operator is a boundary for these adjustments, and so are p/N and w/N.
  *
  * A query that reduces entirely to empty yields a 0-item ftsquery, which
  * matches nothing -- consistent with to_tsquery('english','the') = '' @@ ... .
@@ -994,7 +994,15 @@ typedef struct Expansion
 	FtsLexemes	parts;
 } Expansion;
 
-/* An operand of the rewritten query: a run of its postfix items. */
+/*
+ * An operand of the rewritten query: a run of its postfix items.
+ *
+ * A word of several terms must reach as far as a word of one term would, so the
+ * extra positions it takes are added to the distance of a p/N or w/N around it.
+ * The arms of an OR can need different amounts, and the largest serves them all:
+ * writing the operator once per arm would repeat its other operand, which BM25
+ * would count again.
+ */
 typedef struct Operand
 {
 	bool		empty;			/* elided, has no items */
@@ -1003,8 +1011,12 @@ typedef struct Operand
 								 * anything else: -1 */
 	uint64		leftgap;		/* stopword positions removed before it */
 	uint64		rightgap;		/* and after it */
-	uint32		width;			/* positions a word takes beyond its first */
+	uint64		leftextra;		/* those of leftgap that are inside a word */
+	uint64		rightextra;		/* and those of rightgap */
+	uint64		width;			/* extra positions words take between its ends */
 } Operand;
+
+static const ParsedItem or_operator = {.type = FTS_QI_OPR, .op = FTS_OP_OR};
 
 /* Append the terms of a word, which share src's modifiers. */
 static void
@@ -1046,9 +1058,9 @@ emit_lexemes(ParseState *out, const ParsedItem *src, const FtsLexemes *lx, Opera
 			emit_dist(out, FTS_QI_OPR, all, NULL, 0, 0, src->spans ? pos - lastpos : 0);
 		lastpos = pos;
 	}
-	o->leftgap = lx->lex[0].pos - 1;
-	o->rightgap = lx->npos - lastpos;
-	o->width = Max(o->width, lastpos - lx->lex[0].pos);
+	o->leftgap = o->leftextra = lx->lex[0].pos - 1;
+	o->rightgap = o->rightextra = lx->npos - lastpos;
+	o->width = lastpos - lx->lex[0].pos;
 }
 
 /*
@@ -1078,71 +1090,45 @@ lexemes_cover(const FtsLexemes *parts, const FtsLexemes *whole, bool positions)
 	return true;
 }
 
-/* Append what a word expands to. */
-static void
-emit_expansion(ParseState *out, const ParsedItem *src, const Expansion *e, Operand *o)
-{
-	bool		parts = e->parts.n > 0 &&
-		!lexemes_cover(&e->parts, &e->whole, src->spans);
-
-	if (parts)
-		emit_lexemes(out, src, &e->parts, o);
-	if (e->whole.n > 0)
-		emit_lexemes(out, src, &e->whole, o);
-	if (parts && e->whole.n > 0)
-	{
-		/* an address also matches a document that has its parts as words */
-		emit(out, FTS_QI_OPR, FTS_OP_OR, NULL, 0, 0);
-		o->first = -1;
-		o->leftgap = o->rightgap = 0;
-	}
-	if (out->nitems == o->start)
-	{
-		o->empty = true;
-		o->leftgap = o->rightgap = Max(e->whole.npos, 1) - 1;
-	}
-}
-
-/* Join operands a and b, the last two in out, with a binary operator. */
+/*
+ * Join a and b, the last two runs in out, with a binary operator.  Neither is
+ * empty.
+ *
+ * Where one distance has to serve two needs, p/N and w/N use the larger, so that no
+ * match is lost: for a w/N, whose operands come in either order, and for the arms
+ * of an OR.  An exact step has no larger distance to use.  Next to an OR it counts
+ * only the stopwords that every arm has at that end, and can miss a match.
+ */
 static void
 join_operands(ParseState *out, const ParsedItem *op, Operand *a, const Operand *b)
 {
-	bool		exact = (op->op == FTS_OP_EXACT);
-	uint64		distance;
+	uint64		between = a->rightextra + b->leftextra;
+	uint64		distance = op->distance;
 
-	if (a->empty && b->empty)
+	if (op->op == FTS_OP_PHRASE)
 	{
-		a->leftgap = exact ? a->leftgap + op->distance + b->leftgap :
-			Max(a->leftgap, b->leftgap);
-		a->rightgap = a->leftgap;
-		return;
+		/* p/N counts from the end of a to the end of b */
+		distance += between + b->width;
+		a->leftgap = a->leftextra;
+		a->rightgap = a->rightextra = b->rightextra;
 	}
-	if (a->empty)
+	else if (op->op != FTS_OP_EXACT)
 	{
-		uint64		before = exact ? a->leftgap + op->distance : 0;
-
-		*a = *b;
-		a->leftgap += before;
-		return;
+		between = Max(between, b->rightextra + a->leftextra);
+		if (op->op == FTS_OP_WITHIN)
+			distance += between;
+		a->leftgap = Min(a->leftextra, b->leftextra);
+		a->rightgap = Min(a->rightextra, b->rightextra);
+		a->leftextra = Max(a->leftextra, b->leftextra);
+		a->rightextra = Max(a->rightextra, b->rightextra);
 	}
-	if (b->empty)
+	if (op->op != FTS_OP_EXACT)
 	{
-		if (exact)
-			a->rightgap += op->distance + b->rightgap;
-		return;
-	}
-
-	if (!exact)
-	{
-		/* p/N counts to the end of its right side, which must not make a word
-		 * of several terms harder to reach */
-		distance = op->distance;
-		if (op->op == FTS_OP_PHRASE)
-			distance = Min(distance + b->width, FTS_MAX_PROX_DISTANCE);
-		emit_dist(out, FTS_QI_OPR, op->op, NULL, 0, 0, (uint32) distance);
-		a->width = op->op == FTS_OP_OR ? Max(a->width, b->width) : 0;
+		emit_dist(out, FTS_QI_OPR, op->op, NULL, 0, 0,
+				  (uint32) Min(distance, FTS_MAX_PROX_DISTANCE));
+		a->width = op->op == FTS_OP_OR ? Max(a->width, b->width) :
+			a->width + between + b->width;
 		a->first = -1;
-		a->leftgap = a->rightgap = 0;
 		return;
 	}
 	distance = op->distance + a->rightgap + b->leftgap;
@@ -1165,10 +1151,69 @@ join_operands(ParseState *out, const ParsedItem *op, Operand *a, const Operand *
 				(out->nitems - 1 - b->first) * sizeof(ParsedItem));
 		out->items[b->first] = last;
 	}
-	a->width = 0;
 	if (a->first < 0)
 		a->first = b->start;
+	a->width += between + b->width;
 	a->rightgap = b->rightgap;
+	a->rightextra = b->rightextra;
+}
+
+/* Append what a word expands to. */
+static void
+emit_expansion(ParseState *out, const ParsedItem *src, const Expansion *e, Operand *o)
+{
+	bool		parts = e->parts.n > 0 &&
+		!lexemes_cover(&e->parts, &e->whole, src->spans);
+
+	if (parts)
+		emit_lexemes(out, src, &e->parts, o);
+	if (parts && e->whole.n > 0)
+	{
+		/* an address also matches a document that has its parts as words */
+		Operand		whole = {.start = out->nitems, .first = -1};
+
+		emit_lexemes(out, src, &e->whole, &whole);
+		join_operands(out, &or_operator, o, &whole);
+	}
+	else if (e->whole.n > 0)
+		emit_lexemes(out, src, &e->whole, o);
+	if (out->nitems == o->start)
+	{
+		o->empty = true;
+		o->leftgap = o->rightgap = Max(e->whole.npos, 1) - 1;
+		o->leftextra = o->rightextra = o->leftgap;
+	}
+}
+
+/* Join operands a and b, of which one or both are elided. */
+static void
+join_elided(const ParsedItem *op, Operand *a, const Operand *b)
+{
+	bool		exact = (op->op == FTS_OP_EXACT);
+
+	if (a->empty && b->empty)
+	{
+		a->leftgap = exact ? a->leftgap + op->distance + b->leftgap :
+			Max(a->leftgap, b->leftgap);
+		a->leftextra = exact ? a->leftextra + b->leftextra :
+			Max(a->leftextra, b->leftextra);
+		a->rightgap = a->leftgap;
+		a->rightextra = a->leftextra;
+	}
+	else if (a->empty)
+	{
+		uint64		gap = exact ? a->leftgap + op->distance : 0;
+		uint64		extra = exact ? a->leftextra : 0;
+
+		*a = *b;
+		a->leftgap += gap;
+		a->leftextra += extra;
+	}
+	else if (exact)
+	{
+		a->rightgap += op->distance + b->rightgap;
+		a->rightextra += b->rightextra;
+	}
 }
 
 /* Rewrite the parsed query with every word replaced by its terms. */
@@ -1206,8 +1251,13 @@ rewrite_query(ParseState *st, const Expansion *exp)
 		}
 		else
 		{
-			top--;
-			join_operands(&out, it, &stack[top - 1], &stack[top]);
+			Operand    *b = &stack[--top];
+			Operand    *a = b - 1;
+
+			if (a->empty || b->empty)
+				join_elided(it, a, b);
+			else
+				join_operands(&out, it, a, b);
 		}
 	}
 	pfree(stack);

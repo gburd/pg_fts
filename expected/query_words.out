@@ -114,6 +114,38 @@ SELECT q, to_ftsquery('english', q) AS parsed, to_ftsdoc('english', d) @@@ to_ft
  pg_cl*                    | ('pg' & 'cl'*)                                                  | t
 (9 rows)
 
+-- ... in every position: such a word reaches as far as a word of one term (alpha, beta
+-- and gamma are single terms).  The arms of an OR all get the reach of the widest one, so
+-- the last three, which have an OR or an address, can differ from the one-term answer
+SELECT q, to_ftsdoc('english', d) @@@ to_ftsquery('english', q) AS matches,
+       to_ftsdoc('english', regexp_replace(d, w, 'zeta', 'g')) @@@ to_ftsquery('english', regexp_replace(q, w, 'zeta', 'g')) AS as_one_term
+  FROM (VALUES ('NEAR(alpha beta pkg-config, 2)', 'alpha beta pkg-config'), ('NEAR(alpha pkg-config beta, 2)', 'alpha pkg-config beta'),
+  ('alpha p/2 "beta pkg-config"', 'alpha beta pkg-config'), ('alpha p/1 "beta pkg-config"', 'alpha beta pkg-config'),
+  ('sign-up p/1 beta', 'sign-up beta'), ('sign-up w/1 beta', 'sign-up beta'), ('(alpha p/1 sign-up) <-> beta', 'alpha sign-up beta'),
+  ('alpha p/1 (pkg-config | gamma)', 'alpha pkg-config'), ('alpha p/1 (pkg-config | gamma)', 'alpha x y gamma'),
+  ('alpha p/1 joe@example.com', 'alpha x joe@example.com')) v(q, d),
+  (VALUES ('pkg-config|sign-up|joe@example.com')) r(w);
+               q                | matches | as_one_term 
+--------------------------------+---------+-------------
+ NEAR(alpha beta pkg-config, 2) | t       | t
+ NEAR(alpha pkg-config beta, 2) | t       | t
+ alpha p/2 "beta pkg-config"    | t       | t
+ alpha p/1 "beta pkg-config"    | f       | f
+ sign-up p/1 beta               | t       | t
+ sign-up w/1 beta               | t       | t
+ (alpha p/1 sign-up) <-> beta   | t       | t
+ alpha p/1 (pkg-config | gamma) | t       | t
+ alpha p/1 (pkg-config | gamma) | t       | f
+ alpha p/1 joe@example.com      | t       | f
+(10 rows)
+
+-- no operand is written twice, because BM25 would count it twice
+SELECT to_ftsquery('english', 'alpha p/1 (pkg-config | gamma)') AS once;
+                               once                                
+-------------------------------------------------------------------
+ ('alpha' p/3 ((('pkg-config' <-> 'pkg') <-> 'config') | 'gamma'))
+(1 row)
+
 -- the parts of a prefix or fuzzy word stay together too, and any run of '_' joins
 SELECT q, to_ftsquery('english', q) AS parsed, to_ftsdoc('english', d, 'A') @@@ to_ftsquery('english', q) AS matches FROM (VALUES
   ('pg_class:A*', 'pg_class'), ('pg_class:*A', 'pg_class'), ('vacuum -pg_cl*', 'vacuum speed'), ('vacuum -pg_cl*', 'vacuum pg_class'),
