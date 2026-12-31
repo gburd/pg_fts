@@ -570,6 +570,9 @@ static void bm25_add_segment_with_room(Relation index, const BM25SegMeta *seg,
 static void bm25_free_page(Relation index, BlockNumber blk);
 static bool bm25_page_recyclable(Relation index, Page page);
 static bool bm25_page_is_free(Page page);
+static BlockNumber bm25_truncate_free_tail(Relation index);
+static void bm25_free_chain(Relation index, BlockNumber blk);
+static void bm25_free_segment(Relation index, const BM25SegMeta *seg);
 
 /*
  * Memory budget for the in-memory build state before it is flushed to a
@@ -1589,6 +1592,53 @@ bm25_init_page(Page page, uint16 flags)
 }
 
 /*
+ * CHECK_FOR_INTERRUPTS() for a loop that appends to a page it keeps locked.  A
+ * buffer lock holds interrupts off, so a plain check there does nothing until
+ * the last page is done.  When an interrupt is pending, write the page out and
+ * unlock it for the check; if that returns, reopen the page.  Nobody else takes
+ * the page in between: it is initialized and not marked BM25_FREED.
+ *
+ * A query cancel first frees the output written so far, which no directory
+ * entry names yet: everything in `seg` (NULL if it has no chains yet) and, until
+ * its dictionary leads to them, the postings at `postchain`.  Otherwise each
+ * cancelled autovacuum would grow the index.  A backend told to exit does not
+ * take the time; fts_vacuum finds what it leaves (bm25_reclaim_unreachable).
+ */
+static void
+bm25_check_interrupts(Relation index, Buffer buffer, GenericXLogState **state,
+					  Page *page, BlockNumber postchain, const BM25SegMeta *seg)
+{
+	if (likely(!INTERRUPTS_PENDING_CONDITION()))
+		return;
+	if (buffer != InvalidBuffer)
+	{
+		GenericXLogFinish(*state);
+		LockBuffer(buffer, BUFFER_LOCK_UNLOCK);
+	}
+	if (QueryCancelPending && !ProcDiePending && INTERRUPTS_CAN_BE_PROCESSED())
+	{
+		HOLD_INTERRUPTS();
+		if (seg == NULL || seg->dictstart == InvalidBlockNumber)
+			bm25_free_chain(index, postchain);
+		if (seg != NULL)
+			bm25_free_segment(index, seg);
+		RESUME_INTERRUPTS();
+		CHECK_FOR_INTERRUPTS();
+		/* not reached; but the output is gone, so never continue */
+		ereport(ERROR,
+				(errcode(ERRCODE_QUERY_CANCELED),
+				 errmsg("canceling statement due to user request")));
+	}
+	CHECK_FOR_INTERRUPTS();
+	if (buffer != InvalidBuffer)
+	{
+		LockBuffer(buffer, BUFFER_LOCK_EXCLUSIVE);
+		*state = GenericXLogStart(index);
+		*page = GenericXLogRegisterBuffer(*state, buffer, 0);
+	}
+}
+
+/*
  * Version-aware metapage read (the 1.5.0 dual-read fix).
  *
  * 1.5.0 added BlockNumber doclenstart to BM25SegMeta, which GREW the struct
@@ -2009,6 +2059,7 @@ typedef struct BM25PostWriter
 	Buffer		buffer;
 	GenericXLogState *state;
 	Page		page;
+	BlockNumber first;			/* first page of the chain, or Invalid */
 	bool		no_doclen_col;	/* v4: omit the per-posting doclen FOR column
 									 * (it lives in the segment doclen sidecar); the
 									 * block header still carries min_doclen for the
@@ -2022,6 +2073,7 @@ pw_begin(BM25PostWriter *pw, Relation index)
 	pw->buffer = InvalidBuffer;
 	pw->state = NULL;
 	pw->page = NULL;
+	pw->first = InvalidBlockNumber;
 	pw->no_doclen_col = false;
 }
 
@@ -2242,6 +2294,7 @@ bm25_write_postings(BM25PostWriter *pw, BuildTerm *bt,
 		if (pw->buffer == InvalidBuffer)
 		{
 			pw->buffer = bm25_new_buffer(index);
+			pw->first = BufferGetBlockNumber(pw->buffer);
 			pw->state = GenericXLogStart(index);
 			pw->page = GenericXLogRegisterBuffer(pw->state, pw->buffer, GENERIC_XLOG_FULL_IMAGE);
 			bm25_init_page(pw->page, BM25_POSTING);
@@ -3774,8 +3827,9 @@ bm25_doclen_cursor_lookup(BM25DoclenCursor *c, uint64 docid)
 
 /*
  * Write the dictionary: sorted (term, df, firstposting) entries packed into a
- * chain of dictionary pages.  Returns the first dictionary block, and via
- * *indexstart the first page of the sparse block index (Invalid if empty).
+ * chain of dictionary pages.  Sets seg->dictstart to the first of them, and
+ * seg->dictindexstart to the first page of the sparse block index (both Invalid
+ * if there are no terms).
  */
 /*
  * One dictionary record streamed into bm25_write_dictionary_iter: the term
@@ -3803,11 +3857,10 @@ typedef bool (*DictNextFn) (void *state, DictRec *r);
  * copy of each page's first term's bytes so the block-index pass needs no
  * random access back into the (possibly spilled) term stream.
  */
-static BlockNumber
+static void
 bm25_write_dictionary_iter(Relation index, DictNextFn next, void *nstate,
-						   BlockNumber *indexstart)
+						   BM25SegMeta *seg)
 {
-	BlockNumber first = InvalidBlockNumber;
 	Buffer		buffer = InvalidBuffer;
 	GenericXLogState *state = NULL;
 	Page		page = NULL;
@@ -3821,7 +3874,8 @@ bm25_write_dictionary_iter(Relation index, DictNextFn next, void *nstate,
 	int			pgcap = 0;
 	int			j;
 
-	*indexstart = InvalidBlockNumber;
+	seg->dictstart = InvalidBlockNumber;
+	seg->dictindexstart = InvalidBlockNumber;
 
 	while (next(nstate, &r))
 	{
@@ -3829,7 +3883,7 @@ bm25_write_dictionary_iter(Relation index, DictNextFn next, void *nstate,
 		char	   *dst;
 		bool		newpage = false;
 
-		CHECK_FOR_INTERRUPTS();		/* per-term; page-copy semantics keep it safe */
+		bm25_check_interrupts(index, buffer, &state, &page, r.firstposting, seg);
 
 		if (buffer == InvalidBuffer ||
 			((PageHeader) page)->pd_lower + need >
@@ -3845,7 +3899,7 @@ bm25_write_dictionary_iter(Relation index, DictNextFn next, void *nstate,
 				UnlockReleaseBuffer(buffer);
 			}
 			else
-				first = nextblk;
+				seg->dictstart = nextblk;
 
 			buffer = nextbuf;
 			state = GenericXLogStart(index);
@@ -3940,7 +3994,7 @@ bm25_write_dictionary_iter(Relation index, DictNextFn next, void *nstate,
 			GenericXLogFinish(istate);
 			UnlockReleaseBuffer(ib);
 		}
-		*indexstart = ifirst;
+		seg->dictindexstart = ifirst;
 	}
 	for (j = 0; j < npages; j++)
 		pfree(pgfirst[j]);
@@ -3950,8 +4004,6 @@ bm25_write_dictionary_iter(Relation index, DictNextFn next, void *nstate,
 		pfree(pgfirst);
 	if (pgfirstlen)
 		pfree(pgfirstlen);
-
-	return first;
 }
 
 /*
@@ -3986,10 +4038,10 @@ dict_array_next(void *st, DictRec *r)
 }
 
 /* Thin wrapper: write a dictionary from an in-memory bs->terms[] array. */
-static BlockNumber
+static void
 bm25_write_dictionary(Relation index, BM25BuildState *bs,
 					  BlockNumber *postings, uint32 *offsets,
-					  BlockNumber *indexstart)
+					  BM25SegMeta *seg)
 {
 	DictArrayIter it;
 
@@ -3997,7 +4049,7 @@ bm25_write_dictionary(Relation index, BM25BuildState *bs,
 	it.postings = postings;
 	it.offsets = offsets;
 	it.i = 0;
-	return bm25_write_dictionary_iter(index, dict_array_next, &it, indexstart);
+	bm25_write_dictionary_iter(index, dict_array_next, &it, seg);
 }
 
 /*
@@ -4030,14 +4082,27 @@ dict_term_array_next(void *st, DictRec *r)
 }
 
 /* forward decl: trigram index writer (pg_fts_trgm_index.c, included below) */
-static BlockNumber bm25_write_trigrams(Relation index, BM25BuildState *bs);
-static BlockNumber bm25_write_trigrams_iter(Relation index, DictNextFn next,
-											void *nstate);
+static void bm25_write_trigrams(Relation index, BM25BuildState *bs, BM25SegMeta *seg);
+static void bm25_write_trigrams_iter(Relation index, DictNextFn next,
+									 void *nstate, BM25SegMeta *seg);
 /* forward decls: blob read/write live in pg_fts_trgm_index.c (included below) */
 static BlockNumber bm25_write_blob(Relation index, const uint8 *data, Size len);
 static uint8 *bm25_read_blob(Relation index, BlockNumber blk, Size len);
 static void bm25_sm_open_checked(Relation index, BlockNumber blk, const char *what,
 								 sm_t *map, uint8 *buf, Size len);
+
+/* An empty descriptor: no chains.  (Padding is zeroed: descriptors are compared
+ * with memcmp.) */
+static void
+bm25_init_segmeta(BM25SegMeta *seg)
+{
+	MemSet(seg, 0, sizeof(BM25SegMeta));
+	seg->dictstart = InvalidBlockNumber;
+	seg->dictindexstart = InvalidBlockNumber;
+	seg->trgmstart = InvalidBlockNumber;
+	seg->livedocs = InvalidBlockNumber;
+	seg->doclenstart = InvalidBlockNumber;
+}
 
 /*
  * Write one immutable segment (dictionary + postings + trigram index) from a
@@ -4064,10 +4129,7 @@ bm25_write_segment(Relation index, BM25BuildState *bs, BM25SegMeta *seg)
 		BuildTerm  *bt = &bs->terms[i];
 		int			p;
 
-		/* per-term: safe to cancel here (GenericXLog works on a page copy, so a
-		 * throw mid-write leaves on-disk pages untouched; unwind releases the
-		 * buffer lock and leaks at most the new segment's pages) */
-		CHECK_FOR_INTERRUPTS();
+		bm25_check_interrupts(index, pw.buffer, &pw.state, &pw.page, pw.first, NULL);
 		/* collect each doc's length for the sidecar (idempotent per docid) */
 		for (p = 0; p < bt->nposts; p++)
 			doclen_collector_add(&dc, bm25_tid_to_docid(&bt->tids[p]), bt->doclens[p]);
@@ -4075,10 +4137,10 @@ bm25_write_segment(Relation index, BM25BuildState *bs, BM25SegMeta *seg)
 	}
 	pw_finish(&pw);
 
-	MemSet(seg, 0, sizeof(BM25SegMeta));
-	seg->dictstart = bm25_write_dictionary(index, bs, postings, offsets, &seg->dictindexstart);
-	seg->trgmstart = bs->want_trigrams ? bm25_write_trigrams(index, bs)
-		: InvalidBlockNumber;	/* trigrams opt-in (WITH (trigrams=on)); see bm25_index_wants_trigrams */
+	bm25_init_segmeta(seg);
+	bm25_write_dictionary(index, bs, postings, offsets, seg);
+	if (bs->want_trigrams)		/* opt-in (WITH (trigrams=on)); see bm25_index_wants_trigrams */
+		bm25_write_trigrams(index, bs, seg);
 	seg->doclenstart = bs->want_sidecar ? bm25_write_doclen_sidecar(index, &dc) : InvalidBlockNumber;
 	seg->livedocs = InvalidBlockNumber;
 	seg->ndocs = bs->ndocs;
@@ -4758,7 +4820,7 @@ bm25_merge_segments_streaming(Relation index, const BM25SegMeta *chosen,
 		BlockNumber fb;
 		uint32		fo;
 
-		CHECK_FOR_INTERRUPTS();		/* per output term; no lock/window held */
+		bm25_check_interrupts(index, pw.buffer, &pw.state, &pw.page, pw.first, NULL);
 
 		/* smallest current term across all live cursors */
 		for (i = 0; i < nsel; i++)
@@ -4942,7 +5004,7 @@ bm25_merge_segments_streaming(Relation index, const BM25SegMeta *chosen,
 	 */
 	bs->nterms = (int) nout;
 
-	MemSet(seg, 0, sizeof(BM25SegMeta));
+	bm25_init_segmeta(seg);
 	seg->doclenstart = bs->want_sidecar ? bm25_write_doclen_sidecar(index, &mergedc) : InvalidBlockNumber;
 	/* one entry per surviving document, whatever the inputs' counts said
 	 * (1.17.0: through 1.16.0 the inputs' ndocs - ndeleted, which a pre-1.17.0
@@ -4956,18 +5018,15 @@ bm25_merge_segments_streaming(Relation index, const BM25SegMeta *chosen,
 		for (i = 0; i < nsel; i++)
 			bs->sumdoclen += nolen[i] * (chosen[i].sumdoclen / Max(chosen[i].ndocs, 1.0));
 	dict_spill_rewind(&spill);
-	seg->dictstart = bm25_write_dictionary_iter(index, dict_spill_next, &spill,
-												&seg->dictindexstart);
+	bm25_write_dictionary_iter(index, dict_spill_next, &spill, seg);
 	if (bs->want_trigrams)
 	{
 		dict_spill_rewind(&spill);
-		seg->trgmstart = bm25_write_trigrams_iter(index, dict_spill_next, &spill);
+		bm25_write_trigrams_iter(index, dict_spill_next, &spill, seg);
 		/* both passes must consume exactly the nout spilled records; a mismatch would
 		 * mean the trigram->term-ordinal mapping diverged from the dict write order */
 		Assert(spill.ordinal + 1 == (int) nout);
 	}
-	else
-		seg->trgmstart = InvalidBlockNumber;	/* trigrams opt-in; see bm25_index_wants_trigrams */
 	seg->livedocs = InvalidBlockNumber;
 	seg->ndocs = bs->ndocs;
 	seg->sumdoclen = bs->sumdoclen;
@@ -5157,9 +5216,12 @@ bm25_sm_open_checked(Relation index, BlockNumber blk, const char *what,
 				 errhint("REINDEX the index to rebuild it from the heap.")));
 }
 
-/* Recycle a chained page list (dict/trigram/posting/data) to the FSM. */
+/* Called on each page of a walk, unlocked, after its link has been read. */
+typedef void (*bm25_page_visitor) (Relation index, BlockNumber blk, void *arg);
+
+/* Visit each page of a chained page list (dict/trigram/posting/data). */
 static void
-bm25_free_chain(Relation index, BlockNumber blk)
+bm25_walk_chain(Relation index, BlockNumber blk, bm25_page_visitor visit, void *arg)
 {
 	while (blk != InvalidBlockNumber)
 	{
@@ -5169,19 +5231,23 @@ bm25_free_chain(Relation index, BlockNumber blk)
 		LockBuffer(buf, BUFFER_LOCK_SHARE);
 		next = BM25PageGetOpaque(BufferGetPage(buf))->nextblk;
 		UnlockReleaseBuffer(buf);
-		bm25_free_page(index, blk);
+		visit(index, blk, arg);
 		blk = next;
 	}
 }
 
-/* Free all pages of a segment (dict + each term's postings + trigram dir+data). */
-static void
-bm25_free_segment(Relation index, const BM25SegMeta *seg)
+/*
+ * Visit all pages of a segment (dict + each term's postings + trigram dir+data).
+ * Returns the number of dictionary entries: fewer than seg->nterms means a
+ * dictionary page is corrupt and the walk may have missed pages.
+ */
+static uint32
+bm25_walk_segment(Relation index, const BM25SegMeta *seg, bm25_page_visitor visit,
+				  void *arg)
 {
 	BlockNumber blk = seg->dictstart;
 	BlockNumber postchain = InvalidBlockNumber;
-
-	shdl_retire_segment(index, seg);	/* its shared doclen copy (1.10.0) */
+	uint32		nentries = 0;
 
 	/* dictionary pages; capture the shared posting chain's first block */
 	while (blk != InvalidBlockNumber)
@@ -5208,14 +5274,15 @@ bm25_free_segment(Relation index, const BM25SegMeta *seg)
 			/* all terms share ONE posting chain; the first term names its head */
 			if (postchain == InvalidBlockNumber)
 				postchain = de->firstposting;
+			nentries++;
 			ptr += esize;
 		}
 		UnlockReleaseBuffer(buf);
-		bm25_free_page(index, blk);
+		visit(index, blk, arg);
 		blk = next;
 	}
 	if (postchain != InvalidBlockNumber)
-		bm25_free_chain(index, postchain);	/* free the shared posting chain once */
+		bm25_walk_chain(index, postchain, visit, arg);	/* the shared posting chain, once */
 
 	/* trigram directory pages (+ their data blobs) */
 	blk = seg->trgmstart;
@@ -5236,20 +5303,135 @@ bm25_free_segment(Relation index, const BM25SegMeta *seg)
 		{
 			BM25TrgmEntry *te = (BM25TrgmEntry *) ptr;
 
-			bm25_free_chain(index, te->firstdata);
+			bm25_walk_chain(index, te->firstdata, visit, arg);
 			ptr += MAXALIGN(sizeof(BM25TrgmEntry));
 		}
 		UnlockReleaseBuffer(buf);
-		bm25_free_page(index, blk);
+		visit(index, blk, arg);
 		blk = next;
 	}
 
 	if (seg->livedocs != InvalidBlockNumber)
-		bm25_free_chain(index, seg->livedocs);
+		bm25_walk_chain(index, seg->livedocs, visit, arg);
 	if (seg->dictindexstart != InvalidBlockNumber)
-		bm25_free_chain(index, seg->dictindexstart);
+		bm25_walk_chain(index, seg->dictindexstart, visit, arg);
 	if (seg->doclenstart != InvalidBlockNumber)
-		bm25_free_chain(index, seg->doclenstart);	/* v4 doclen sidecar */
+		bm25_walk_chain(index, seg->doclenstart, visit, arg);	/* v4 doclen sidecar */
+	return nentries;
+}
+
+static void
+bm25_free_visitor(Relation index, BlockNumber blk, void *arg)
+{
+	bm25_free_page(index, blk);
+}
+
+/* Recycle a chained page list to the FSM. */
+static void
+bm25_free_chain(Relation index, BlockNumber blk)
+{
+	bm25_walk_chain(index, blk, bm25_free_visitor, NULL);
+}
+
+/* Free all pages of a segment. */
+static void
+bm25_free_segment(Relation index, const BM25SegMeta *seg)
+{
+	shdl_retire_segment(index, seg);	/* its shared doclen copy (1.10.0) */
+	(void) bm25_walk_segment(index, seg, bm25_free_visitor, NULL);
+}
+
+typedef struct BM25Reachable
+{
+	BlockNumber nblocks;
+	uint8	   *map;			/* one bit per block */
+} BM25Reachable;
+
+static void
+bm25_mark_visitor(Relation index, BlockNumber blk, void *arg)
+{
+	BM25Reachable *r = (BM25Reachable *) arg;
+	uint8		bit = (uint8) (1 << (blk & 7));
+
+	CHECK_FOR_INTERRUPTS();
+	/* no page belongs to two chains, and a chain that loops would never end */
+	if (blk >= r->nblocks || (r->map[blk >> 3] & bit) != 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_INDEX_CORRUPTED),
+				 errmsg("index \"%s\" is corrupt: broken page chain at block %u",
+						RelationGetRelationName(index), blk),
+				 errhint("REINDEX the index.")));
+	r->map[blk >> 3] |= bit;
+}
+
+/*
+ * Free every page that nothing refers to, and make the FSM agree with the pages.
+ *
+ * A merge or flush that ends in an ERROR, a crash or a backend exit leaves the
+ * pages of its unpublished segment behind: they look live, so nothing reuses or
+ * truncates them.  Walk everything the metapage names; what is left is garbage.
+ * An inserter's segment is unpublished too while it is being written, so this
+ * needs AccessExclusiveLock (fts_vacuum).  The FSM is wrong after a crash (see
+ * bm25_page_is_free), and the compaction that follows decides from it.  On a
+ * corrupt index the walk can miss live pages, so nothing is freed then.
+ */
+static void
+bm25_reclaim_unreachable(Relation index)
+{
+	BM25MetaPageData meta;
+	BM25Reachable r;
+	Buffer		mb;
+	BlockNumber blk;
+	uint32		i;
+
+	Assert(CheckRelationLockedByMe(index, AccessExclusiveLock, true));
+	mb = bm25_readbuf(index, BM25_METAPAGE_BLKNO);
+	LockBuffer(mb, BUFFER_LOCK_SHARE);
+	bm25_meta_from_page(BufferGetPage(mb), &meta);
+	UnlockReleaseBuffer(mb);
+
+	r.nblocks = RelationGetNumberOfBlocks(index);
+	r.map = (uint8 *) palloc0(r.nblocks / 8 + 1);
+	bm25_mark_visitor(index, BM25_METAPAGE_BLKNO, &r);
+	bm25_walk_chain(index, meta.pendinghead, bm25_mark_visitor, &r);
+	for (i = 0; i < meta.nsegments; i++)
+		if (bm25_walk_segment(index, &meta.segs[i], bm25_mark_visitor, &r) !=
+			meta.segs[i].nterms)
+		{
+			ereport(WARNING,
+					(errcode(ERRCODE_INDEX_CORRUPTED),
+					 errmsg("index \"%s\" is corrupt: unreadable dictionary in segment %u",
+							RelationGetRelationName(index), i),
+					 errdetail("Pages left by interrupted merges are not reclaimed."),
+					 errhint("REINDEX the index.")));
+			pfree(r.map);
+			return;
+		}
+
+	for (blk = 0; blk < r.nblocks; blk++)
+	{
+		bool		infsm = GetRecordedFreeSpace(index, blk) >= BLCKSZ / 2;
+		Buffer		buf;
+		bool		isfree;
+
+		CHECK_FOR_INTERRUPTS();
+		if ((r.map[blk >> 3] & (1 << (blk & 7))) != 0)
+		{
+			if (infsm)
+				RecordUsedIndexPage(index, blk);
+			continue;
+		}
+		buf = bm25_readbuf(index, blk);
+		LockBuffer(buf, BUFFER_LOCK_SHARE);
+		isfree = bm25_page_is_free(BufferGetPage(buf));
+		UnlockReleaseBuffer(buf);
+		if (!isfree)
+			bm25_free_page(index, blk);
+		else if (!infsm)
+			RecordFreeIndexPage(index, blk);
+	}
+	IndexFreeSpaceMapVacuum(index);
+	pfree(r.map);
 }
 
 /*
@@ -5804,6 +5986,10 @@ bm25_merge_all(Relation index, bool try_parallel)
 
 	bm25_assert_merge_serialized(index);
 	didwork = bm25_drop_empty_segments(index);
+
+	/* what follows only extends the file, so first give back the output of an
+	 * earlier merge that was cancelled: it is a free tail (bm25_check_interrupts) */
+	(void) bm25_truncate_free_tail(index);
 
 	/*
 	 * Try a parallel merge first (unless already inside a parallel operation,
@@ -8759,6 +8945,7 @@ fts_vacuum(PG_FUNCTION_ARGS)
 	PG_TRY();
 	{
 		done = bm25_flush_pending(index);
+		bm25_reclaim_unreachable(index);
 		if (bm25_vacuum_compact(index))
 			done = true;
 		bm25_reanchor_corpus(index);

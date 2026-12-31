@@ -143,17 +143,18 @@ bm25_read_blob(Relation index, BlockNumber blk, Size len)
 /*
  * Build trigram -> docid-set sparsemaps: each trigram's serialized sparsemap
  * as a data-page blob, plus a fixed-size directory entry (trgm, smlen,
- * firstdata) on directory pages.  Returns the first directory block.
+ * firstdata) on directory pages.  Sets seg->trgmstart to the first directory
+ * block.
  */
-static BlockNumber
-bm25_write_trigrams_iter(Relation index, DictNextFn next, void *nstate)
+static void
+bm25_write_trigrams_iter(Relation index, DictNextFn next, void *nstate,
+						 BM25SegMeta *seg)
 {
 	HTAB	   *ht;
 	TrgmAccum  *accs;
 	int			naccs = 0;
 	int			maxaccs = 1024;
 	int			i;
-	BlockNumber first = InvalidBlockNumber;
 	Buffer		dbuf = InvalidBuffer;
 	GenericXLogState *dstate = NULL;
 	Page		dpage = NULL;
@@ -180,6 +181,7 @@ bm25_write_trigrams_iter(Relation index, DictNextFn next, void *nstate)
 			int			ntrg = fts_trigrams(r.term, r.len, trg, FTS_MAX_TRIGRAMS);
 			int			g;
 
+			bm25_check_interrupts(index, dbuf, &dstate, &dpage, InvalidBlockNumber, seg);
 			for (g = 0; g < ntrg; g++)
 			{
 				TE		   *e;
@@ -232,6 +234,7 @@ bm25_write_trigrams_iter(Relation index, DictNextFn next, void *nstate)
 					w = 0;
 		Size		need;
 
+		bm25_check_interrupts(index, dbuf, &dstate, &dpage, InvalidBlockNumber, seg);
 		if (acc->ndocids > 1)
 		{
 			qsort(acc->docids, acc->ndocids, sizeof(uint64), cmp_uint64);
@@ -294,7 +297,7 @@ bm25_write_trigrams_iter(Relation index, DictNextFn next, void *nstate)
 				UnlockReleaseBuffer(dbuf);
 			}
 			else
-				first = nextblk;
+				seg->trgmstart = nextblk;
 			dbuf = next;
 			dstate = GenericXLogStart(index);
 			dpage = GenericXLogRegisterBuffer(dstate, dbuf, GENERIC_XLOG_FULL_IMAGE);
@@ -317,18 +320,17 @@ bm25_write_trigrams_iter(Relation index, DictNextFn next, void *nstate)
 		UnlockReleaseBuffer(dbuf);
 	}
 	hash_destroy(ht);
-	return first;
 }
 
 /* Thin wrapper: write trigrams from an in-memory bs->terms[] array. */
-static BlockNumber
-bm25_write_trigrams(Relation index, BM25BuildState *bs)
+static void
+bm25_write_trigrams(Relation index, BM25BuildState *bs, BM25SegMeta *seg)
 {
 	DictTermArrayIter it;
 
 	it.bs = bs;
 	it.i = 0;
-	return bm25_write_trigrams_iter(index, dict_term_array_next, &it);
+	bm25_write_trigrams_iter(index, dict_term_array_next, &it, seg);
 }
 
 /*
