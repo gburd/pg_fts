@@ -34,6 +34,13 @@ SELECT count(*) AS pairs,
        count(*) FILTER (WHERE (to_tsvector('english', d.t) @@ phraseto_tsquery('english', q.t)) IS DISTINCT FROM
          (to_ftsdoc('english', d.t) @@@ to_ftsquery('english', '"' || q.t || '"'))) AS disagree
   FROM p d, p q;
+-- p/N and NEAR reach across a word of several terms; '_' joins a word; a weight
+-- must end it
+SELECT q, to_ftsquery('english', q) AS parsed, to_ftsdoc('english', d) @@@ to_ftsquery('english', q) AS matches FROM (VALUES
+  ('NEAR(alpha pkg-config, 1)', 'alpha pkg-config tool'), ('alpha p/1 pkg-config', 'alpha one pkg-config tool'),
+  ('vacuum -pg_class', 'vacuum speed'), ('vacuum -pg_class', 'vacuum pg_class'), ('"pg_class size"', 'the pg_class size'),
+  ('joe_smith@example.com', 'mail joe_smith@example.com now'), ('error:dead', 'an error:dead line'),
+  ('dead:A', 'dead'), ('pg_cl*', 'pg_class')) v(q, d);
 -- a very long query is rewritten without recursion
 SELECT length(to_ftsquery('english', repeat('quick ', 60000) || 'the x-ray')::text) AS long_query;
 

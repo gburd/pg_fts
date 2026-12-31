@@ -91,7 +91,7 @@ SELECT id FROM docs
  WHERE to_ftsdoc('english', body) @@@ to_ftsquery('english', 'quick & fox');
 
 -- BM25-ranked top-k.  The @@@ predicate is required for the index to drive the
--- ORDER BY.  Any other plan (a sort, a second sort key, a join) ranks the same way.
+-- ORDER BY.  A plan that sorts instead (a second sort key, a join) ranks the same way.
 SELECT id FROM docs
  WHERE to_ftsdoc('english', body) @@@ to_ftsquery('english', 'quick fox')
  ORDER BY to_ftsdoc('english', body) <=> to_ftsquery('english', 'quick fox')
@@ -112,8 +112,9 @@ SELECT fts_vacuum('docs_bm25');   -- reclaim disk space (compact + truncate)
 
 -- regex / long-fuzzy acceleration is opt-in (default off):
 --   CREATE INDEX ... USING fts (to_ftsdoc('english', body)) WITH (trigrams = on);
--- fts_search()/fts_anomalous_docs() emit indexed content and are REVOKEd from
--- PUBLIC, index owners included: a superuser has to GRANT EXECUTE on them.
+-- fts_count(), fts_index_df(), fts_search() and fts_anomalous_docs() need SELECT on
+-- the table and refuse when row-level security applies to you.  The last two are also
+-- REVOKEd from PUBLIC, index owners included: a superuser has to GRANT EXECUTE on them.
 ```
 
 Pass the same configuration to `to_ftsquery` as to `to_ftsdoc`.  `to_ftsquery('fox')`
@@ -246,9 +247,9 @@ match. `p/N` and `NEAR` retain their historical ordered endpoint semantics.
 AND/NOT directly inside proximity are rejected because they have no span.
 
 A word of the query stands for every term the configuration makes of it, as in
-`to_tsquery`: `pkg-config` requires `pkg-config`, `pkg` and `config`.  An e-mail
-address or a plain URL works unquoted.  Put a file path, or a URL with a port, `?`, `#`
-or `_`, in single quotes, because those characters are query syntax or separators:
+`plainto_tsquery`: `pkg-config` requires `pkg-config`, `pkg` and `config`.  An e-mail
+address or a plain URL works unquoted.  Put a file path, or a URL with a port, `?` or
+`#`, in single quotes, because those characters are query syntax or separators:
 `to_ftsquery('english', $$'/etc/passwd'$$)`.  Words over
 2,047 bytes are not indexed (a NOTICE says so); PostgreSQL's own text search has the
 same limit.
@@ -419,8 +420,10 @@ Query execution
     `d`, whatever plan computes it, so a selected `d <=> q` is the value the rows are
     ordered by.  EXPLAIN VERBOSE shows it as `fts_current_distance()` where the index
     scan does the ordering, else as `fts_distance(doc, query, 'index'::regclass)`.
-    If no fts index covers the expression, or inside a function that only receives
-    the document, it is a neutral score that treats every term as equally rare.
+    If no fts index covers the expression, inside a function that only receives the
+    document, or above a UNION ALL or a partitioned table that is joined or sorted as
+    a whole, it is a neutral score that treats every term as equally rare.  The value
+    changes as the table does, so do not index it or compare stored copies.
   * ORDER BY d <=> q LIMIT k plans as an index scan (no Sort) driven by
     document-at-a-time block-max WAND (short queries) or MaxScore (>= 4 terms),
     with lazy per-column posting decode so pruned blocks never decode tf/doclen.

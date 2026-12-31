@@ -137,6 +137,81 @@ SELECT best(ids('other_rank(id)', ', id LIMIT 20')) AS nested_ranked_query;
 SELECT count(*) AS tablesample_zero FROM ap TABLESAMPLE SYSTEM (0)
  WHERE to_ftsdoc('simple', body) @@@ to_ftsquery('simple', 'alpha');
 
+-- every place a statement can compute the distance gives the same value.  The
+-- rows have different distances, and d is what an ordering scan would report.
+CREATE TABLE ev (id int PRIMARY KEY, d ftsdoc, score float8) WITH (fillfactor = 40);
+INSERT INTO ev SELECT id, to_ftsdoc('simple', body), 0 FROM ap WHERE id <= 4000;
+CREATE INDEX ev_fts ON ev USING fts (d);
+VACUUM ANALYZE ev;
+CREATE TEMP TABLE pick AS SELECT DISTINCT ON (dist) id, dist FROM
+  (SELECT id, d <=> 'alpha | beta'::ftsquery AS dist FROM ev WHERE d @@@ 'alpha | beta'::ftsquery) s ORDER BY dist, id;
+SELECT count(*) > 10 AS enough FROM pick;
+CREATE FUNCTION same(what text, q text) RETURNS text LANGUAGE plpgsql AS $$
+DECLARE r text; BEGIN
+  EXECUTE format('SELECT CASE WHEN count(*) = (SELECT count(*) FROM pick) AND bool_and(p.dist = x.v) THEN ''same'' ELSE ''DIFFERENT'' END FROM (%s) x(id, v) JOIN pick p USING (id)', q) INTO r;
+  RETURN what || ': ' || r;
+END $$;
+SELECT same('correlated subquery', 'SELECT id, (SELECT ev.d <=> ''alpha | beta''::ftsquery) FROM ev WHERE id IN (SELECT id FROM pick)');
+SELECT same('correlated aggregate', 'SELECT id, (SELECT min(ev.d <=> q) FROM unnest(ARRAY[''alpha | beta''::ftsquery]) q) FROM ev WHERE id IN (SELECT id FROM pick)');
+SELECT same('lateral', 'SELECT ev.id, l.v FROM ev, LATERAL (SELECT ev.d <=> ''alpha | beta''::ftsquery AS v OFFSET 0) l WHERE ev.id IN (SELECT id FROM pick)');
+-- joining on the distance, with each join method
+SET enable_mergejoin = off; SET enable_nestloop = off;
+SELECT same('hash join', 'SELECT ev.id, k.dist FROM ev JOIN pick k ON k.id = ev.id AND k.dist = (ev.d <=> ''alpha | beta''::ftsquery)');
+RESET enable_mergejoin; SET enable_hashjoin = off;
+SELECT same('merge join', 'SELECT ev.id, k.dist FROM ev JOIN pick k ON k.id = ev.id AND k.dist = (ev.d <=> ''alpha | beta''::ftsquery)');
+RESET enable_nestloop; SET enable_mergejoin = off;
+SELECT same('nested loop', 'SELECT ev.id, k.dist FROM ev JOIN pick k ON k.id = ev.id AND k.dist = (ev.d <=> ''alpha | beta''::ftsquery)');
+RESET enable_hashjoin; RESET enable_mergejoin;
+-- statements that write.  The table has room for HOT updates, which add nothing to
+-- the index: a new entry would change the statistics while the statement runs.
+BEGIN;
+WITH u AS (UPDATE ev SET score = 1 WHERE id IN (SELECT id FROM pick) RETURNING id, d <=> 'alpha | beta'::ftsquery AS v)
+SELECT CASE WHEN bool_and(p.dist = u.v) THEN 'same' ELSE 'DIFFERENT' END AS returning FROM u JOIN pick p USING (id);
+ROLLBACK;
+BEGIN;
+MERGE INTO ev USING pick ON ev.id = pick.id WHEN MATCHED THEN UPDATE SET score = ev.d <=> 'alpha | beta'::ftsquery;
+SELECT CASE WHEN bool_and(p.dist = ev.score) THEN 'same' ELSE 'DIFFERENT' END AS merge FROM ev JOIN pick p USING (id);
+ROLLBACK;
+BEGIN;
+INSERT INTO ev SELECT id, 'x', 0 FROM pick ON CONFLICT (id) DO UPDATE SET score = ev.d <=> 'alpha | beta'::ftsquery;
+SELECT CASE WHEN bool_and(p.dist = ev.score) THEN 'same' ELSE 'DIFFERENT' END AS on_conflict FROM ev JOIN pick p USING (id);
+ROLLBACK;
+
+-- a subquery in the filter runs its own ranked scan before the row's distance is read
+SELECT best(ARRAY[id]) AS right_row, dist = (SELECT min(dist) FROM ref) AS right_distance FROM
+  (SELECT id, to_ftsdoc('simple', body) <=> to_ftsquery('simple', 'alpha | beta') AS dist FROM ap
+    WHERE to_ftsdoc('simple', body) @@@ to_ftsquery('simple', 'alpha | beta')
+      AND id <> (SELECT id FROM ap WHERE to_ftsdoc('simple', body) @@@ to_ftsquery('simple', 'w5')
+                  ORDER BY to_ftsdoc('simple', body) <=> to_ftsquery('simple', 'w5') LIMIT 1)
+    ORDER BY to_ftsdoc('simple', body) <=> to_ftsquery('simple', 'alpha | beta') LIMIT 1) s;
+
+-- a covering index, a partial index the query stays within, a domain
+CREATE INDEX ap_cover ON ap (tenant) INCLUDE (id, body);
+VACUUM ap;
+SELECT best(array_agg(id), 33) AS index_only FROM (SELECT id FROM ap WHERE tenant = 33
+  ORDER BY to_ftsdoc('simple', body) <=> to_ftsquery('simple', 'alpha | beta'), id LIMIT 5) s;
+DROP INDEX ap_cover, ap_fts;
+CREATE INDEX ap_part ON ap USING fts (to_ftsdoc('simple', body)) WHERE tenant >= 0;
+SELECT best(array_agg(id)) AS partial FROM (SELECT id FROM ap WHERE tenant >= 0 AND id IN (SELECT id FROM ref ORDER BY dist, id LIMIT 5)
+  ORDER BY to_ftsdoc('simple', body) <=> to_ftsquery('simple', 'alpha | beta'), id) s;
+DROP INDEX ap_part;
+CREATE INDEX ap_fts ON ap USING fts (to_ftsdoc('simple', body));
+CREATE DOMAIN dom_doc AS ftsdoc;
+CREATE TABLE dom (id int, d dom_doc);
+INSERT INTO dom SELECT id, to_ftsdoc('simple', body) FROM ap;
+CREATE INDEX dom_fts ON dom USING fts (d);
+SELECT (SELECT dist FROM ref WHERE ref.id = s.id) = (SELECT max(dist) FROM ref) AS domain_desc FROM
+  (SELECT id FROM dom WHERE d @@@ 'alpha | beta'::ftsquery ORDER BY d <=> 'alpha | beta'::ftsquery DESC LIMIT 1) s;
+-- the index disappears under an open cursor: a neutral distance, not an error
+BEGIN;
+DECLARE dc CURSOR FOR SELECT (d <=> 'alpha'::ftsquery) BETWEEN 0 AND 1 AS survives FROM dom WHERE id = 1;
+DROP INDEX dom_fts;
+FETCH 1 FROM dc;
+ROLLBACK;
+DROP FUNCTION same(text, text);
+DROP TABLE ev, dom;
+DROP DOMAIN dom_doc;
+
 -- under row-level security EXPLAIN gives no hint of what hidden rows contain
 CREATE TABLE hid (id int PRIMARY KEY, owner text, body text);
 INSERT INTO hid SELECT g, 'other', CASE WHEN g % 2 = 0 THEN 'common' ELSE 'zz' END || ' x' FROM generate_series(1, 4000) g;

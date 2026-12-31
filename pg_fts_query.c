@@ -138,7 +138,8 @@ parse_distance(const char *s, int len, uint32 *distance)
  *   'a-b' 'a' 'b' 'c/d' 'e.f' 'g' 'h' 'i' 'j'
  * -- so '-', '/' and '.' are kept inside a token (PostgreSQL classifies them
  * asciihword / file / file) while '_' and '+' SPLIT.  The query lexer has to agree
- * with that or a token the user typed can never match the token we stored.  The
+ * with that or a token the user typed can never match the token we stored.  ('_' is
+ * lexed with the word all the same, see word_end().)  The
  * built-in analyzer does split there, so without a configuration expand_words()
  * splits the word again; lexing it whole keeps its '-' and '/' from being read as
  * operators, and its parts from being read as keywords.
@@ -209,6 +210,42 @@ lex_text(ParseState *st, const char *src, int len, int *outlen)
 }
 
 /*
+ * Does a prefix or fuzzy mark follow at p?  Such a term is matched as written, so
+ * text that the document analyzer splits must be left in parts.
+ */
+static bool
+at_pattern_suffix(ParseState *st, int p)
+{
+	const char *s = st->buf;
+
+	return p < st->len && (s[p] == '*' || s[p] == '~' ||
+						   (s[p] == ':' && p + 1 < st->len && s[p + 1] == '*'));
+}
+
+/*
+ * End of the word at st->pos.  With `underscore`, one between two word characters
+ * belongs to it: the analyzer splits there, and expand_words() then keeps the
+ * parts together, under a NOT or in a phrase.
+ */
+static int
+word_end(ParseState *st, bool underscore)
+{
+	int			p = st->pos;
+
+	while (p < st->len)
+	{
+		unsigned char ch = (unsigned char) st->buf[p];
+
+		if (!is_token_byte(ch) &&
+			!((is_term_infix_byte(ch) || (underscore && ch == '_')) &&
+			  p + 1 < st->len && is_token_byte((unsigned char) st->buf[p + 1])))
+			break;
+		p++;
+	}
+	return p;
+}
+
+/*
  * Length of the address (user@example.com or scheme://host/path) at st->pos, or 0
  * if there is none.  A text search configuration can store one as a single term,
  * so expand_words() has to see it whole.
@@ -227,7 +264,7 @@ address_len(ParseState *st)
 	{
 		if (is_token_byte((unsigned char) s[p]))
 			p++;
-		else if ((is_term_infix_byte((unsigned char) s[p]) || s[p] == '@') &&
+		else if ((is_term_infix_byte((unsigned char) s[p]) || s[p] == '@' || s[p] == '_') &&
 				 p + 1 < st->len && is_token_byte((unsigned char) s[p + 1]))
 			found |= (s[p++] == '@');
 		else if (p + 3 < st->len && memcmp(s + p, "://", 3) == 0 &&
@@ -242,9 +279,7 @@ address_len(ParseState *st)
 	if (scheme && p < st->len && s[p] == '/' &&
 		(p + 1 == st->len || s[p + 1] == ' ' || s[p + 1] == ')'))
 		p++;
-	/* a prefix or fuzzy term is matched as written, so leave it in parts */
-	if (p < st->len && (s[p] == '*' || s[p] == '~' ||
-						(s[p] == ':' && p + 1 < st->len && s[p + 1] == '*')))
+	if (at_pattern_suffix(st, p))
 	{
 		st->no_address = p;
 		return 0;
@@ -317,7 +352,9 @@ lex_term_suffix(ParseState *st, Token *tok)
 					break;
 				p++;
 			}
-			if (mask == 0 && !prefix)
+			/* `error:dead` is two words, not a weight */
+			if (!prefix &&
+				(mask == 0 || (p < st->len && is_token_byte((unsigned char) st->buf[p]))))
 				return;
 			if (tok->weightmask != 0 ||
 				(prefix && (tok->prefix || tok->fuzzy_k > 0)))
@@ -535,23 +572,10 @@ lex_raw(ParseState *st)
 		lex_term_suffix(st, &tok);
 		return tok;
 	}
-	while (st->pos < st->len)
-	{
-		unsigned char ch = (unsigned char) st->buf[st->pos];
-
-		if (is_token_byte(ch))
-		{
-			st->pos++;
-			continue;
-		}
-		if (is_term_infix_byte(ch) && st->pos + 1 < st->len &&
-			is_token_byte((unsigned char) st->buf[st->pos + 1]))
-		{
-			st->pos++;			/* separator between word characters */
-			continue;
-		}
-		break;
-	}
+	flen = word_end(st, true);
+	if (at_pattern_suffix(st, flen))
+		flen = word_end(st, false);
+	st->pos = flen;
 	flen = st->pos - start;
 
 	/* fold for the keyword checks; the folded length may differ from the raw run
@@ -926,7 +950,7 @@ parse_or(ParseState *st)
  *
  * A word of the query stands for the terms the document analyzer makes of it:
  * one, several ('pkg-config' is stored as 'pkg-config', 'pkg' and 'config'), or
- * none (a stopword).  As in to_tsquery(), terms at different positions are all
+ * none (a stopword).  As in plainto_tsquery(), terms at different positions are all
  * required and so are the terms of one variant of a word, while variants of the
  * same word are alternatives.  An operand of a proximity operator needs spans, so
  * there the terms become exact steps with the distances the document has.
@@ -968,6 +992,7 @@ typedef struct Operand
 								 * anything else: -1 */
 	uint64		leftgap;		/* stopword positions removed before it */
 	uint64		rightgap;		/* and after it */
+	uint32		width;			/* positions a word takes beyond its first */
 } Operand;
 
 /* Append the terms of a word, which share src's modifiers. */
@@ -1009,6 +1034,7 @@ emit_lexemes(ParseState *out, const ParsedItem *src, const FtsLexemes *lx, Opera
 	}
 	o->leftgap = lx->lex[0].pos - 1;
 	o->rightgap = lx->npos - lastpos;
+	o->width = Max(o->width, lastpos - lx->lex[0].pos);
 }
 
 /*
@@ -1094,7 +1120,13 @@ join_operands(ParseState *out, const ParsedItem *op, Operand *a, const Operand *
 
 	if (!exact)
 	{
-		emit_dist(out, FTS_QI_OPR, op->op, NULL, 0, 0, op->distance);
+		/* p/N counts to the end of its right side, which must not make a word
+		 * of several terms harder to reach */
+		distance = op->distance;
+		if (op->op == FTS_OP_PHRASE)
+			distance = Min(distance + b->width, FTS_MAX_PROX_DISTANCE);
+		emit_dist(out, FTS_QI_OPR, op->op, NULL, 0, 0, (uint32) distance);
+		a->width = op->op == FTS_OP_OR ? Max(a->width, b->width) : 0;
 		a->first = -1;
 		a->leftgap = a->rightgap = 0;
 		return;
@@ -1119,6 +1151,7 @@ join_operands(ParseState *out, const ParsedItem *op, Operand *a, const Operand *
 				(out->nitems - 1 - b->first) * sizeof(ParsedItem));
 		out->items[b->first] = last;
 	}
+	a->width = 0;
 	if (a->first < 0)
 		a->first = b->start;
 	a->rightgap = b->rightgap;

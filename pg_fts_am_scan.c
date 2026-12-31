@@ -1991,6 +1991,10 @@ bm25_rescan(IndexScanDesc scan, ScanKey scankey, int nscankeys,
 
 	MemoryContextReset(so->cxt);
 	so->plainItup = NULL;
+	/* where float8 is passed by reference core frees the previous distance, which
+	 * the reset has just freed */
+	if (scan->numberOfOrderBys > 0)
+		memset(scan->xs_orderbynulls, true, sizeof(bool) * scan->numberOfOrderBys);
 	so->orderInit = false;
 	so->ordered = NULL;
 	so->nordered = 0;
@@ -2187,13 +2191,17 @@ bm25_rank_stats(Relation index, FtsQuery q, FtsRankStats *rs)
 				rs->quantize = true;
 }
 
-void
+/* The same by OID; false if the index is gone, dropped under an open cursor. */
+bool
 bm25_rank_stats_oid(Oid indexoid, FtsQuery q, FtsRankStats *rs)
 {
-	Relation	index = index_open(indexoid, AccessShareLock);
+	Relation	index = try_index_open(indexoid, AccessShareLock);
 
+	if (index == NULL)
+		return false;
 	bm25_rank_stats(index, q, rs);
 	index_close(index, AccessShareLock);
+	return true;
 }
 
 double
@@ -6963,17 +6971,11 @@ fts_query_has_modifier(FtsQuery q)
  * ranking change.
  */
 static int
-bm25_topk_exact(Relation index, FtsQuery q, const BM25MetaPageData *meta,
-				int k, uint64 docid_lo, uint64 docid_hi, ScoredTid **out)
+bm25_topk_exact(Relation index, FtsQuery q, int k, uint64 docid_lo, uint64 docid_hi, ScoredTid **out)
 {
 	TidSet		matches;
 	bool		recheck;
-	const char **terms;
-	int		   *lens;
-	int			nterms = fts_query_terms(q, &terms, &lens);
-	double	   *dfs = palloc0((Size) Max(nterms, 1) * sizeof(double)); /* alloc-ok: query terms */
-	double		N = Max(meta->ndocs, 1.0);
-	double		avgdl = meta->ndocs > 0 && meta->sumdoclen > 0 ? meta->sumdoclen / meta->ndocs : 1.0;	/* as fts_bm25_score */
+	FtsRankStats rs;
 	TopK		best;
 	Relation	heap;
 	IndexInfo  *indexInfo;
@@ -6985,31 +6987,9 @@ bm25_topk_exact(Relation index, FtsQuery q, const BM25MetaPageData *meta,
 	Datum		values[INDEX_MAX_KEYS];
 	bool		isnull[INDEX_MAX_KEYS];
 	int			i;
-	uint64	   *pdf = bm25_pending_df(index, meta, terms, lens, nterms);
 
 	topk_init(&best, k);
-	for (i = 0; i < nterms; i++)
-	{
-		uint32		s;
-
-		/* segment df plus pending df, as the cursor path's idf (1.14.3: the
-		 * pending share was missing here, so a ranked prefix/fuzzy/regex query
-		 * scored differently before and after a flush) */
-		dfs[i] = pdf ? (double) pdf[i] : 0.0;
-		for (s = 0; s < meta->nsegments; s++)
-		{
-			uint32		df,
-						mtf;
-			BlockNumber fb;
-			uint32		fo;
-
-			if (bm25_lookup_dict(index, &meta->segs[s], terms[i], lens[i],
-								 &df, &mtf, &fb, &fo, NULL))
-				dfs[i] += df;
-		}
-	}
-	if (pdf)
-		pfree(pdf);
+	bm25_rank_stats(index, q, &rs);
 	bm25_collect_matches(index, q, &matches, &recheck);
 	heap = table_open(index->rd_index->indrelid, AccessShareLock);
 	indexInfo = BuildIndexInfo(index);
@@ -7055,7 +7035,7 @@ bm25_topk_exact(Relation index, FtsQuery q, const BM25MetaPageData *meta,
 				ResetExprContext(econtext);
 				continue;
 			}
-			score = fts_bm25_score_index(doc, q, N, avgdl, dfs, nterms);
+			score = bm25_rank_doc(&rs, doc);
 			MemoryContextSwitchTo(oldctx);
 			ResetExprContext(econtext);
 		}
@@ -7069,9 +7049,6 @@ bm25_topk_exact(Relation index, FtsQuery q, const BM25MetaPageData *meta,
 	table_close(heap, AccessShareLock);
 	if (matches.tids)
 		pfree(matches.tids);
-	pfree(dfs);
-	pfree(terms);
-	pfree(lens);
 	return topk_finish(&best, out);
 }
 
@@ -7315,8 +7292,7 @@ bm25_topk_candidates_range(Relation index, FtsQuery q, int wantk,
 
 	bm25_read_meta(index, &meta);
 	if (fts_query_has_modifier(q))
-		return bm25_topk_exact(index, q, &meta, wantk,
-							   docid_lo, docid_hi, out);
+		return bm25_topk_exact(index, q, wantk, docid_lo, docid_hi, out);
 	N = meta.ndocs < 1.0 ? 1.0 : meta.ndocs;
 	avgdl = meta.ndocs > 0 && meta.sumdoclen > 0 ? meta.sumdoclen / meta.ndocs : 1.0;	/* as fts_bm25_score */
 	/* relcache page directory over the v4 doclen sidecars (built once per backend,

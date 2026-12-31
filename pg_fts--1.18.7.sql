@@ -314,9 +314,7 @@ LANGUAGE C STRICT PARALLEL SAFE;
 -- `max_df` caps which terms count as rare (only df <= max_df contribute); NULL
 -- defaults to max(N/1000, 1).  Returns the heap ctid, the score, the rarest term
 -- driving the doc, and that term's global df, ordered by score DESC limit k.
--- The ctids are index-resident heap pointers (like fts_search); join back to
--- the table and filter for visibility if needed.  Per-segment tombstones are
--- honored so deleted docs are not reported.
+-- Only visible documents are reported, under their current ctid.
 CREATE FUNCTION fts_anomalous_docs(index regclass, k int DEFAULT 100,
                                    max_df int DEFAULT NULL,
                                    OUT ctid tid, OUT score float8,
@@ -398,9 +396,9 @@ LANGUAGE C STRICT;
 -- (to_ftsdoc / to_ftsquery / fts_bm25* / fts_highlight / operators / I/O) and
 -- stay executable by PUBLIC.  Two functions take an index by OID and emit its
 -- internal content -- heap TIDs, scores, and (fts_anomalous_docs) indexed term
--- text -- which can widen content visibility past table-level permissions.
--- Revoke them from PUBLIC; the index owner (and superusers) keep access, and an
--- owner can grant them explicitly.  (The maintenance functions fts_merge /
+-- text.  They check SELECT on the table in C, as fts_count and fts_index_df do,
+-- and are revoked from PUBLIC as well: only a superuser can call or grant them
+-- until one grants them.  (The maintenance functions fts_merge /
 -- fts_vacuum enforce ownership in C and additionally refuse to run during
 -- recovery, so they need no REVOKE here.)
 REVOKE ALL ON FUNCTION fts_search(regclass, ftsquery, int) FROM PUBLIC;

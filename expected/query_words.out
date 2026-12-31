@@ -94,6 +94,26 @@ SELECT count(*) AS pairs,
    144 |        0
 (1 row)
 
+-- p/N and NEAR reach across a word of several terms; '_' joins a word; a weight
+-- must end it
+SELECT q, to_ftsquery('english', q) AS parsed, to_ftsdoc('english', d) @@@ to_ftsquery('english', q) AS matches FROM (VALUES
+  ('NEAR(alpha pkg-config, 1)', 'alpha pkg-config tool'), ('alpha p/1 pkg-config', 'alpha one pkg-config tool'),
+  ('vacuum -pg_class', 'vacuum speed'), ('vacuum -pg_class', 'vacuum pg_class'), ('"pg_class size"', 'the pg_class size'),
+  ('joe_smith@example.com', 'mail joe_smith@example.com now'), ('error:dead', 'an error:dead line'),
+  ('dead:A', 'dead'), ('pg_cl*', 'pg_class')) v(q, d);
+             q             |                             parsed                              | matches 
+---------------------------+-----------------------------------------------------------------+---------
+ NEAR(alpha pkg-config, 1) | ('alpha' p/3 (('pkg-config' <-> 'pkg') <-> 'config'))           | t
+ alpha p/1 pkg-config      | ('alpha' p/3 (('pkg-config' <-> 'pkg') <-> 'config'))           | f
+ vacuum -pg_class          | ('vacuum' & !('pg' & 'class'))                                  | t
+ vacuum -pg_class          | ('vacuum' & !('pg' & 'class'))                                  | f
+ "pg_class size"           | (('pg' <-> 'class') <-> 'size')                                 | t
+ joe_smith@example.com     | ((('joe' & 'smith') & 'example.com') | 'joe_smith@example.com') | t
+ error:dead                | ('error' & 'dead')                                              | t
+ dead:A                    | 'dead':A                                                        | f
+ pg_cl*                    | ('pg' & 'cl'*)                                                  | t
+(9 rows)
+
 -- a very long query is rewritten without recursion
 SELECT length(to_ftsquery('english', repeat('quick ', 60000) || 'the x-ray')::text) AS long_query;
  long_query 

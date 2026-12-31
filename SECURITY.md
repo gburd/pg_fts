@@ -52,8 +52,11 @@ Implications a reviewer should keep in mind:
 - All input at trust boundaries (`ftsdoc_in`, `ftsdoc_recv`, `ftsquery_in`,
   `ftsquery_recv`) is validated before use, so a hostile `COPY`/`pg_dump`
   restore of a stored `ftsdoc`/`ftsquery` column cannot corrupt memory.
-- `fts_search` and `fts_anomalous_docs` return indexed content. They are revoked
-  from `PUBLIC`; a superuser grants them.
+- `fts_count`, `fts_index_df`, `fts_search` and `fts_anomalous_docs` read an index
+  directly. They require `SELECT` on the table, or on every column the index uses, and
+  refuse when row-level security applies to the caller; the table's owner needs no
+  grant. `fts_search` and `fts_anomalous_docs` are also revoked from `PUBLIC`; a
+  superuser grants them.
 - Ranking uses statistics of the whole table, including on a table with row-level
   security. A user who can select `doc <=> query` sees distances that depend on how
   many hidden rows contain a word, so they can estimate how common a word is in rows

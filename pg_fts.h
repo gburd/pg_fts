@@ -267,8 +267,6 @@ extern bool fts_doc_has_regex(FtsDoc doc, const char *re, int relen);
 
 /* pg_fts_rank.c -- collect query term operands, one per occurrence (shared) */
 extern int	fts_query_terms(FtsQuery q, const char ***terms_out, int **lens_out);
-extern double fts_bm25_score_index(FtsDoc doc, FtsQuery q, double N,
-								   double avgdl, const double *dfs, int ndfs);
 
 /* pg_fts_trgm.c -- trigram pre-filter for fuzzy/regex at scale */
 #define FTS_MAX_TRIGRAMS 64
@@ -307,7 +305,7 @@ typedef struct FtsRankStats
 	double	   *idf;
 } FtsRankStats;
 
-extern void bm25_rank_stats_oid(Oid indexoid, FtsQuery q, FtsRankStats *rs);
+extern bool bm25_rank_stats_oid(Oid indexoid, FtsQuery q, FtsRankStats *rs);
 extern double bm25_rank_doc(const FtsRankStats *rs, FtsDoc doc);
 
 #endif							/* PG_FTS_H */

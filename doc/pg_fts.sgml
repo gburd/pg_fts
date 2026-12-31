@@ -99,14 +99,14 @@
      </para>
      <para>
       A word stands for every term the configuration makes of it, combined as
-      <function>to_tsquery</function> combines them: terms at different
+      <function>plainto_tsquery</function> combines them: terms at different
       positions are all required, and variants a dictionary returns for one word
       are alternatives.  <literal>pkg-config</literal> requires
       <literal>pkg-config</literal>, <literal>pkg</literal> and
       <literal>config</literal>; inside a phrase they must be adjacent, as they
       are in the document.  An e-mail address or a plain URL works unquoted.  Put
-      a file path, or a URL with a port, <literal>?</literal>,
-      <literal>#</literal> or <literal>_</literal>, in single quotes
+      a file path, or a URL with a port, <literal>?</literal> or
+      <literal>#</literal>, in single quotes
       (<literal>'/etc/passwd'</literal>): those characters are query syntax or
       separators.
      </para>
@@ -133,8 +133,8 @@
       <entry>
        Relevance distance <literal>1/(1+score)</literal> (a smaller distance is
        a higher BM25 score).  Used in <literal>ORDER BY</literal> to rank; the
-       <literal>fts</literal> index answers this as an ordering scan.  Any other
-       plan (a sort, a filter that uses another index, a second sort key,
+       <literal>fts</literal> index answers this as an ordering scan.  A plan
+       that sorts instead (a filter that uses another index, a second sort key,
        <literal>DESC</literal>, a view, a join) ranks the same way: the
        distance is computed with the statistics of the <literal>fts</literal>
        index that covers the document expression.  A selected
@@ -143,10 +143,12 @@
        <literal>fts_current_distance()</literal> where the index scan does the
        ordering, and otherwise as
        <literal>fts_distance(doc, query, 'index'::regclass)</literal>.  Where
-       no <literal>fts</literal> index covers the expression, or inside the body
-       of a function that only receives the document, the operator has no
-       statistics and returns a neutral score that treats every term as equally
-       rare.  The statistics are those of the whole table, also under row-level
+       no <literal>fts</literal> index covers the expression, inside the body of
+       a function that only receives the document, or above a <literal>UNION
+       ALL</literal> or a partitioned table that is joined or sorted as a whole,
+       the operator has no statistics and returns a neutral score that treats
+       every term as equally rare.  The value changes as the table does, so do
+       not build an index on it or compare stored copies.  The statistics are those of the whole table, also under row-level
        security, so distances can hint at how common a word is in rows a policy
        hides.
       </entry>
@@ -344,9 +346,8 @@ SELECT id FROM docs
       <replaceable>max_df</replaceable> before decoding a posting;
       <replaceable>max_df</replaceable> defaults to a small fraction of the
       corpus (<literal>max(N/1000, 1)</literal>) when omitted.  This is a lexical
-      (not semantic) heuristic; the returned <literal>ctid</literal>s are
-      index-resident heap pointers (join back and filter for visibility if
-      needed), and per-segment tombstones are honored.
+      (not semantic) heuristic.  Only visible documents are returned, under their
+      current <literal>ctid</literal>.
      </para>
     </listitem>
    </varlistentry>
@@ -1029,12 +1030,17 @@ SELECT count(*) FROM (
    <para>
     The value-level API (<function>to_ftsdoc</function>,
     <function>to_ftsquery</function>, <function>fts_bm25</function>, the operators
-    and I/O functions) is available to <literal>PUBLIC</literal>.  Two functions
-    that emit indexed content by index OID &mdash; <function>fts_search</function>
-    and <function>fts_anomalous_docs</function> &mdash; are revoked from
-    <literal>PUBLIC</literal>.  That includes the owner of the index: only a
-    superuser can call them until one grants them (for example <literal>GRANT EXECUTE ON
-    FUNCTION fts_search(regclass, ftsquery, int) TO <replaceable>role</replaceable></literal>).
+    and I/O functions) is available to <literal>PUBLIC</literal>.
+    <function>fts_count</function>, <function>fts_index_df</function>,
+    <function>fts_search</function> and <function>fts_anomalous_docs</function>
+    read an index directly, so they require <literal>SELECT</literal> on the
+    table, or on every column the index uses, and refuse when row-level security
+    applies to the caller.  The table's owner needs no grant.
+    <function>fts_search</function> and <function>fts_anomalous_docs</function>
+    are in addition revoked from <literal>PUBLIC</literal>, which includes the
+    owner of the index: only a superuser can call them until one grants them (for
+    example <literal>GRANT EXECUTE ON FUNCTION fts_search(regclass, ftsquery, int)
+    TO <replaceable>role</replaceable></literal>).
    </para>
   </formalpara>
 

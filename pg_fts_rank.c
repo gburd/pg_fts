@@ -185,14 +185,6 @@ fts_bm25_score(FtsDoc doc, FtsQuery q, double N, double avgdl,
 	return score;
 }
 
-double
-fts_bm25_score_index(FtsDoc doc, FtsQuery q, double N, double avgdl,
-					 const double *dfs, int ndfs)
-{
-	return fts_bm25_score(doc, q, N, avgdl, dfs, ndfs,
-						  BM25_DEFAULT_K1, BM25_DEFAULT_B, BM25_LUCENE);
-}
-
 /*
  * SQL: fts_bm25(doc, query, n_docs float8, avgdl float8 [, dfs float8[]])
  * Returns the BM25 score.  k1/b use the standard defaults.
@@ -479,6 +471,7 @@ typedef struct FtsDistanceCache
 {
 	MemoryContext cxt;
 	FtsQuery	query;			/* what stats below were loaded for */
+	bool		known;			/* false: the index is gone */
 	FtsRankStats stats;
 } FtsDistanceCache;
 
@@ -487,11 +480,7 @@ fts_distance_score(FunctionCallInfo fcinfo, FtsDoc doc, FtsQuery q)
 {
 	FtsDistanceCache *c = (FtsDistanceCache *) fcinfo->flinfo->fn_extra;
 
-	if (PG_NARGS() < 3)
-		return fts_bm25_score(doc, q, 1.0, (double) doc->doclen, NULL, 0,
-							  BM25_DEFAULT_K1, BM25_DEFAULT_B, BM25_LUCENE);
-
-	if (c == NULL)
+	if (PG_NARGS() >= 3 && c == NULL)
 	{
 		c = (FtsDistanceCache *) MemoryContextAllocZero(fcinfo->flinfo->fn_mcxt,
 														sizeof(FtsDistanceCache));
@@ -500,8 +489,9 @@ fts_distance_score(FunctionCallInfo fcinfo, FtsDoc doc, FtsQuery q)
 									   ALLOCSET_SMALL_SIZES);
 		fcinfo->flinfo->fn_extra = c;
 	}
-	if (c->query == NULL || VARSIZE(c->query) != VARSIZE(q) ||
-		memcmp(c->query, q, VARSIZE(q)) != 0)
+	if (c != NULL &&
+		(c->query == NULL || VARSIZE(c->query) != VARSIZE(q) ||
+		 memcmp(c->query, q, VARSIZE(q)) != 0))
 	{
 		MemoryContext old;
 		FtsQuery	copy;
@@ -511,11 +501,14 @@ fts_distance_score(FunctionCallInfo fcinfo, FtsDoc doc, FtsQuery q)
 		old = MemoryContextSwitchTo(c->cxt);
 		copy = (FtsQuery) palloc(VARSIZE(q));
 		memcpy(copy, q, VARSIZE(q));
-		bm25_rank_stats_oid(PG_GETARG_OID(2), copy, &c->stats);
+		c->known = bm25_rank_stats_oid(PG_GETARG_OID(2), copy, &c->stats);
 		c->query = copy;
 		MemoryContextSwitchTo(old);
 	}
-	return bm25_rank_doc(&c->stats, doc);
+	if (c != NULL && c->known)
+		return bm25_rank_doc(&c->stats, doc);
+	return fts_bm25_score(doc, q, 1.0, (double) doc->doclen, NULL, 0,
+						  BM25_DEFAULT_K1, BM25_DEFAULT_B, BM25_LUCENE);
 }
 
 /*
