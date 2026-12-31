@@ -2329,7 +2329,9 @@ bm25_order_split(Relation index, FtsQuery where, FtsQuery order, ScoredTid **out
 
 				if (!recheck || fts_doc_matches(doc, where))
 				{
-					res[n].tid = tid;
+					/* not `tid`: the fetch moved it to the visible HOT member, and
+					 * the executor can only follow a chain from its root */
+					res[n].tid = matches.tids[i];
 					res[n].score = 1.0 / (1.0 + bm25_rank_doc(&rs, doc));
 					n++;
 				}
@@ -7168,6 +7170,9 @@ bm25_topk_exact(Relation index, FtsQuery q, const BM25MetaPageData *meta,
 			MemoryContextSwitchTo(oldctx);
 			ResetExprContext(econtext);
 		}
+		/* the fetch moved `tid` to the visible HOT member; results carry the
+		 * index's TID, the root the executor follows the chain from */
+		tid = matches.tids[i];
 		if (nbest < k)
 		{
 			best[nbest].tid = tid;
@@ -7803,6 +7808,8 @@ bm25_topk_visible(Relation index, FtsQuery q, int k, bool as_distance,
 				results[nvis] = cand[i];
 				if (as_distance)
 					results[nvis].score = 1.0 / (1.0 + cand[i].score);
+				else
+					results[nvis].tid = tid;	/* the visible HOT member: a ctid */
 				nvis++;
 			}
 			ExecDropSingleTupleTableSlot(slot);
@@ -8289,11 +8296,8 @@ fts_search(PG_FUNCTION_ARGS)
  * defaults to max(N/1000, 1) -- a small fraction of the corpus, keeping the
  * walk on the low-df tail.
  *
- * MVCC: the returned ctids are index-resident heap pointers (like fts_search);
- * this is an analytic/heuristic result, not a query result, so no per-doc heap
- * visibility check is done -- the caller should join ctid back to the table and
- * filter for visibility if needed.  Per-segment tombstones ARE honored so
- * deleted docs are not reported as anomalies.
+ * MVCC: only documents visible to the caller's snapshot are returned, each with
+ * the ctid of its visible row version, so the ctid joins back to the table.
  */
 
 /* term -> summed-across-segments df; key is the NUL-terminated term text.
@@ -8370,7 +8374,12 @@ fts_anomalous_docs(PG_FUNCTION_ARGS)
 		HASH_SEQ_STATUS seq;
 		AnomDoc    *dslot;
 		int			ndocs_found;
+		int			nfound;
 		int			nout;
+		int			i;
+		Relation	heap;
+		TupleTableSlot *slot;
+		IndexFetchTableData *fetch;
 
 		funcctx = SRF_FIRSTCALL_INIT();
 		oldctx = MemoryContextSwitchTo(funcctx->multi_call_memory_ctx);
@@ -8589,27 +8598,49 @@ fts_anomalous_docs(PG_FUNCTION_ARGS)
 		}
 
 		bm25_tombstones_free(&tombs);
-		index_close(index, AccessShareLock);
 
 		/* collect the rare-tail doc set and take the top-k by score */
 		ndocs_found = (int) hash_get_num_entries(docht);
 		results = (AnomResult *) palloc(Max(ndocs_found, 1) *	/* alloc-ok: rare-tail result set (low-df anomaly scan) */
 										sizeof(AnomResult));
-		nout = 0;
+		nfound = 0;
 		hash_seq_init(&seq, docht);
 		while ((dslot = (AnomDoc *) hash_seq_search(&seq)) != NULL)
 		{
-			bm25_docid_to_tid(dslot->docid, &results[nout].tid);
-			results[nout].score = dslot->score;
-			results[nout].min_df = (int32) dslot->min_df;
-			results[nout].rarest_term = dslot->rarest_term;
-			results[nout].rarest_len = dslot->rarest_len;
-			nout++;
+			bm25_docid_to_tid(dslot->docid, &results[nfound].tid);
+			results[nfound].score = dslot->score;
+			results[nfound].min_df = (int32) dslot->min_df;
+			results[nfound].rarest_term = dslot->rarest_term;
+			results[nfound].rarest_len = dslot->rarest_len;
+			nfound++;
 		}
 
-		qsort(results, nout, sizeof(AnomResult), cmp_anom_desc);
-		if (nout > k)
-			nout = k;
+		qsort(results, nfound, sizeof(AnomResult), cmp_anom_desc);
+
+		/* keep the first k visible ones, under their visible version's ctid */
+		heap = table_open(index->rd_index->indrelid, AccessShareLock);
+		slot = table_slot_create(heap, NULL);
+#if PG_VERSION_NUM >= 190000
+		fetch = table_index_fetch_begin(heap, SO_NONE);
+#else
+		fetch = table_index_fetch_begin(heap);
+#endif
+		nout = 0;
+		for (i = 0; i < nfound && nout < k; i++)
+		{
+			bool		call_again = false;
+			bool		all_dead = false;
+
+			CHECK_FOR_INTERRUPTS();
+			if (table_index_fetch_tuple(fetch, &results[i].tid, GetActiveSnapshot(),
+										slot, &call_again, &all_dead))
+				results[nout++] = results[i];
+			ExecClearTuple(slot);
+		}
+		table_index_fetch_end(fetch);
+		ExecDropSingleTupleTableSlot(slot);
+		table_close(heap, AccessShareLock);
+		index_close(index, AccessShareLock);
 
 		funcctx->max_calls = nout;
 		funcctx->user_fctx = results;
