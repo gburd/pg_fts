@@ -130,6 +130,8 @@ typedef struct BM25ScanOpaqueData
 	int			nordered;
 	int			ordpos;			/* next result to return */
 	int			curk;			/* current materialized k (grows on demand) */
+	bool		orderMore;		/* the last batch was full: more rows may match */
+	TidSet		emitted;		/* rows returned from earlier batches */
 	double		maxhits;		/* provable upper bound on result size (cap growth) */
 	/* plain-scan (amgettuple, no ORDER BY) state for index-only counts */
 	bool		plainInit;		/* have we materialized the matching TIDs? */
@@ -2042,6 +2044,9 @@ bm25_rescan(IndexScanDesc scan, ScanKey scankey, int nscankeys,
 	so->ordered = NULL;
 	so->nordered = 0;
 	so->ordpos = 0;
+	so->orderMore = false;
+	so->emitted.tids = NULL;
+	so->emitted.n = 0;
 	so->plainInit = false;
 	so->plainTids = NULL;
 	so->nplain = 0;
@@ -2356,6 +2361,57 @@ bm25_order_split(Relation index, FtsQuery where, FtsQuery order, ScoredTid **out
 }
 
 /*
+ * Replace an ordering scan's exhausted batch with the next so->curk rows less
+ * those already returned.  They are matched by TID, not by position: a batch is
+ * ranked with the statistics of the moment, and documents added since the last
+ * one, even if this snapshot cannot see them, can reorder the rest.
+ */
+static void
+bm25_next_batch(Relation index, BM25ScanOpaque so)
+{
+	int			i,
+				n,
+				keep = 0;
+
+	if (so->nordered > 0)
+	{
+		TidSet		done,
+					all;
+
+		done.tids = (ItemPointerData *) FTS_ALLOC_MAYBE_HUGE((Size) so->nordered * sizeof(ItemPointerData));
+		done.n = so->nordered;
+		for (i = 0; i < so->nordered; i++)
+			done.tids[i] = so->ordered[i].tid;
+		tidset_sort_uniq(&done);
+		all = tidset_or(so->emitted, done);
+		pfree(done.tids);
+		if (so->emitted.tids)
+			pfree(so->emitted.tids);
+		so->emitted = all;
+	}
+	if (so->ordered)
+		pfree(so->ordered);
+	so->ordered = NULL;
+
+	n = bm25_topk_visible(index, so->query, so->curk, true, &so->ordered);
+	so->orderMore = (n == so->curk);
+	if (so->emitted.n > 0)
+	{
+		for (i = 0; i < n; i++)
+		{
+			ItemPointerData *tid = &so->ordered[i].tid;
+			int			at = tidset_gallop(so->emitted.tids, so->emitted.n, 0, tid);
+
+			if (at >= so->emitted.n || !ItemPointerEquals(&so->emitted.tids[at], tid))
+				so->ordered[keep++] = so->ordered[i];
+		}
+		n = keep;
+	}
+	so->nordered = n;
+	so->ordpos = 0;
+}
+
+/*
  * bm25_gettuple: ordering scan for ORDER BY (ftsdoc <=> ftsquery) LIMIT k.
  * On the first call it computes the block-max WAND top-k (visibility-filtered)
  * into scan state, then returns tuples one per call in ascending distance
@@ -2450,22 +2506,18 @@ bm25_gettuple(IndexScanDesc scan, ScanDirection dir)
 		so->curk = so->query->flags > 0 ? (int) so->query->flags : 100;
 		if ((double) so->curk > so->maxhits)
 			so->curk = Max((int) so->maxhits, 1);
-		so->nordered = bm25_topk_visible(scan->indexRelation, so->query,
-										 so->curk, true, &so->ordered);
-		so->ordpos = 0;
+		bm25_next_batch(scan->indexRelation, so);
 		so->orderInit = true;
 	}
 
 	/*
-	 * Batch exhausted but it was full (nordered == curk): the executor wants
-	 * more than we materialized.  Grow k and recompute, skipping the rows
-	 * already returned.  (WAND is a batch top-k; this bounds work to demand
-	 * without a full resumable-cursor rewrite.)
+	 * Batch exhausted but it was full: the executor wants more than we
+	 * materialized.  Grow k and recompute, skipping the rows already returned.
+	 * (WAND is a batch top-k; this bounds work to demand without a full
+	 * resumable-cursor rewrite.)
 	 */
-	if (so->ordpos >= so->nordered && so->nordered == so->curk)
+	if (so->ordpos >= so->nordered && so->orderMore)
 	{
-		int			prev = so->ordpos;
-
 		/*
 		 * Grow k for deeper scrolling.  The ONLY correct stop is the query's
 		 * provable max hits: an ORDER BY <=> index scan is an amcanorderbyop
@@ -2481,12 +2533,8 @@ bm25_gettuple(IndexScanDesc scan, ScanDirection dir)
 		 */
 		if ((double) so->curk >= so->maxhits)
 			return false;		/* already have every possible match */
-		so->curk *= 4;
-		if ((double) so->curk > so->maxhits)
-			so->curk = Max((int) so->maxhits, 1);
-		so->nordered = bm25_topk_visible(scan->indexRelation, so->query,
-										 so->curk, true, &so->ordered);
-		so->ordpos = prev;		/* resume after the rows already emitted */
+		so->curk = (int) Min((double) so->curk * 4, Min(so->maxhits, (double) PG_INT32_MAX));
+		bm25_next_batch(scan->indexRelation, so);
 	}
 
 	if (so->ordpos >= so->nordered)

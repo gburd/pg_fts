@@ -54,3 +54,30 @@ SELECT count(*) AS no_limit FROM (SELECT id FROM ri
   WHERE to_ftsdoc('simple', body) @@@ to_ftsquery('simple', 'alpha | x')
   ORDER BY to_ftsdoc('simple', body) <=> to_ftsquery('simple', 'alpha | x')) s;
 DROP TABLE ri;
+
+-- A cursor reads the ranking in batches and ranks again for each.  Documents
+-- added in between shift the scores, so the next batch has to leave out the
+-- rows already returned, not as many rows as were returned.
+CREATE TABLE rc (id int PRIMARY KEY, body text) WITH (autovacuum_enabled = off);
+INSERT INTO rc SELECT g, CASE WHEN g % 4 = 0 THEN 'alpha x y' ELSE 'beta x y' END FROM generate_series(1, 2000) g;
+CREATE INDEX rc_fts ON rc USING fts (to_ftsdoc('simple', body));
+VACUUM ANALYZE rc;
+CREATE TEMP TABLE got (n int, id int);
+DO $$
+DECLARE
+  c CURSOR FOR SELECT id FROM rc WHERE to_ftsdoc('simple', body) @@@ to_ftsquery('simple', 'alpha | beta')
+    ORDER BY to_ftsdoc('simple', body) <=> to_ftsquery('simple', 'alpha | beta');
+  v int; n int := 0;
+BEGIN
+  OPEN c;
+  LOOP
+    FETCH c INTO v; EXIT WHEN NOT FOUND;
+    n := n + 1;
+    INSERT INTO got VALUES (n, v);
+    IF n = 100 THEN
+      INSERT INTO rc SELECT 100000 + g, 'alpha x y' FROM generate_series(1, 3000) g;
+    END IF;
+  END LOOP;
+END $$;
+SELECT count(*) AS fetched, count(DISTINCT id) AS different_rows, max(id) FROM got;
+DROP TABLE rc, got;
