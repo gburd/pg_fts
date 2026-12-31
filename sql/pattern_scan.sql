@@ -28,3 +28,14 @@ SELECT q, r.*, (SELECT count(*) FROM ps WHERE fts_match(to_ftsdoc('simple', body
  ORDER BY o;
 DROP TABLE ps;
 DROP FUNCTION ps_try;
+
+-- a pattern whose terms' postings add up to many times the documents: 4.8
+-- million here, more than the scan holds before it merges them
+CREATE TABLE pw (id int, d ftsdoc) WITH (autovacuum_enabled = off);
+INSERT INTO pw SELECT g, w.d FROM generate_series(1, 3000) g,
+  (SELECT to_ftsdoc('simple', string_agg('a' || i, ' ')) AS d FROM generate_series(1, 1600) i) w;
+INSERT INTO pw SELECT g, to_ftsdoc('simple', 'b' || g) FROM generate_series(3001, 3100) g;
+CREATE INDEX pw_fts ON pw USING fts (d);
+VACUUM pw;
+SELECT q, fts_count('pw_fts', q::ftsquery) FROM unnest(ARRAY['a*', '/^a/', '!a*', '!zz', 'a* & b*', 'a1* | b*']) WITH ORDINALITY u(q, o) ORDER BY o;
+DROP TABLE pw;
