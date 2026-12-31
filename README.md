@@ -533,9 +533,10 @@ still approximate: REINDEX them (CHANGELOG 1.16.0).
 and values an earlier release computed stay as they are until recomputed:
 
   * An index over three or more joined documents (`to_ftsdoc(...) || to_ftsdoc(...) ||
-    ...`) built `WITH (positions = on)`: phrase, `<N>`, `w/N`, `p/N` and NEAR queries can
-    miss or add rows that have a stopword in any field but the last.  Without positions
-    these queries are correct at once.
+    ...`), or over two if the left one is made from a `tsvector`, built `WITH (positions =
+    on)`: phrase, `<N>`, `w/N`, `p/N` and NEAR queries can miss or add rows that have a
+    stopword in any field but the last.  Without positions these queries are correct at
+    once.
   * An index over two or more joined documents: new rows count stopwords in their length
     and old rows do not, which shifts scores.
   * An index over one-argument `to_ftsdoc(text)` with words over 2,047 bytes: a query
