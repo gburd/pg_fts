@@ -224,8 +224,8 @@ LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
 -- tsquery migration.
 --
 -- Migration helper: mechanically convert a tsquery to an ftsquery.
--- & -> AND, | -> OR, ! -> NOT.  The phrase operator <-> degrades to AND with
--- a NOTICE (phrase search is a later stage).
+-- & -> AND, | -> OR, ! -> NOT, <N> -> <N>.  A NOT inside a phrase raises an
+-- error: ftsquery has no equivalent.
 CREATE FUNCTION tsquery_to_ftsquery(tsquery)
 RETURNS ftsquery
 AS 'MODULE_PATHNAME', 'tsquery_to_ftsquery'
@@ -414,7 +414,7 @@ REVOKE ALL ON FUNCTION fts_anomalous_docs(regclass, int, int) FROM PUBLIC;
 CREATE FUNCTION to_ftsdoc(regconfig, text, "char")
 RETURNS ftsdoc
 AS 'MODULE_PATHNAME', 'to_ftsdoc_byid_weight'
-LANGUAGE C IMMUTABLE PARALLEL SAFE COST 100;
+LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE COST 100;
 
 CREATE FUNCTION setftsweight(ftsdoc, "char")
 RETURNS ftsdoc

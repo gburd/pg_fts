@@ -32,6 +32,7 @@
 
 #include "pg_fts.h"
 #include "common/hashfn.h"
+#include "mb/pg_wchar.h"
 
 /*
  * Extract the set of byte-trigrams from a term into caller-provided storage.
@@ -95,128 +96,66 @@ fts_trigrams_overlap(const uint32 *a, int na, const uint32 *b, int nb)
 }
 
 /*
- * fts_regex_trigrams -- extract required trigrams from a regular expression by
- * tiling its literal runs (a lightweight form of the Navarro/pg_tre approach).
+ * fts_regex_trigrams -- trigrams that every match of a regular expression
+ * contains.
  *
- * We scan the regex, tracking maximal runs of ordinary literal characters
- * (skipping over metacharacters and the constructs they introduce), and emit
- * the trigrams of each run.  A document matching the regex must contain some
- * literal run's text verbatim only when that run is *required* -- i.e. not
- * inside an alternation, optional, or repetition-zero construct.  To stay
- * sound we break a run (and drop trailing chars) at any operator that could
- * make the preceding character optional (*, ?, {0,...}) or introduce a branch
- * (|), and we only emit trigrams from runs that remain required.
+ * Splits the pattern into runs of literal characters and emits each run's
+ * trigrams.  Anything that is not a literal ends a run, and a character made
+ * optional by a following * or ? is left out of it.
  *
- * The result is a set of trigrams such that every matching string contains all
- * of them.  The caller UNIONs each trigram's posting set (a sound superset of
- * candidate terms) and then rechecks exactly -- so a term is a candidate if it
- * shares any required trigram; correctness comes from the exact recheck.  When
- * no required run yields a trigram (e.g. the regex is all alternation/optional),
- * we return 0 and the caller falls back to a full scan -- always correct.
+ * Only text that is certainly required may be emitted, because the caller skips
+ * terms that have none of these trigrams.  A pattern with a construct that is
+ * not interpreted here (alternation, a group, an escape, a {m,n} bound, a named
+ * class) therefore yields none.  Returning 0 is always correct: the caller then
+ * tests every term.
  */
 int
 fts_regex_trigrams(const char *re, int relen, uint32 *out, int maxout)
 {
 	int			n = 0;
-	int			i = 0;
-	char		run[256];
-	int			runlen = 0;
+	int			start = 0;		/* the current run is re[start .. i) */
+	int			last = 0;		/* where its last character begins */
+	int			i;
 
-	/* flush the current literal run's trigrams, honoring a possible trailing
-	 * quantifier that makes the LAST char optional (drop it in that case) */
-	#define FLUSH_RUN(drop_last)										\
-	do {															\
-		int _rl = (runlen) - ((drop_last) ? 1 : 0);					\
-		if (_rl >= 3)												\
-		{															\
-			int _t = fts_trigrams(run, _rl, out + n, maxout - n);	\
-			n += _t;												\
-		}															\
-		runlen = 0;													\
-	} while (0)
+	/* a leading "***" changes how the rest of the pattern is read */
+	if (relen > 0 && re[0] == '*')
+		return 0;
+	for (i = 0; i < relen; i++)
+		if (strchr("\\|(){", re[i]) != NULL)
+			return 0;
 
-	while (i < relen && n < maxout)
+	i = 0;
+	while (i <= relen)
 	{
-		char		c = re[i];
+		int			end = i;
 
-		switch (c)
+		if (i < relen && strchr("*?+.^$[", re[i]) == NULL)
 		{
-			case '\\':
-				/* escaped literal: the next char is a literal */
-				if (i + 1 < relen)
-				{
-					if (runlen < (int) sizeof(run))
-						run[runlen++] = re[i + 1];
-					i += 2;
-				}
-				else
-					i++;
-				break;
-			case '*':
-			case '?':
-				/* previous char is optional -> drop it and flush */
-				FLUSH_RUN(true);
-				i++;
-				break;
-			case '+':
-				/* previous char required (>=1) -> keep it, flush at boundary */
-				FLUSH_RUN(false);
-				i++;
-				break;
-			case '{':
-				/* quantifier {m,n}: if it can be zero, the prev char is
-				 * optional.  Conservatively drop the last char and skip to } */
-				FLUSH_RUN(true);
-				while (i < relen && re[i] != '}')
-					i++;
-				if (i < relen)
-					i++;
-				break;
-			case '|':
-				/* alternation: everything so far may not be required; drop the
-				 * whole current run (soundness) */
-				runlen = 0;
-				i++;
-				break;
-			case '(':
-			case ')':
-				/* group boundary: flush what we have as required */
-				FLUSH_RUN(false);
-				i++;
-				break;
-			case '[':
-				/* character class: not a fixed literal -> flush and skip it */
-				FLUSH_RUN(false);
-				i++;
-				if (i < relen && re[i] == '^')
-					i++;
-				if (i < relen && re[i] == ']')	/* literal ] as first char */
-					i++;
-				while (i < relen && re[i] != ']')
-					i++;
-				if (i < relen)
-					i++;
-				break;
-			case '.':
-				/* wildcard: breaks the run */
-				FLUSH_RUN(false);
-				i++;
-				break;
-			case '^':
-			case '$':
-				/* anchors: run boundary, no char consumed into the run */
-				FLUSH_RUN(false);
-				i++;
-				break;
-			default:
-				if (runlen < (int) sizeof(run))
-					run[runlen++] = c;
-				i++;
-				break;
+			last = i;
+			i += pg_mblen(re + i);
+			continue;
 		}
-	}
-	FLUSH_RUN(false);
-	#undef FLUSH_RUN
 
+		if (i < relen && i > start && (re[i] == '*' || re[i] == '?'))
+			end = last;
+		if (end - start >= 3)
+			n += fts_trigrams(re + start, end - start, out + n, maxout - n);
+
+		if (i < relen && re[i] == '[')
+		{
+			i++;
+			if (i < relen && re[i] == '^')
+				i++;
+			if (i < relen && re[i] == ']')
+				i++;			/* a ] that comes first is a member */
+			while (i < relen && re[i] != ']')
+				if (re[i++] == '[')
+					return 0;	/* [:class:], [.x.] or [=x=] */
+			if (i >= relen)
+				return 0;		/* unterminated; the matcher reports it */
+		}
+		i++;
+		start = i;
+	}
 	return n;
 }

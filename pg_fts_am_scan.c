@@ -2183,6 +2183,8 @@ static double *bm25_rank_idf(Relation index, const BM25MetaPageData *meta,
 							 const char **terms, const int *lens, int nterms,
 							 double N);
 
+static bool fts_query_has_modifier(FtsQuery q);
+
 static int
 cmp_scored_dist(const void *a, const void *b)
 {
@@ -2217,10 +2219,12 @@ bm25_rank_stats(Relation index, FtsQuery q, FtsRankStats *rs)
 		pfree(rs->idf);
 	}
 	rs->avgdl = meta.ndocs > 0 && meta.sumdoclen > 0 ? meta.sumdoclen / meta.ndocs : 1.0;	/* as fts_bm25_score */
+	/* as the scan does: bm25_topk_exact scores the length in the document */
 	rs->quantize = false;
-	for (s = 0; s < meta.nsegments; s++)
-		if (meta.segs[s].doclenstart != InvalidBlockNumber)
-			rs->quantize = true;
+	if (!fts_query_has_modifier(q))
+		for (s = 0; s < meta.nsegments; s++)
+			if (meta.segs[s].doclenstart != InvalidBlockNumber)
+				rs->quantize = true;
 }
 
 void

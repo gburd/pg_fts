@@ -24,8 +24,9 @@
  * (fts_merge() or VACUUM cleanup) folds pending docs into a new segment, and a
  * size-tiered merge compacts segments (dropping tombstoned docs).  Deletes are
  * recorded as per-segment livedocs tombstones by ambulkdelete.  All page writes
- * go through GenericXLog, so the index is crash-safe and replicated without a
- * custom resource manager.
+ * go through GenericXLog (except an unlogged index's init fork, see
+ * bm25_buildempty), so the index is crash-safe and replicated without a custom
+ * resource manager.
  *
  * Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
  *
@@ -47,6 +48,7 @@
 #include "access/generic_xlog.h"
 #include "access/transam.h"		/* ReadNextTransactionId (recycle gate) */
 #include "access/xlog.h"			/* RecoveryInProgress (maintenance-fn guard) */
+#include "access/xloginsert.h"	/* log_newpage_buffer (init fork) */
 #include "access/parallel.h"
 #include "access/reloptions.h"
 #include "access/relscan.h"
@@ -97,11 +99,11 @@
  * millions of JSON-log lines) can exceed 1 GB, especially when the final merge
  * concatenates a term's postings across several segments before dedup.
  *
- * Note: this only lifts the *byte-size* ceiling (>1 GB). The element
- * counts (nposts/npos, int) still cap at INT_MAX (~2.1 G postings/positions
- * per term); a single term that common would overflow the int counters (and
- * their doubling) first. Not hit even at 20M diverse docs; widen these counts
- * to int64 if a term ever approaches that df. */
+ * Note: this only lifts the *byte-size* ceiling (>1 GB).  A term's postings
+ * are counted in an int whose capacity doubles, so past 2^30 postings of one
+ * term in one segment the allocation fails; widen nposts/maxposts to int64 if
+ * a term ever approaches that df.  Its positions are capped instead: see
+ * bt_append_posting. */
 #define FTS_ALLOC_MAYBE_HUGE(sz) \
 	(((Size) (sz)) > MaxAllocSize \
 	 ? MemoryContextAllocHuge(CurrentMemoryContext, (sz)) \
@@ -378,6 +380,15 @@ make_termkey(TermKey *k, const char *term, int len)
 static void bt_append_posting(BM25BuildState *bs, BuildTerm *bt, ItemPointer tid,
 							  uint32 tf, uint32 doclen, const uint32 *pos, int npos);
 
+/*
+ * The longest term whose dictionary entry fits an empty dictionary page (8140
+ * bytes with 8 kB blocks).  Its dictionary-index entry has a smaller header, so
+ * that fits too.
+ */
+#define BM25_MAX_TERM_LEN \
+	((int) (BLCKSZ - MAXALIGN(SizeOfPageHeaderData) - \
+			MAXALIGN(sizeof(BM25PageOpaqueData)) - sizeof(BM25DictEntry)))
+
 static void
 add_posting(BM25BuildState *bs, const char *term, int len,
 			ItemPointer tid, uint32 tf, uint32 doclen,
@@ -388,6 +399,24 @@ add_posting(BM25BuildState *bs, const char *term, int len,
 	bool		found;
 	BuildTerm  *bt = NULL;
 	int			idx;
+
+	/*
+	 * Every term a build, insert, flush or merge writes passes through here
+	 * before the page it goes to exists.  A pending-list document cannot fail
+	 * this (a term that fits a pending page fits a dictionary page), so it never
+	 * blocks a flush.  The message must not quote the term: it is user data and
+	 * would reach the server log.
+	 */
+	StaticAssertStmt(offsetof(BM25DictIndexEntry, term) <= sizeof(BM25DictEntry),
+					 "BM25_MAX_TERM_LEN does not bound the dictionary-index entry");
+	if (len > BM25_MAX_TERM_LEN)
+		ereport(ERROR,
+				(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+				 errmsg("word is too long for an fts index (%d bytes, maximum %d)",
+						len, BM25_MAX_TERM_LEN),
+				 errdetail("The word is in the row at ctid (%u,%u).",
+						   ItemPointerGetBlockNumberNoCheck(tid),
+						   ItemPointerGetOffsetNumberNoCheck(tid))));
 
 	make_termkey(&key, term, len);
 	entry = (TermHashEntry *) hash_search(build_ht, &key, HASH_ENTER, &found);
@@ -487,13 +516,21 @@ bt_append_posting(BM25BuildState *bs, BuildTerm *bt, ItemPointer tid,
 	 * (checked between tuples in bm25_build_callback), which flushes before the
 	 * arena grows unbounded -- so this never materializes the whole corpus'
 	 * positions in one array.
+	 *
+	 * A merge has no such budget, and a very common word can pass INT_MAX
+	 * positions, more than bm25_decode_term can index in one term.  From there
+	 * on store none: phrases then recheck those documents in the heap.
 	 */
-	if (bs->want_positions && pos != NULL && npos == (int) tf && tf > 0)
+	if (bs->want_positions && pos != NULL && npos == (int) tf && tf > 0 &&
+		(int64) bt->npos + tf <= PG_INT32_MAX)
 	{
 		if (bt->npos + (int) tf > bt->maxpos)
 		{
-			while (bt->npos + (int) tf > bt->maxpos)
-				bt->maxpos *= 2;
+			int64		newmax = bt->maxpos;
+
+			while (bt->npos + (int) tf > newmax)
+				newmax *= 2;
+			bt->maxpos = (int) Min(newmax, PG_INT32_MAX);
 			bt->positions = (uint32 *) FTS_REALLOC_MAYBE_HUGE(bt->positions,
 												bt->maxpos * sizeof(uint32));
 		}
@@ -504,10 +541,11 @@ bt_append_posting(BM25BuildState *bs, BuildTerm *bt, ItemPointer tid,
 	}
 	else if (bt->posoff != NULL)
 	{
-		/* want positions but this posting has none (tf==0, or a source block
-		 * dropped them on a prior write): record an empty run + zero count so
-		 * posoff stays aligned with the posting index and the writer knows this
-		 * posting stores no positions (it will drop the block's positions). */
+		/* want positions but this posting has none (tf==0, a source block
+		 * dropped them on a prior write, or the term is full): record an empty
+		 * run + zero count so posoff stays aligned with the posting index and
+		 * the writer knows this posting stores no positions (it will drop the
+		 * block's positions). */
 		bt->posoff[bt->nposts] = (uint32) bt->npos;
 		bt->poscnt[bt->nposts] = 0;
 	}
@@ -531,6 +569,7 @@ static void bm25_add_segment_with_room(Relation index, const BM25SegMeta *seg,
 									   BM25PendingClear *pc);
 static void bm25_free_page(Relation index, BlockNumber blk);
 static bool bm25_page_recyclable(Relation index, Page page);
+static bool bm25_page_is_free(Page page);
 
 /*
  * Memory budget for the in-memory build state before it is flushed to a
@@ -805,6 +844,14 @@ bm25_build_callback(Relation index, ItemPointer tid, Datum *values,
  */
 #define BM25_OFFSET_FACTOR ((uint64) MaxHeapTuplesPerPage)
 
+/*
+ * Offsets run from 1 to MaxHeapTuplesPerPage inclusive, so block b owns docids
+ * b*factor+1 .. (b+1)*factor: subtract 1 before dividing, or the last offset
+ * decodes as offset 0 of the next block.
+ */
+#define BM25_DOCID_BLOCK(d) ((BlockNumber) (((d) - 1) / BM25_OFFSET_FACTOR))
+#define BM25_DOCID_OFFSET(d) ((OffsetNumber) (((d) - 1) % BM25_OFFSET_FACTOR + 1))
+
 static inline uint64
 bm25_tid_to_docid(ItemPointer tid)
 {
@@ -815,8 +862,8 @@ bm25_tid_to_docid(ItemPointer tid)
 static inline void
 bm25_docid_to_tid(uint64 docid, ItemPointer tid)
 {
-	BlockNumber blk = (BlockNumber) (docid / BM25_OFFSET_FACTOR);
-	OffsetNumber off = (OffsetNumber) (docid % BM25_OFFSET_FACTOR);
+	BlockNumber blk = BM25_DOCID_BLOCK(docid);
+	OffsetNumber off = BM25_DOCID_OFFSET(docid);
 
 	ItemPointerSet(tid, blk, off);
 }
@@ -1171,7 +1218,8 @@ bm25_decode_term(Relation index, BlockNumber firstblk, uint32 firstoff,
 					unsigned int pw = pstream[0];	/* FOR width byte */
 					Size		need;
 
-					if (sumtf < 0)
+					/* no writer stores more than INT_MAX positions of a term */
+					if (sumtf < 0 || sumtf > PG_INT32_MAX - parena_n)
 						need = MaxAllocSize + 1;	/* overflow -> force reject */
 					else
 						need = (pw == 0) ? 1
@@ -1205,7 +1253,8 @@ bm25_decode_term(Relation index, BlockNumber firstblk, uint32 firstoff,
 				 * likewise huge-safe (accumulated across the term's blocks). */
 				if (parena_n + sumtf > parena_cap)
 				{
-					parena_cap = Max(parena_cap * 2, parena_n + sumtf);
+					parena_cap = (int) Min(Max((int64) parena_cap * 2, parena_n + sumtf),
+										   PG_INT32_MAX);
 					parena = parena == NULL
 						? (uint32 *) FTS_ALLOC_MAYBE_HUGE((Size) parena_cap * sizeof(uint32))
 						: (uint32 *) FTS_REALLOC_MAYBE_HUGE(parena, (Size) parena_cap * sizeof(uint32));
@@ -1396,7 +1445,8 @@ bm25_alloc_scope_enter(Relation index, BM25AllocMode mode)
 
 		if (nblocks > 1)
 		{
-			bm25_alloc.lowfree = (BlockNumber *) palloc(sizeof(BlockNumber) * nblocks);
+			bm25_alloc.lowfree = (BlockNumber *)
+				FTS_ALLOC_MAYBE_HUGE(sizeof(BlockNumber) * nblocks);
 			for (blk = 1; blk < nblocks; blk++)	/* block 0 = metapage, never free */
 				if (GetRecordedFreeSpace(index, blk) >= BLCKSZ / 2)
 					bm25_alloc.lowfree[bm25_alloc.lowfree_n++] = blk;
@@ -1450,11 +1500,13 @@ bm25_new_buffer(Relation index)
 		{
 			if (!bm25_page_recyclable(index, BufferGetPage(buffer)))
 			{
-				/* a scan may still reference this just-freed page; leave it in
-				 * the FSM for a later allocation once its horizon passes */
-				LockBuffer(buffer, BUFFER_LOCK_UNLOCK);
-				ReleaseBuffer(buffer);
-				RecordFreeIndexPage(index, blk);
+				/* a scan may still reference this just-freed page: leave it in
+				 * the FSM for a later allocation once its horizon passes.  A
+				 * live page (an inserter took it after the list was gathered,
+				 * or the FSM is stale after a crash) must leave the FSM. */
+				if (!bm25_page_is_free(BufferGetPage(buffer)))
+					RecordUsedIndexPage(index, blk);
+				UnlockReleaseBuffer(buffer);
 				continue;
 			}
 			RecordUsedIndexPage(index, blk);
@@ -1477,13 +1529,19 @@ bm25_new_buffer(Relation index)
 		{
 			if (!bm25_page_recyclable(index, BufferGetPage(buffer)))
 			{
+				/* a live page that the FSM listed (stale after a crash):
+				 * GetFreeIndexPage has just taken it off, so leave it off */
+				if (!bm25_page_is_free(BufferGetPage(buffer)))
+				{
+					UnlockReleaseBuffer(buffer);
+					continue;
+				}
 				/* not yet safe to reuse (a concurrent scan could still be
-				 * reading it); re-record so it is handed out later, and try the
-				 * next free page.  Terminates: extension is the backstop when no
-				 * currently-recyclable free page exists. */
-				LockBuffer(buffer, BUFFER_LOCK_UNLOCK);
-				ReleaseBuffer(buffer);
+				 * reading it): re-record it for later, and extend.  Under the
+				 * page lock, or a merge could take the page in between and it
+				 * would be live and listed as free. */
 				RecordFreeIndexPage(index, blk);
+				UnlockReleaseBuffer(buffer);
 				break;
 			}
 			return buffer;		/* got it */
@@ -1675,19 +1733,12 @@ bm25_meta_upcast_page(Page page)
 		((char *) m + sizeof(BM25MetaPageData)) - (char *) page;
 }
 
+/* Fill an empty index's metapage image. */
 static void
-bm25_init_metapage(Relation index)
+bm25_fill_metapage(Page page)
 {
-	Buffer		buffer;
-	GenericXLogState *state;
-	Page		page;
 	BM25MetaPageData *meta;
 
-	buffer = bm25_new_buffer(index);
-	Assert(BufferGetBlockNumber(buffer) == BM25_METAPAGE_BLKNO);
-
-	state = GenericXLogStart(index);
-	page = GenericXLogRegisterBuffer(state, buffer, GENERIC_XLOG_FULL_IMAGE);
 	bm25_init_page(page, BM25_META);
 	meta = BM25PageGetMeta(page);
 	MemSet(meta, 0, sizeof(BM25MetaPageData));
@@ -1701,6 +1752,19 @@ bm25_init_metapage(Relation index)
 	meta->npending = 0;
 	((PageHeader) page)->pd_lower =
 		((char *) meta + sizeof(BM25MetaPageData)) - (char *) page;
+}
+
+static void
+bm25_init_metapage(Relation index)
+{
+	Buffer		buffer;
+	GenericXLogState *state;
+
+	buffer = bm25_new_buffer(index);
+	Assert(BufferGetBlockNumber(buffer) == BM25_METAPAGE_BLKNO);
+
+	state = GenericXLogStart(index);
+	bm25_fill_metapage(GenericXLogRegisterBuffer(state, buffer, GENERIC_XLOG_FULL_IMAGE));
 	GenericXLogFinish(state);
 	UnlockReleaseBuffer(buffer);
 }
@@ -2992,16 +3056,16 @@ bm25_doclen_slots_from(const BM25Doclens *dp, Size budget,
 
 	if (d.n == 0)
 		return false;
-	minblk = (BlockNumber) (d.docids[0] / BM25_OFFSET_FACTOR);
-	maxblk = (BlockNumber) (d.docids[d.n - 1] / BM25_OFFSET_FACTOR);
+	minblk = BM25_DOCID_BLOCK(d.docids[0]);
+	maxblk = BM25_DOCID_BLOCK(d.docids[d.n - 1]);
 	nblk = maxblk - minblk + 1;
 	/* pass 1: max offset per heap block -> base[] prefix sums */
 	base = (uint32 *) FTS_ALLOC_MAYBE_HUGE((Size) (nblk + 1) * sizeof(uint32));
 	memset(base, 0, (Size) (nblk + 1) * sizeof(uint32));
 	for (j = 0; j < d.n; j++)
 	{
-		uint32		bi = (uint32) (d.docids[j] / BM25_OFFSET_FACTOR) - minblk;
-		uint32		off = (uint32) (d.docids[j] % BM25_OFFSET_FACTOR);
+		uint32		bi = BM25_DOCID_BLOCK(d.docids[j]) - minblk;
+		uint32		off = BM25_DOCID_OFFSET(d.docids[j]);
 
 		if (off > base[bi + 1])
 			base[bi + 1] = off;	/* temporarily: max offset of block bi */
@@ -3020,8 +3084,8 @@ bm25_doclen_slots_from(const BM25Doclens *dp, Size budget,
 	memset(byt, 0, Max(nslot, 1));
 	for (j = 0; j < d.n; j++)
 	{
-		uint32		bi = (uint32) (d.docids[j] / BM25_OFFSET_FACTOR) - minblk;
-		uint32		off = (uint32) (d.docids[j] % BM25_OFFSET_FACTOR);
+		uint32		bi = BM25_DOCID_BLOCK(d.docids[j]) - minblk;
+		uint32		off = BM25_DOCID_OFFSET(d.docids[j]);
 
 		if (off >= 1)
 			byt[base[bi] + off - 1] = d.bytes[j];
@@ -3608,8 +3672,8 @@ bm25_doclen_cursor_lookup(BM25DoclenCursor *c, uint64 docid)
 	 * = 0 takes effect immediately in a session whose cache is already built. */
 	if (c->slot_nblk > 0 && pg_fts_doclen_cache_mb > 0)
 	{
-		uint64		bi = docid / BM25_OFFSET_FACTOR;
-		uint32		off = (uint32) (docid % BM25_OFFSET_FACTOR);
+		uint64		bi = BM25_DOCID_BLOCK(docid);
+		uint32		off = BM25_DOCID_OFFSET(docid);
 		uint32		idx;
 
 		if (bi < c->slot_minblk || bi - c->slot_minblk >= c->slot_nblk || off == 0)
@@ -4039,7 +4103,10 @@ bm25_write_segment(Relation index, BM25BuildState *bs, BM25SegMeta *seg)
  * hit the old hard error here.)
  *
  * A pending flush passes pc: its documents are already in the totals, and the
- * sealed pages leave the pending list in the same update (see below).
+ * sealed pages leave the pending list in the same update (see below).  Such a
+ * flush can produce a segment with no terms (every document was empty), which
+ * gets no directory entry: merges cannot combine it with anything, so entries
+ * like that would fill the directory for good.
  */
 static bool
 bm25_meta_add_segment(Relation index, const BM25SegMeta *seg, BM25PendingClear *pc)
@@ -4054,14 +4121,17 @@ bm25_meta_add_segment(Relation index, const BM25SegMeta *seg, BM25PendingClear *
 	page = GenericXLogRegisterBuffer(state, buf, 0);
 	bm25_meta_upcast_page(page);	/* v3 -> v4 in-place before any struct write */
 	m = BM25PageGetMeta(page);
-	if (m->nsegments >= BM25_MAX_SEGMENTS)
+	if (seg->dictstart != InvalidBlockNumber)
 	{
-		GenericXLogAbort(state);
-		UnlockReleaseBuffer(buf);
-		return false;			/* directory full: caller merges + retries */
+		if (m->nsegments >= BM25_MAX_SEGMENTS)
+		{
+			GenericXLogAbort(state);
+			UnlockReleaseBuffer(buf);
+			return false;		/* directory full: caller merges + retries */
+		}
+		m->segs[m->nsegments] = *seg;
+		m->nsegments++;
 	}
-	m->segs[m->nsegments] = *seg;
-	m->nsegments++;
 	m->generation++;			/* directory changed: invalidate concurrent scan snapshots */
 	if (pc == NULL)
 	{
@@ -4475,10 +4545,11 @@ merge_source_open(Relation index, const BM25SegMeta *seg, MergeSource *src,
 				cap = 0;		/* empty map: nothing to decode */
 			else
 				cap = mx + 1;
-			/* alloc-ok: (max tombstoned docid)/8 bytes, bounded by the heap we are
-			 * already streaming; ~8 MB for a 2M-row table's docid space */
-			src->tombdense = cap ? (uint8 *) MemoryContextAllocZero(src->ctx,
-																	(Size) ((cap + 7) / 8))
+			/* (max tombstoned docid)/8 bytes: ~36 per heap page, so over 1 GB
+			 * for a table past ~225 GB */
+			src->tombdense = cap ? (uint8 *)
+				MemoryContextAllocExtended(src->ctx, (Size) ((cap + 7) / 8),
+										   MCXT_ALLOC_HUGE | MCXT_ALLOC_ZERO)
 				: NULL;
 			src->tombdense_n = cap;
 			for (v = sm_next_member(&src->tomb, (uint64_t) -1, &cur);
@@ -4783,8 +4854,8 @@ bm25_merge_segments_streaming(Relation index, const BM25SegMeta *chosen,
 				{
 					/* the C1 slot lookup (bm25_doclen_cursor_lookup's fast path) */
 					uint64		dv = bm25_tid_to_docid(&post[k].tid);
-					uint64		bi = dv / BM25_OFFSET_FACTOR;
-					uint32		off = (uint32) (dv % BM25_OFFSET_FACTOR);
+					uint64		bi = BM25_DOCID_BLOCK(dv);
+					uint32		off = BM25_DOCID_OFFSET(dv);
 
 					doclen = 0;
 					if (bi >= s->slot_minblk && bi - s->slot_minblk < s->slot_nblk && off >= 1)
@@ -4970,6 +5041,18 @@ bm25_free_page(Relation index, BlockNumber blk)
 }
 
 /*
+ * Is this page free, whatever its horizon?  The page itself is the authority:
+ * the FSM is a hint that is not WAL-logged, so after a crash or on a promoted
+ * standby it can list live pages as free and miss freed ones.  `page` must be
+ * pinned + locked.
+ */
+static bool
+bm25_page_is_free(Page page)
+{
+	return PageIsNew(page) || (BM25PageGetOpaque(page)->flags & BM25_FREED) != 0;
+}
+
+/*
  * May a page fetched from the free list be reused now?  True if it was not
  * gated by this mechanism (old-format free page, or a brand-new page), or if
  * its free-XID stamp is old enough that no in-progress scan can still hold a
@@ -5011,11 +5094,10 @@ bm25_page_recyclable(Relation index, Page page)
 	 * self-deadlock on its buffer lock at row 1,184 of a 5,000-row churn round.
 	 *
 	 * Cost of the stricter rule: a page freed by a build older than the FREED
-	 * flag is no longer reusable via the free list.  It is still reclaimed by
-	 * bm25_truncate_free_tail when it sits in the tail, which is where old
-	 * frees accumulate.  Safety over that corner.
+	 * flag looks live, so it is neither reused nor truncated until a REINDEX.
+	 * Safety over that corner.
 	 */
-	if (!(op->flags & BM25_FREED))
+	if (!bm25_page_is_free(page))
 		return false;
 
 	if ((bm25_alloc.lowfree != NULL || bm25_alloc.extend_only) &&
@@ -5398,7 +5480,8 @@ bm25_merge_selected(Relation index, const uint32 *sel, uint32 nsel)
 			for (j = 0; j < m->nsegments; j++)
 				if (!consumed[j])
 					kept[nkept++] = m->segs[j];
-			kept[nkept++] = newseg;	/* append the merged segment */
+			if (newseg.dictstart != InvalidBlockNumber)	/* else every document was dead */
+				kept[nkept++] = newseg;	/* append the merged segment */
 			memcpy(m->segs, kept, nkept * sizeof(BM25SegMeta));
 			m->nsegments = nkept;
 			m->generation++;	/* directory changed: invalidate concurrent scan snapshots */
@@ -5648,7 +5731,7 @@ bm25_merge_all_parallel(Relation index, int request)
 		}
 		/* append each merged group's new segment */
 		for (g = 0; g < ngroups; g++)
-			if (ms->outvalid[g])
+			if (ms->outvalid[g] && ms->outseg[g].dictstart != InvalidBlockNumber)
 				kept[nkept++] = ms->outseg[g];
 
 		memcpy(m->segs, kept, nkept * sizeof(BM25SegMeta));
@@ -5670,14 +5753,57 @@ bm25_merge_all_parallel(Relation index, int request)
 	return true;
 }
 
+/*
+ * Drop directory entries for segments with no terms; true if there were any.
+ * Releases before 1.18.8 published one for each flush of only empty documents
+ * and for each merge of only dead ones.  They own no pages, and merges skip
+ * them, so 128 of them left no slot that a merge could free.  Removing an entry
+ * shifts the ones after it, and bulkdelete addresses entries by position, so
+ * the caller must hold the maintenance lock.
+ */
+static bool
+bm25_drop_empty_segments(Relation index)
+{
+	Buffer		mb = bm25_readbuf(index, BM25_METAPAGE_BLKNO);
+	BM25MetaPageData meta;
+	GenericXLogState *state;
+	Page		mp;
+	BM25MetaPageData *m;
+	uint32		nkept = 0;
+	uint32		i;
+
+	bm25_assert_merge_serialized(index);
+	LockBuffer(mb, BUFFER_LOCK_EXCLUSIVE);
+	bm25_meta_from_page(BufferGetPage(mb), &meta);
+	for (i = 0; i < meta.nsegments; i++)
+		if (meta.segs[i].dictstart != InvalidBlockNumber)
+			meta.segs[nkept++] = meta.segs[i];
+	if (nkept == meta.nsegments)
+	{
+		UnlockReleaseBuffer(mb);
+		return false;
+	}
+	state = GenericXLogStart(index);
+	mp = GenericXLogRegisterBuffer(state, mb, 0);
+	bm25_meta_upcast_page(mp);	/* v3 -> v4 before struct write */
+	m = BM25PageGetMeta(mp);
+	memcpy(m->segs, meta.segs, nkept * sizeof(BM25SegMeta));
+	m->nsegments = nkept;
+	m->generation++;			/* directory changed: invalidate concurrent scan snapshots */
+	GenericXLogFinish(state);
+	UnlockReleaseBuffer(mb);
+	return true;
+}
+
 static bool
 bm25_merge_all(Relation index, bool try_parallel)
 {
-	bool		didwork = false;
+	bool		didwork;
 	int			guard;
 	BM25AllocCtx prev_alloc;
 
 	bm25_assert_merge_serialized(index);
+	didwork = bm25_drop_empty_segments(index);
 
 	/*
 	 * Try a parallel merge first (unless already inside a parallel operation,
@@ -5692,7 +5818,8 @@ bm25_merge_all(Relation index, bool try_parallel)
 	 * merge tail is a single-output-write cost, not a parallelism-partition
 	 * one -- see ROADMAP.md (codec / streamed-write direction).
 	 */
-	if (try_parallel && !IsInParallelMode() && max_parallel_maintenance_workers > 0)
+	if (try_parallel && !IsInParallelMode() && max_parallel_maintenance_workers > 0 &&
+		!RelationUsesLocalBuffers(index))	/* workers cannot read a temporary table */
 	{
 		int			request = Min(max_parallel_maintenance_workers,
 								 max_parallel_workers);
@@ -6004,21 +6131,46 @@ bm25_truncate_lock(Relation index, bool *took)
 	return true;
 }
 
-/* The start of the contiguous run of free blocks at the end of the file
- * (nblocks if there is none).  Reads the FSM only; cancel-safe. */
+/*
+ * The start of the contiguous run of free blocks at the end of the file
+ * (nblocks if there is none), looking no further down than `floor`.  Reads the
+ * pages, not the FSM: truncating on the FSM's word cut live pages off after a
+ * crash (see bm25_page_is_free).  With `yield`, stops early when another session
+ * waits for our lock; what was read so far is still a free tail.
+ */
 static BlockNumber
-bm25_free_tail_start(Relation index, BlockNumber nblocks, BlockNumber floor)
+bm25_free_tail_start(Relation index, BlockNumber nblocks, BlockNumber floor,
+					 bool yield)
 {
 	BlockNumber truncpoint = nblocks;
-	BlockNumber blk;
+	BlockNumber prefetched = nblocks;
 
-	for (blk = nblocks; blk > floor; blk--)
+	while (truncpoint > floor)
 	{
+		BlockNumber blk = truncpoint - 1;
+		Buffer		buf;
+		bool		isfree;
+
 		CHECK_FOR_INTERRUPTS();
-		if (GetRecordedFreeSpace(index, blk - 1) >= BLCKSZ / 2)
-			truncpoint = blk - 1;	/* free -> part of the truncatable tail */
-		else
-			break;				/* first live block from the end; stop */
+		/* reading backwards defeats the kernel's read-ahead: ask for each
+		 * aligned run of 32 blocks in ascending order, as heap VACUUM does */
+		if (blk < prefetched)
+		{
+			BlockNumber p;
+
+			if (yield && LockHasWaitersRelation(index, AccessExclusiveLock))
+				break;
+			prefetched = Max(blk & ~((BlockNumber) 31), floor);
+			for (p = prefetched; p < blk; p++)
+				PrefetchBuffer(index, MAIN_FORKNUM, p);
+		}
+		buf = bm25_readbuf(index, blk);
+		LockBuffer(buf, BUFFER_LOCK_SHARE);
+		isfree = bm25_page_is_free(BufferGetPage(buf));
+		UnlockReleaseBuffer(buf);
+		if (!isfree)
+			break;
+		truncpoint = blk;
 	}
 	return truncpoint;
 }
@@ -6033,14 +6185,16 @@ bm25_truncate_free_tail_to(Relation index, BlockNumber floor)
 	BlockNumber truncpoint;
 	bool		took;
 
-	/* unlocked look first: most calls find no free tail and take no lock */
-	if (bm25_free_tail_start(index, nblocks, floor) >= nblocks)
+	/* unlocked look at the last block first: most calls find it live and take
+	 * no lock */
+	if (nblocks <= floor ||
+		bm25_free_tail_start(index, nblocks, nblocks - 1, false) >= nblocks)
 		return nblocks;
 	if (!bm25_truncate_lock(index, &took))
 		return nblocks;
-	/* recompute under the lock: the file and the FSM may have moved */
+	/* the file may have grown, and the tail been reused, before the lock */
 	nblocks = RelationGetNumberOfBlocks(index);
-	truncpoint = bm25_free_tail_start(index, nblocks, floor);
+	truncpoint = bm25_free_tail_start(index, nblocks, floor, took);
 	if (truncpoint < nblocks)
 	{
 		FreeSpaceMapVacuumRange(index, truncpoint, nblocks);
@@ -6214,7 +6368,7 @@ bm25_vacuum_compact(Relation index)
 	BlockNumber startblocks;
 	BlockNumber nblocks;
 	BlockNumber prevblocks;
-	bool		didwork = false;
+	bool		didwork;
 	bool		expunge;
 	int			pass;
 
@@ -6259,6 +6413,7 @@ bm25_vacuum_compact(Relation index)
 	 */
 	startblocks = RelationGetNumberOfBlocks(index);
 	prevblocks = startblocks;
+	didwork = bm25_drop_empty_segments(index);
 
 	/*
 	 * Tombstones on a compacted index (ROADMAP I25).  An index that is one
@@ -6414,6 +6569,7 @@ bm25_merge_segments(Relation index)
 	BM25AllocCtx prev_alloc;
 
 	bm25_assert_merge_serialized(index);
+	(void) bm25_drop_empty_segments(index);
 
 	/*
 	 * Leveled (HanoiDB/LSM) compaction: each pass, assign every live segment a
@@ -6600,6 +6756,7 @@ typedef struct BM25Shared
 	slock_t		mutex;
 	int			nparticipantsdone;
 	double		reltuples;
+	bool		brokenhotchain; /* a worker met a broken HOT chain */
 	/* ParallelTableScanDescData follows (alignment: allocated separately) */
 }			BM25Shared;
 
@@ -6713,6 +6870,8 @@ bm25_parallel_build_main(dsm_segment *seg, shm_toc *toc)
 	SpinLockAcquire(&bm25shared->mutex);
 	bm25shared->nparticipantsdone++;
 	bm25shared->reltuples += reltuples;
+	if (indexInfo->ii_BrokenHotChain)
+		bm25shared->brokenhotchain = true;
 	SpinLockRelease(&bm25shared->mutex);
 	ConditionVariableSignal(&bm25shared->workersdonecv);
 
@@ -6791,6 +6950,7 @@ bm25_begin_parallel(Relation heap, Relation index, bool isconcurrent,
 	bm25shared->isconcurrent = isconcurrent;
 	bm25shared->nparticipantsdone = 0;
 	bm25shared->reltuples = 0.0;
+	bm25shared->brokenhotchain = false;
 	ConditionVariableInit(&bm25shared->workersdonecv);
 	SpinLockInit(&bm25shared->mutex);
 
@@ -6840,10 +7000,12 @@ bm25_begin_parallel(Relation heap, Relation index, bool isconcurrent,
 /*
  * Wait for all workers to finish, accumulate their I/O stats + tuple count,
  * and tear down.  Returns the total heap tuples the workers scanned (read from
- * the DSM before it is unmapped).
+ * the DSM before it is unmapped).  Sets indexInfo->ii_BrokenHotChain if any
+ * worker met a broken HOT chain: index_build() then keeps the index from
+ * snapshots old enough to need a row version that it lacks.
  */
 static double
-bm25_end_parallel(BM25Leader *bm25leader)
+bm25_end_parallel(BM25Leader *bm25leader, IndexInfo *indexInfo)
 {
 	int			i;
 	double		worker_tuples;
@@ -6853,8 +7015,10 @@ bm25_end_parallel(BM25Leader *bm25leader)
 	for (i = 0; i < bm25leader->pcxt->nworkers_launched; i++)
 		InstrAccumParallelQuery(&bm25leader->bufferusage[i], &bm25leader->walusage[i]);
 
-	/* read the workers' accumulated tuple count while the DSM is still mapped */
+	/* read what the workers reported while the DSM is still mapped */
 	worker_tuples = bm25leader->bm25shared->reltuples;
+	if (bm25leader->bm25shared->brokenhotchain)
+		indexInfo->ii_BrokenHotChain = true;
 
 	if (IsMVCCSnapshot(bm25leader->snapshot))
 		UnregisterSnapshot(bm25leader->snapshot);
@@ -6919,7 +7083,7 @@ bm25_build(Relation heap, Relation index, IndexInfo *indexInfo)
 		bm25_build_flush_segment(index, &bs);
 
 		/* add the workers' tuple counts BEFORE tearing down the DSM */
-		reltuples += bm25_end_parallel(bm25leader);
+		reltuples += bm25_end_parallel(bm25leader, indexInfo);
 
 		/*
 		 * Finalize the participants' segments.  Rather than always collapsing to
@@ -6972,10 +7136,25 @@ bm25_build(Relation heap, Relation index, IndexInfo *indexInfo)
 	return result;
 }
 
+/*
+ * Write an unlogged index's init fork: an empty index, which crash recovery
+ * copies over the main fork.  This is the one page not written through
+ * GenericXLog, which logs nothing for an unlogged relation: the init fork must
+ * be logged all the same, or a crash before the next checkpoint leaves it empty.
+ */
 static void
 bm25_buildempty(Relation index)
 {
-	bm25_init_metapage(index);
+	Buffer		buffer = ExtendBufferedRel(BMR_REL(index), INIT_FORKNUM, NULL,
+										   EB_SKIP_EXTENSION_LOCK | EB_LOCK_FIRST);
+
+	Assert(BufferGetBlockNumber(buffer) == BM25_METAPAGE_BLKNO);
+	START_CRIT_SECTION();
+	bm25_fill_metapage(BufferGetPage(buffer));
+	MarkBufferDirty(buffer);
+	log_newpage_buffer(buffer, true);
+	END_CRIT_SECTION();
+	UnlockReleaseBuffer(buffer);
 }
 
 /*
@@ -8490,6 +8669,23 @@ bm25_maintenance_guard(Oid indexoid, const char *fname)
 					   get_rel_name(indexoid));
 }
 
+/* The open relation must be an fts index that has storage of its own. */
+static void
+bm25_check_maintainable(Relation index)
+{
+	if (index->rd_rel->relam != get_index_am_oid("fts", true))
+		ereport(ERROR,
+				(errcode(ERRCODE_WRONG_OBJECT_TYPE),
+				 errmsg("\"%s\" is not an fts index",
+						RelationGetRelationName(index))));
+	if (index->rd_rel->relkind != RELKIND_INDEX)
+		ereport(ERROR,
+				(errcode(ERRCODE_WRONG_OBJECT_TYPE),
+				 errmsg("\"%s\" is a partitioned index",
+						RelationGetRelationName(index)),
+				 errhint("Call the function on the index of each partition.")));
+}
+
 /* fts_merge(regclass) -> bool : merge the pending list on demand */
 Datum
 fts_merge(PG_FUNCTION_ARGS)
@@ -8500,11 +8696,7 @@ fts_merge(PG_FUNCTION_ARGS)
 
 	bm25_maintenance_guard(indexoid, "fts_merge");
 	index = index_open(indexoid, ShareUpdateExclusiveLock);
-	if (index->rd_rel->relam != get_index_am_oid("fts", true))
-		ereport(ERROR,
-				(errcode(ERRCODE_WRONG_OBJECT_TYPE),
-				 errmsg("\"%s\" is not an fts index",
-						RelationGetRelationName(index))));
+	bm25_check_maintainable(index);
 	/* serialize against a concurrent flush/merge/compact (autovacuum cleanup or
 	 * another fts_merge/fts_vacuum): the index SUEL does not conflict with
 	 * autovacuum's TABLE lock, so this page lock is the mutex.  Blocking. */
@@ -8559,11 +8751,7 @@ fts_vacuum(PG_FUNCTION_ARGS)
 
 	bm25_maintenance_guard(indexoid, "fts_vacuum");
 	index = index_open(indexoid, AccessExclusiveLock);
-	if (index->rd_rel->relam != get_index_am_oid("fts", true))
-		ereport(ERROR,
-				(errcode(ERRCODE_WRONG_OBJECT_TYPE),
-				 errmsg("\"%s\" is not an fts index",
-						RelationGetRelationName(index))));
+	bm25_check_maintainable(index);
 	/* AccessExclusiveLock on the index blocks scans/inserts on it, but NOT
 	 * autovacuum's cleanup (which locks the table) -- so still take the
 	 * maintenance mutex.  Blocking. */

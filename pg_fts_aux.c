@@ -22,6 +22,7 @@
 
 #include "pg_fts.h"
 #include "lib/stringinfo.h"
+#include "miscadmin.h"
 #include "utils/builtins.h"
 
 static inline bool
@@ -74,6 +75,7 @@ tokenize_and_mark(const char *src, int len, FtsQuery q,
 		char	   *folded;
 		bool		matched;
 
+		CHECK_FOR_INTERRUPTS();
 		while (i < len && !is_token_byte((unsigned char) src[i]))
 			i++;
 		/* emit separator run as a non-matching "token" span */
@@ -92,6 +94,14 @@ tokenize_and_mark(const char *src, int len, FtsQuery q,
 		folded = fold_token(src + tokstart, toklen, &foldedlen);
 		matched = query_has_term(q, folded, foldedlen);
 		pfree(folded);
+		if (!matched)
+		{
+			/* a query made with a configuration has its dictionaries' folding,
+			 * which differs for non-ASCII letters in a C-locale database */
+			folded = fts_dict_fold(src + tokstart, toklen, &foldedlen);
+			matched = query_has_term(q, folded, foldedlen);
+			pfree(folded);
+		}
 
 		sink(ctx, src, tokstart, i, matched);
 	}
@@ -202,7 +212,8 @@ fts_snippet(PG_FUNCTION_ARGS)
 	const char *src = VARDATA_ANY(doc);
 	SnipCtx		ctx;
 	int			best_start = 0;
-	int			best_hits = -1;
+	int			best_hits = 0;
+	int			hits = 0;
 	int			i;
 	StringInfoData out;
 	text	   *result;
@@ -220,22 +231,18 @@ fts_snippet(PG_FUNCTION_ARGS)
 		PG_RETURN_TEXT_P(cstring_to_text(""));
 	}
 
-	/* slide a maxtok-token window, choosing the one with the most matches */
+	/* slide a maxtok-token window, choosing the first with the most matches */
+	maxtok = Min(maxtok, ctx.n);
 	for (i = 0; i < ctx.n; i++)
 	{
-		int			hits = 0;
-		int			j;
-
-		for (j = i; j < ctx.n && j < i + maxtok; j++)
-			if (ctx.toks[j].matched)
-				hits++;
-		if (hits > best_hits)
+		hits += ctx.toks[i].matched;
+		if (i >= maxtok)
+			hits -= ctx.toks[i - maxtok].matched;
+		if (i >= maxtok - 1 && hits > best_hits)
 		{
 			best_hits = hits;
-			best_start = i;
+			best_start = i - maxtok + 1;
 		}
-		if (i + maxtok >= ctx.n)
-			break;
 	}
 
 	initStringInfo(&out);

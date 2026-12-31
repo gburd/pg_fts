@@ -1913,7 +1913,7 @@ SELECT ftsdoc_out('the quick brown fox'::ftsdoc) AS bare_cast_still_analyzes;
 SELECT $$'ok':1 'unterminated:1$$::ftsdoc;             -- ERROR: unterminated quoted term
 SELECT $$'ok':1 'a':0$$::ftsdoc;                       -- ERROR: tf must be >= 1
 SELECT $$'b':1@2 'a':1@1$$::ftsdoc;                    -- ERROR: terms not sorted
-SELECT $$'a':2@5,5$$::ftsdoc;                          -- ERROR: positions not ascending
+SELECT $$'a':2@5,4$$::ftsdoc;                          -- ERROR: positions not ascending
 SELECT $$'a':2@1$$::ftsdoc;                            -- ERROR: fewer positions than tf
 
 DROP TABLE rt2;
@@ -2435,7 +2435,7 @@ SELECT '(dog OR canine) w/10 bite'::ftsquery::text::ftsquery::text = '(dog OR ca
 SELECT $$'and' p/5 'or'$$::ftsquery::text AS literal_keywords;
 SELECT to_ftsquery('"w/5 dog"')::text::ftsquery::text = to_ftsquery('"w/5 dog"')::text AS proximity_word_in_phrase;
 SELECT to_ftsquery('NEAR(w/5 dog, 10)')::text::ftsquery::text = to_ftsquery('NEAR(w/5 dog, 10)')::text AS proximity_word_in_near;
-SELECT to_ftsquery('w/5a')::text = to_ftsquery($$'w/5a'$$)::text AS proximity_prefix_word;
+SELECT to_ftsquery('simple', 'w/5a')::text = to_ftsquery('simple', $$'w/5a'$$)::text AS proximity_prefix_word;
 SELECT to_ftsquery('O''Brien')::text = to_ftsquery('O Brien')::text AS apostrophe_word;
 SELECT to_ftsquery('"attorney''s fees"')::text = to_ftsquery('"attorney s fees"')::text AS apostrophe_phrase;
 -- empty input -> empty query

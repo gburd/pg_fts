@@ -74,6 +74,18 @@ SELECT best(array_agg(id)) AS row_locks FROM
   (SELECT id FROM ap WHERE to_ftsdoc('simple', body) @@@ to_ftsquery('simple', 'alpha | beta')
     ORDER BY to_ftsdoc('simple', body) <=> to_ftsquery('simple', 'alpha | beta') LIMIT 10 FOR UPDATE) s;
 
+-- a prefix query is scored by another path in the scan: same distances
+SET enable_seqscan = off; SET enable_bitmapscan = off; SET enable_sort = off;
+CREATE TEMP TABLE pre AS SELECT id, to_ftsdoc('simple', body) <=> to_ftsquery('simple', 'alph* | beta') AS dist FROM ap
+  WHERE to_ftsdoc('simple', body) @@@ to_ftsquery('simple', 'alph* | beta')
+  ORDER BY to_ftsdoc('simple', body) <=> to_ftsquery('simple', 'alph* | beta');
+RESET enable_seqscan; RESET enable_bitmapscan; RESET enable_sort;
+SET enable_indexscan = off;
+SELECT count(*) AS rows, count(*) FILTER (WHERE abs(p.dist - s.dist) > 1e-12) AS prefix_differs FROM pre p JOIN
+  (SELECT id, to_ftsdoc('simple', body) <=> to_ftsquery('simple', 'alph* | beta') AS dist FROM ap
+    WHERE to_ftsdoc('simple', body) @@@ to_ftsquery('simple', 'alph* | beta')) s USING (id);
+RESET enable_indexscan;
+
 -- the ORDER BY query comes from a column or a subquery (both crashed the server)
 SELECT count(*) AS by_column FROM (SELECT id FROM ap
   WHERE to_ftsdoc('simple', body) @@@ to_ftsquery('simple', 'beta')
