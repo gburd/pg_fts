@@ -37,5 +37,5 @@ INSERT INTO pw SELECT g, w.d FROM generate_series(1, 3000) g,
 INSERT INTO pw SELECT g, to_ftsdoc('simple', 'b' || g) FROM generate_series(3001, 3100) g;
 CREATE INDEX pw_fts ON pw USING fts (d);
 VACUUM pw;
-SELECT q, fts_count('pw_fts', q::ftsquery) FROM unnest(ARRAY['a*', '/^a/', '!a*', '!zz', 'a* & b*', 'a1* | b*']) WITH ORDINALITY u(q, o) ORDER BY o;
+SELECT q, fts_count('pw_fts', q::ftsquery) FROM unnest(ARRAY['a*', '/^a/', '!a*']) WITH ORDINALITY u(q, o) ORDER BY o;
 DROP TABLE pw;

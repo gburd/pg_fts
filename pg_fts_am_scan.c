@@ -24,6 +24,7 @@
  *-------------------------------------------------------------------------
  */
 
+#include "storage/predicate.h"
 #include "utils/rls.h"
 
 /* A materialized, sorted, duplicate-free set of TIDs. */
@@ -4137,6 +4138,8 @@ bm25_open_readable(Oid indexoid)
 					 errhint("Query the table with @@@ and <=> instead.")));
 		aclcheck_error(ACLCHECK_NO_PRIV, OBJECT_TABLE, table);
 	}
+	/* index_beginscan() does this for an index scan */
+	PredicateLockRelation(index, GetActiveSnapshot());
 	return index;
 }
 
@@ -7864,21 +7867,73 @@ bm25_count_dictdf_fastpath(Relation index, FtsQuery q)
 	if (bm25_read_meta_generation(index) != gen0)
 		return -1;
 
+	/* the count depends on every row the index covers and has read none */
+	heap = table_open(index->rd_index->indrelid, AccessShareLock);
+	PredicateLockRelation(heap, GetActiveSnapshot());
+	table_close(heap, AccessShareLock);
 	return (int64) sumdf;
+}
+
+/*
+ * How many of the sorted, distinct TIDs are visible to the snapshot.  With
+ * `usevm`, those on a page the visibility map marks all-visible are counted
+ * without reading it; the map is asked once per page.
+ */
+static int64
+bm25_count_tids(Relation heap, TidSet set, Snapshot snap, bool usevm)
+{
+	IndexFetchTableData *fetch;
+	TupleTableSlot *slot = table_slot_create(heap, NULL);
+	Buffer		vmbuf = InvalidBuffer;
+	BlockNumber lastblk = InvalidBlockNumber;
+	bool		lastvis = false;
+	int64		count = 0;
+	int			i;
+
+#if PG_VERSION_NUM >= 190000
+	fetch = table_index_fetch_begin(heap, SO_NONE);
+#else
+	fetch = table_index_fetch_begin(heap);
+#endif
+	for (i = 0; i < set.n; i++)
+	{
+		ItemPointerData tid = set.tids[i];
+		BlockNumber blk = ItemPointerGetBlockNumber(&tid);
+		bool		call_again = false,
+					all_dead = false;
+
+		if (usevm && blk != lastblk)
+		{
+			CHECK_FOR_INTERRUPTS();
+			lastvis = VM_ALL_VISIBLE(heap, blk, &vmbuf);
+			lastblk = blk;
+			/* rows counted unread are read all the same, as in an index-only
+			 * scan; the fetch below locks the rows it finds itself */
+			if (lastvis)
+				PredicateLockPage(heap, blk, snap);
+		}
+		if (lastvis)
+		{
+			count++;
+			continue;
+		}
+		CHECK_FOR_INTERRUPTS();
+		if (table_index_fetch_tuple(fetch, &tid, snap, slot, &call_again, &all_dead))
+			count++;
+		ExecClearTuple(slot);
+	}
+	table_index_fetch_end(fetch);
+	ExecDropSingleTupleTableSlot(slot);
+	if (vmbuf != InvalidBuffer)
+		ReleaseBuffer(vmbuf);
+	return count;
 }
 
 /*
  * bm25_count_visible: MVCC-correct count of documents matching `q`, computed in
  * bulk from the index without the per-tuple executor round-trips of an
- * index(-only) scan.  Collect the matching TIDs (sorted), then count those
- * visible to the snapshot: on an all-visible heap page (visibility map) the
- * whole run of TIDs counts without touching the heap; only pages the VM does
- * not mark all-visible are probed with table_index_fetch_tuple.  This is the
- * count-pushdown path the CustomScan uses to answer count(*) at index speed.
- * The candidates the index cannot decide (fuzzy/regex funnel, weight-restricted
- * terms, phrase/NEAR candidates whose positions were not stored) are rechecked
- * by bm25_recheck_exact() (recomputing the heap ftsdoc and re-running @@@)
- * before the visibility count; the exact matches only need visibility.
+ * index(-only) scan: collect the exact match set, then count the visible ones.
+ * The caller has predicate-locked the index.
  */
 static int64
 bm25_count_visible(Relation index, FtsQuery q)
@@ -7886,10 +7941,8 @@ bm25_count_visible(Relation index, FtsQuery q)
 	TidSet		matches;
 	Snapshot	snap = GetActiveSnapshot();
 	Relation	heap;
-	IndexFetchTableData *fetch = NULL;
-	Buffer		vmbuf = InvalidBuffer;
-	int64		count = 0;
-	int			i;
+	int64		count;
+	uint32		gen0;
 
 	/*
 	 * The count pushdown (CustomScan), fts_count() and bm25_count_visible_oid()
@@ -7904,91 +7957,32 @@ bm25_count_visible(Relation index, FtsQuery q)
 	 * pending-free index is counted from the dictionary df alone -- no posting
 	 * decode, no heap probe.  Returns -1 (fall through) on any doubt.
 	 */
+	count = bm25_count_dictdf_fastpath(index, q);
+	if (count >= 0)
 	{
-		int64		fast = bm25_count_dictdf_fastpath(index, q);
-
-		if (fast >= 0)
-		{
-			pgstat_count_index_tuples(index, fast);
-			return fast;
-		}
+		pgstat_count_index_tuples(index, count);
+		return count;
 	}
 
+	gen0 = bm25_read_meta_generation(index);
 	matches = bm25_collect_exact(index, q);
 	pgstat_count_index_tuples(index, matches.n);
 	if (matches.n == 0)
 		return 0;
 
-	heap = table_open(index->rd_index->indrelid, AccessShareLock);
-
 	/*
-	 * The collected TIDs are now exactly the matches (over-generation already
-	 * rechecked above), so we only need visibility.  Count visible via the VM,
-	 * heap-probing only pages the map does not mark all-visible.
-	 *
-	 * ONE VM LOOKUP PER BLOCK RUN, not per TID.  tidset_sort_uniq() has sorted
-	 * these by (block, offset) and de-duplicated them, and a docid is
-	 * block * MaxHeapTuplesPerPage + offset -- monotonic in (block, offset) -- so
-	 * every match on a given heap page forms a strictly contiguous run.  The
-	 * previous loop asked the VM about the same block once for every matching
-	 * tuple on it; a page holding 32 matches paid 32 identical lookups.
-	 * (PostgreSQL's own visibility map is page-granular, which is what makes this
-	 * safe: the answer cannot differ between two TIDs on one page within a scan.)
-	 *
-	 * The tuple slot is likewise created ONCE for the whole call rather than per
-	 * probed TID; it is only reset between probes.  Both are pure overhead
-	 * removals -- the set of counted tuples is unchanged.
+	 * No index page stays pinned between collecting the TIDs and reading the
+	 * visibility map, so a VACUUM can remove dead rows among them and then mark
+	 * their pages all-visible.  It records its tombstones in the index first,
+	 * which moves the generation: if that happened, take nothing from the map.
+	 * The heap knows which of these TIDs are visible, whatever became of them.
 	 */
-	{
-		BlockNumber lastblk = InvalidBlockNumber;
-		bool		lastvis = false;
-		TupleTableSlot *slot = NULL;
-
-		for (i = 0; i < matches.n; i++)
-		{
-			BlockNumber blk = ItemPointerGetBlockNumber(&matches.tids[i]);
-
-			if (blk != lastblk)
-			{
-				lastvis = VM_ALL_VISIBLE(heap, blk, &vmbuf);
-				lastblk = blk;
-			}
-			if (lastvis)
-			{
-				/* whole page visible: this TID counts, no heap access */
-				count++;
-				continue;
-			}
-			/* page not all-visible: probe the heap for this TID's visibility */
-			if (fetch == NULL)
-			{
-#if PG_VERSION_NUM >= 190000
-				fetch = table_index_fetch_begin(heap, SO_NONE);
-#else
-				fetch = table_index_fetch_begin(heap);
-#endif
-			}
-			if (slot == NULL)
-				slot = table_slot_create(heap, NULL);
-			else
-				ExecClearTuple(slot);
-			{
-				ItemPointerData tid = matches.tids[i];
-				bool		ca = false,
-							ad = false;
-
-				if (table_index_fetch_tuple(fetch, &tid, snap, slot, &ca, &ad))
-					count++;
-			}
-		}
-		if (slot != NULL)
-			ExecDropSingleTupleTableSlot(slot);
-	}
-	if (fetch != NULL)
-		table_index_fetch_end(fetch);
-	if (vmbuf != InvalidBuffer)
-		ReleaseBuffer(vmbuf);
+	heap = table_open(index->rd_index->indrelid, AccessShareLock);
+	count = bm25_count_tids(heap, matches, snap, true);
+	if (bm25_read_meta_generation(index) != gen0)
+		count = bm25_count_tids(heap, matches, snap, false);
 	table_close(heap, AccessShareLock);
+	pfree(matches.tids);
 	return count;
 }
 
@@ -8001,8 +7995,10 @@ int64
 bm25_count_visible_oid(Oid indexoid, FtsQuery q)
 {
 	Relation	index = index_open(indexoid, AccessShareLock);
-	int64		c = bm25_count_visible(index, q);
+	int64		c;
 
+	PredicateLockRelation(index, GetActiveSnapshot());
+	c = bm25_count_visible(index, q);
 	index_close(index, AccessShareLock);
 	return c;
 }
