@@ -7225,6 +7225,77 @@ bm25_topk_add_pending(Relation index, FtsQuery q, const BM25MetaPageData *meta,
 	return Min(n, wantk);
 }
 
+/* Does a document holding none of the query's terms match (`!a`, `a | !b`)? */
+static bool
+fts_query_matches_without_terms(FtsQuery q)
+{
+	FtsMatchValue *values = (FtsMatchValue *) palloc0(Max(q->nitems, 1) * sizeof(FtsMatchValue));
+	bool		overflow;
+	bool		result = fts_match_eval(q, values, 0, &overflow);
+
+	pfree(values);
+	return result;
+}
+
+/*
+ * Add the matches that hold none of the query's terms to a top-k that has room
+ * for them.  The cursors only reach documents holding a term.  The others score
+ * 0, below every document the cursors return, so they are needed only once
+ * fewer than wantk documents have a positive score; then `cand` already has all
+ * of those, and the rest of `matches` (the whole match set) scores 0.
+ */
+static int
+bm25_topk_add_termless(TidSet matches, int wantk, ScoredTid *cand, int ncand,
+					   ScoredTid **out)
+{
+	TidSet		held,
+				rest;
+	int			i,
+				nadd;
+
+	held.tids = (ItemPointerData *) FTS_ALLOC_MAYBE_HUGE((Size) Max(ncand, 1) * sizeof(ItemPointerData));
+	held.n = ncand;
+	for (i = 0; i < ncand; i++)
+		held.tids[i] = cand[i].tid;
+	tidset_sort_uniq(&held);
+	rest = tidset_andnot(matches, held);
+	pfree(held.tids);
+
+	nadd = Min(rest.n, wantk);
+	*out = (ScoredTid *) FTS_ALLOC_MAYBE_HUGE((Size) Max((Size) ncand + nadd, 1) * sizeof(ScoredTid));
+	if (ncand > 0)
+		memcpy(*out, cand, (Size) ncand * sizeof(ScoredTid));
+	for (i = 0; i < nadd; i++)
+	{
+		(*out)[ncand + i].tid = rest.tids[i];
+		(*out)[ncand + i].score = 0.0;
+	}
+	pfree(rest.tids);
+	if (cand)
+		pfree(cand);
+	/* pending documents without a term are in `cand` with score 0 as well */
+	qsort(*out, ncand + nadd, sizeof(ScoredTid), cmp_scored_desc);
+	return Min(ncand + nadd, wantk);
+}
+
+/* The query's exact match set: candidates the index cannot decide are settled
+ * against the heap. */
+static TidSet
+bm25_collect_exact(Relation index, FtsQuery q)
+{
+	TidSet		matches,
+				unsure;
+
+	bm25_collect_matches_split(index, q, &matches, &unsure);
+	if (unsure.n > 0)
+	{
+		bm25_recheck_exact(index, q, &unsure);
+		if (unsure.n > 0)
+			matches = tidset_or(matches, unsure);
+	}
+	return matches;
+}
+
 static int
 bm25_topk_candidates_range(Relation index, FtsQuery q, int wantk,
 						   uint64 docid_lo, uint64 docid_hi, ScoredTid **out)
@@ -7247,6 +7318,7 @@ bm25_topk_candidates_range(Relation index, FtsQuery q, int wantk,
 	DocidFilter filter;
 	DocidFilter *filterp = NULL;
 	uint64	   *filter_docids = NULL;
+	TidSet		matches = {NULL, 0};	/* the match set, with filterp only */
 	BoolGate	gate;
 	BoolGate   *gatep = NULL;
 	PhraseGate	phrase;
@@ -7317,21 +7389,18 @@ bm25_topk_candidates_range(Relation index, FtsQuery q, int wantk,
 	}
 	else if (!fts_query_is_pure_or(q))
 	{
-		TidSet		matches,
-					unsure;
 		int			i;
 
-		bm25_collect_matches_split(index, q, &matches, &unsure);
+		matches = bm25_collect_exact(index, q);
 		/*
 		 * matches is the SAME boolean set @@@ uses through this index (it is
-		 * built by the identical evaluator); unsure holds the candidates the
-		 * index cannot decide -- a phrase/proximity query's documents whose
-		 * positions were not stored or whose span set exceeds the index
-		 * evaluator's bound.  The bitmap-heap scan resolves those with an
-		 * executor recheck of @@@; the ranked scan has none, so we recheck them
-		 * here against the heap ftsdoc and keep the ones that match.  After
-		 * this the docid filter is precise, so the ranked scan never admits a
-		 * doc "WHERE d @@@ q" would reject.
+		 * built by the identical evaluator).  The candidates the index cannot
+		 * decide -- a phrase/proximity query's documents whose positions were
+		 * not stored or whose span set exceeds the index evaluator's bound --
+		 * a bitmap-heap scan leaves to the executor's recheck of @@@; the
+		 * ranked scan has none, so bm25_collect_exact rechecks them against
+		 * the heap ftsdoc.  The docid filter is then precise, and the ranked
+		 * scan never admits a doc "WHERE d @@@ q" would reject.
 		 *
 		 * Modifier queries use bm25_topk_exact above: the literal-only WAND
 		 * cursors cannot generate documents that match only an expanded term.
@@ -7339,12 +7408,6 @@ bm25_topk_candidates_range(Relation index, FtsQuery q, int wantk,
 		 * TidSet is TID-sorted and bm25_tid_to_docid is monotonic in TID
 		 * order, so the docid array comes out sorted (binary-searchable).
 		 */
-		if (unsure.n > 0)
-		{
-			bm25_recheck_exact(index, q, &unsure);
-			if (unsure.n > 0)
-				matches = tidset_or(matches, unsure);
-		}
 		if (matches.n > 0)
 		{
 			/*
@@ -7524,6 +7587,15 @@ bm25_topk_candidates_range(Relation index, FtsQuery q, int wantk,
 	if (meta.npending > 0)
 		ncand = bm25_topk_add_pending(index, q, &meta, terms, lens, nterms, tidf,
 									  avgdl, wantk, cand, ncand, &cand);
+	if ((ncand < wantk || cand[ncand - 1].score <= 0.0) &&
+		fts_query_matches_without_terms(q))
+	{
+		if (filterp == NULL)
+			matches = bm25_collect_exact(index, q);
+		ncand = bm25_topk_add_termless(matches, wantk, cand, ncand, &cand);
+	}
+	if (matches.tids)
+		pfree(matches.tids);
 	if (filter_docids)
 		pfree(filter_docids);
 	if (gatep != NULL)
@@ -7871,8 +7943,7 @@ bm25_count_dictdf_fastpath(Relation index, FtsQuery q)
 static int64
 bm25_count_visible(Relation index, FtsQuery q)
 {
-	TidSet		matches,
-				unsure;
+	TidSet		matches;
 	Snapshot	snap = GetActiveSnapshot();
 	Relation	heap;
 	IndexFetchTableData *fetch = NULL;
@@ -7903,17 +7974,7 @@ bm25_count_visible(Relation index, FtsQuery q)
 		}
 	}
 
-	bm25_collect_matches_split(index, q, &matches, &unsure);
-	/*
-	 * Decide the undecided candidates against the heap ftsdoc and keep the ones
-	 * that match; after this the count is precise.
-	 */
-	if (unsure.n > 0)
-	{
-		bm25_recheck_exact(index, q, &unsure);
-		if (unsure.n > 0)
-			matches = tidset_or(matches, unsure);
-	}
+	matches = bm25_collect_exact(index, q);
 	pgstat_count_index_tuples(index, matches.n);
 	if (matches.n == 0)
 		return 0;
