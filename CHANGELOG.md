@@ -122,8 +122,7 @@ code layouts of each build, six rotated rounds), planning included:
 | two-word OR, top 1000 | 8.266 | 1.486 |
 | two-word AND, `count(*)` | 0.667 | 0.689 |
 
-A ranked query costs 5 to 17 microseconds more, most of it to find the index while
-planning, which shows on the fastest ones.  A
+A ranked top-10 costs 5 to 17 microseconds more, which shows on the fastest ones.  A
 regex on its own now reads the dictionary instead of every document: 11.8 s to 5 ms on
 another 400,000-row table.
 
