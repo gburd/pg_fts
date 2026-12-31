@@ -25,6 +25,13 @@ SELECT to_ftsquery('english', '/etc/passwd') AS bare, to_ftsquery('english', $$'
 SELECT d, to_ftsdoc(d) @@@ '!pkg-config'::ftsquery AS plain,
        to_ftsdoc('english', d) @@@ to_ftsquery('english', '!pkg-config') AS english
   FROM unnest(ARRAY['pkg-config', 'pkg only', 'other']) d;
+-- ... also when the lexer sees several words, up to white space, query syntax or a weight
+SELECT q, to_ftsquery('english', q) AS english, to_ftsquery(q) AS plain,
+       to_ftsdoc('english', 'meeting at noon') @@@ to_ftsquery('english', 'meeting ' || q) AS without,
+       to_ftsdoc('english', 'meeting ' || substr(q, 2)) @@@ to_ftsquery('english', 'meeting ' || q) AS with
+  FROM unnest(ARRAY['-10:30', '-std::vector', '-k1=v1', '-c++11', $$-o'brien$$, '-10:30*', '-x.com:8080', '-foo:A', '-foo;bar baz']) q;
+SELECT q, to_ftsquery('english', q) AS parsed
+  FROM unnest(ARRAY['-x1|y1', '-x1&y1', '-x1=-5', '-x1="y1 z1"', '-x1:or:y1', '10:30', 'not 10:30', '!!10:30', '"see 10:30"']) q;
 -- without a configuration a quoted literal is one term, so printed queries reload
 SELECT q::text AS printed, q::text::ftsquery::text = q::text AS reloads
   FROM unnest(ARRAY[to_ftsquery('english', 'pkg-config'), $$'a-b' <-> c-d$$::ftsquery]) q;
@@ -36,6 +43,17 @@ SELECT count(*) AS pairs,
        count(*) FILTER (WHERE (to_tsvector('english', d.t) @@ phraseto_tsquery('english', q.t)) IS DISTINCT FROM
          (to_ftsdoc('english', d.t) @@@ to_ftsquery('english', '"' || q.t || '"'))) AS disagree
   FROM p d, p q;
+-- ... and operators, which are punctuation there; a sign belongs to its number
+WITH p(t) AS (VALUES ('covid -19'), ('covid-19'), ('covid 19'), ('due 2024-02-01'), ('due 2024 02 01'), ('AT&T bill'), ('at & t bill'),
+  ('salt | pepper'), ('salt, pepper'), ('stop! now'), ('stop (now)'), ('stop now'), ('size < 5'), ('size 5'), ('size +5'), ('salt !pepper - now'))
+SELECT count(*) AS pairs, count(*) FILTER (WHERE to_tsvector('english', d.t) @@ phraseto_tsquery('english', q.t)) AS matches,
+       count(*) FILTER (WHERE (to_tsvector('english', d.t) @@ phraseto_tsquery('english', q.t)) IS DISTINCT FROM
+         (to_ftsdoc('english', d.t) @@@ to_ftsquery('english', '"' || q.t || '"'))) AS disagree
+  FROM p d, p q;
+SELECT q, to_ftsquery('english', q) AS english, to_ftsquery(q) AS plain
+  FROM unnest(ARRAY['"covid -19"', '"covid -1*"', '"size +5"', '"size +5*"', '"a1 & (b1 | !c1), <d1"', '"x1 <2> y1" -z1',
+                    $$"x1 & 'y-z' /^b/ c*"$$]) q;
+SELECT to_ftsquery('english', '"&"');
 -- p/N and NEAR reach across a word of several terms; '_' joins a word; a weight
 -- must end it
 SELECT q, to_ftsquery('english', q) AS parsed, to_ftsdoc('english', d) @@@ to_ftsquery('english', q) AS matches FROM (VALUES
