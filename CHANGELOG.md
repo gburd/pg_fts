@@ -138,7 +138,9 @@ another 400,000-row table.
 - With a full index that stores exact lengths (`doclen_sidecar = off`, or built before
   1.5.0) and a partial index that does not, distances from the two differ slightly.
 - Ranking a partitioned table reads the statistics of every partition's index, even for a
-  query that needs one partition, and waits for a REINDEX of any of them.
+  query that needs one partition, and waits for a REINDEX of any of them.  A statement
+  prepared before the last partition's index is attached ranks without statistics until it
+  is planned again.
 - A table with several partial fts indexes and no full one ranks without statistics when
   the plan sorts.
 - A negation does not match documents without any words through the index (ROADMAP I32).

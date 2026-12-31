@@ -246,6 +246,11 @@ SELECT best(array_agg(id)) AS partitions_scan FROM (SELECT id FROM pt WHERE d @@
   ORDER BY d <=> 'alpha | beta'::ftsquery LIMIT 10) s;
 SELECT count(*) AS rows, count(*) FILTER (WHERE abs(p.v - ref.dist) > 1e-12) AS partitions_differ FROM
   (SELECT pt.id, d <=> 'alpha | beta'::ftsquery AS v FROM pt JOIN ap USING (id) WHERE d @@@ 'alpha | beta'::ftsquery) p JOIN ref USING (id);
+-- a second index that no partition has yet is not used
+CREATE INDEX pt_new ON ONLY pt USING fts (d);
+SELECT best(array_agg(id)) AS incomplete_index_ignored FROM (SELECT id FROM pt WHERE d @@@ 'alpha | beta'::ftsquery
+  ORDER BY d <=> 'alpha | beta'::ftsquery, id LIMIT 10) s;
+DROP INDEX pt_new;
 CREATE TABLE band (n int, label int) PARTITION BY RANGE (n);
 CREATE TABLE band1 PARTITION OF band FOR VALUES FROM (0) TO (150);
 CREATE TABLE band2 PARTITION OF band FOR VALUES FROM (150) TO (2000);
@@ -344,6 +349,13 @@ SELECT count(*) AS rows, count(*) FILTER (WHERE x >= 0.3) AS contradict FROM (SE
 SELECT count(*) AS rows, count(*) FILTER (WHERE x >= 0.3) AS contradict FROM
   (SELECT * FROM found('alpha | beta') WHERE x < 0.3 ORDER BY x LIMIT 20) s;
 RESET enable_seqscan; RESET enable_bitmapscan; RESET enable_sort;
+-- also when a join above the ordering scan computes the distance that is returned
+SET enable_seqscan = off; SET enable_bitmapscan = off; SET enable_sort = off; SET enable_hashjoin = off; SET enable_mergejoin = off;
+SELECT count(*) FILTER (WHERE x >= 0.3) AS join_contradicts FROM (SELECT halves.id, halves.d <=> 'alpha | beta'::ftsquery AS x, ev.score
+  FROM halves JOIN ev ON ev.id = halves.id
+  WHERE halves.odd = 1 AND halves.d @@@ 'alpha | beta'::ftsquery AND (halves.d <=> 'alpha | beta'::ftsquery) < 0.3
+  ORDER BY halves.d <=> 'alpha | beta'::ftsquery LIMIT 20) s;
+RESET enable_seqscan; RESET enable_bitmapscan; RESET enable_sort; RESET enable_hashjoin; RESET enable_mergejoin;
 DROP FUNCTION found(ftsquery);
 DROP TABLE halves;
 -- a row returned by UPDATE in a CTE, and a table whose last child is gone

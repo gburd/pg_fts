@@ -422,10 +422,7 @@ fts_statistics_index(List *levels, Node *doc)
 	{
 		Relation	irel = index_open(lfirst_oid(lc), AccessShareLock);
 
-		/* a partitioned index is invalid until each partition has one, and becoming
-		 * valid does not invalidate cached plans */
-		if (irel->rd_indam->amgettuple == bm25_gettuple &&
-			(irel->rd_index->indisvalid || relkind == RELKIND_PARTITIONED_TABLE))
+		if (irel->rd_indam->amgettuple == bm25_gettuple && irel->rd_index->indisvalid)
 		{
 			AttrNumber	att = irel->rd_index->indkey.values[0];
 			bool		covers = att != 0
@@ -558,7 +555,8 @@ fts_has_distance_query_walker(Node *node, void *context)
  * stands?  It copies the expressions of a query with a JOIN, subqueries in the
  * arguments of an SQL function that it inlines (text || integer is one), and an
  * EXISTS subquery that it plans in two ways; and an SQL function can contain a
- * `<=>` of its own.
+ * `<=>` of its own.  Functions in FROM are simplified before the rest, and
+ * fts_distance() written as a call is never bound.
  */
 static bool
 fts_has_copies_walker(Node *node, void *context)
@@ -573,12 +571,21 @@ fts_has_copies_walker(Node *node, void *context)
 		if (((Query *) node)->commandType == CMD_MERGE)
 			return true;		/* planned as a join */
 		foreach(lc, ((Query *) node)->rtable)
-			if (((RangeTblEntry *) lfirst(lc))->rtekind == RTE_JOIN)
+		{
+			RangeTblEntry *rte = (RangeTblEntry *) lfirst(lc);
+
+			if (rte->rtekind == RTE_JOIN ||
+				fts_has_distance_walker((Node *) rte->functions, NULL))
 				return true;
+		}
 		return query_tree_walker((Query *) node, fts_has_copies_walker, context, 0);
 	}
 	if (IsA(node, SubLink) && ((SubLink *) node)->subLinkType == EXISTS_SUBLINK &&
 		fts_has_distance_walker(node, NULL))
+		return true;
+	if (IsA(node, FuncExpr) &&
+		(fts_is_own_function(((FuncExpr *) node)->funcid, "fts_distance") ||
+		 fts_is_own_function(((FuncExpr *) node)->funcid, "fts_distance_commutator")))
 		return true;
 	if (check_functions_in_node(node, fts_is_sql_function, &user_defined) ||
 		(check_functions_in_node(node, fts_is_sql_function, NULL) &&
@@ -847,8 +854,8 @@ fts_reuse_distance(IndexScan *scan, PlannedStmt *stmt)
 	CommuteOpExpr(other);
 	ctx.scanned = (Node *) orig;
 	ctx.commuted = (Node *) other;
-	if (!fts_has_scanned((Node *) scan->scan.plan.targetlist, &ctx) &&
-		!fts_has_scanned((Node *) scan->scan.plan.qual, &ctx))
+	/* if a join above computes the distance itself, the filter has to agree with it */
+	if (!fts_has_scanned((Node *) scan->scan.plan.targetlist, &ctx))
 		return;
 	query = doc_first ? lsecond(orig->args) : linitial(orig->args);
 	ctx.distancefn = OidIsValid(orig->opfuncid) ? orig->opfuncid : get_opcode(orig->opno);
