@@ -417,7 +417,8 @@ Query execution
   * @@@ boolean/phrase/NEAR/prefix/fuzzy/regex plans as a bitmap scan.
   * `d <=> q` is the BM25 distance under the statistics of the fts index that covers
     `d`, whatever plan computes it, so a selected `d <=> q` is the value the rows are
-    ordered by.  EXPLAIN shows it as `fts_distance(doc, query, 'index'::regclass)`.
+    ordered by.  EXPLAIN VERBOSE shows it as `fts_current_distance()` where the index
+    scan does the ordering, else as `fts_distance(doc, query, 'index'::regclass)`.
     If no fts index covers the expression, or inside a function that only receives
     the document, it is a neutral score that treats every term as equally rare.
   * ORDER BY d <=> q LIMIT k plans as an index scan (no Sort) driven by
@@ -533,9 +534,10 @@ still approximate: REINDEX them (CHANGELOG 1.16.0).
 and values an earlier release computed stay as they are until recomputed:
 
   * An index over three or more joined documents (`to_ftsdoc(...) || to_ftsdoc(...) ||
-    ...`) built `WITH (positions = on)`: phrase, `<N>`, `w/N`, `p/N` and NEAR queries can
-    miss or add rows that have a stopword in any field but the last.  Without positions
-    these queries are correct at once.
+    ...`), or over two if the left one is made from a `tsvector`, built `WITH (positions =
+    on)`: phrase, `<N>`, `w/N`, `p/N` and NEAR queries can miss or add rows that have a
+    stopword in any field but the last.  Without positions these queries are correct at
+    once.
   * An index over two or more joined documents: new rows count stopwords in their length
     and old rows do not, which shifts scores.
   * An index over one-argument `to_ftsdoc(text)` with words over 2,047 bytes: a query
