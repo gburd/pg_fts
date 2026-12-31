@@ -35,3 +35,22 @@ SELECT count(*) AS anomalous, count(*) FILTER (WHERE rh.cat = 1) AS updated
 DELETE FROM rh WHERE id > 5;
 SELECT count(*) AS anomalous_deleted FROM fts_anomalous_docs('rh_fts', 10, 1) f;	-- 5: the visible ones
 DROP TABLE rh;
+
+-- Every better-ranked row can be invisible: here 5,000 rows deleted but not yet
+-- vacuumed all outrank the 5,000 that are left.  A scan that gave up after a
+-- fixed number of candidates returned nothing.
+CREATE TABLE ri (id int PRIMARY KEY, body text) WITH (autovacuum_enabled = off);
+INSERT INTO ri SELECT g, CASE WHEN g <= 5000 THEN 'alpha alpha alpha' ELSE 'alpha ' || repeat('x ', 30) END
+  FROM generate_series(1, 10000) g;
+CREATE INDEX ri_fts ON ri USING fts (to_ftsdoc('simple', body));
+VACUUM ANALYZE ri;
+DELETE FROM ri WHERE id <= 5000;
+SELECT array_agg(id) AS limit_10 FROM (SELECT id FROM ri
+  WHERE to_ftsdoc('simple', body) @@@ to_ftsquery('simple', 'alpha')
+  ORDER BY to_ftsdoc('simple', body) <=> to_ftsquery('simple', 'alpha') LIMIT 10) s;
+SELECT array_agg(ri.id ORDER BY f.score DESC, f.ctid) AS srf_10
+  FROM fts_search('ri_fts', to_ftsquery('simple', 'alpha'), 10) f JOIN ri ON ri.ctid = f.ctid;
+SELECT count(*) AS no_limit FROM (SELECT id FROM ri
+  WHERE to_ftsdoc('simple', body) @@@ to_ftsquery('simple', 'alpha | x')
+  ORDER BY to_ftsdoc('simple', body) <=> to_ftsquery('simple', 'alpha | x')) s;
+DROP TABLE ri;

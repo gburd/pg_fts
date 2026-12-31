@@ -7576,12 +7576,11 @@ bm25_topk_candidates_range(Relation index, FtsQuery q, int wantk,
  * ordering distance 1/(1+score).  Returns visible results (palloc'd) sorted by
  * descending score.
  *
- * A heavy-delete workload can make more than the over-fetch fraction of the
- * top candidates invisible, leaving nvis < k.  The amgettuple path retries and
- * grows on its own, but the fts_search SRF calls this once, so we grow wantk
- * and re-generate here: double wantk (capped) and retry whenever the loop ends
- * short AND the last batch was full (ncand == wantk, i.e. more candidates
- * existed).  If ncand < wantk the corpus is exhausted, so we stop.
+ * Any number of the top candidates can be invisible: another session's
+ * uncommitted bulk insert, or a bulk delete before its VACUUM.  Fewer than k
+ * results mean to every caller that no more rows match, so a short batch is
+ * generated again with a larger wantk until k rows are visible or generation
+ * returns fewer candidates than asked for, which means it has no more.
  */
 static int
 bm25_topk_visible(Relation index, FtsQuery q, int k, bool as_distance,
@@ -7592,8 +7591,7 @@ bm25_topk_visible(Relation index, FtsQuery q, int k, bool as_distance,
 	int			ncand;
 	int			nvis = 0;
 	int			i;
-	int			wantk = Max(k * 4, 64);
-	int			wantk_cap;
+	int			wantk;
 	int			pfwin,
 				pfnext;
 	Snapshot	snap = GetActiveSnapshot();
@@ -7603,7 +7601,7 @@ bm25_topk_visible(Relation index, FtsQuery q, int k, bool as_distance,
 
 	if (k < 1)
 		k = 1;
-	wantk_cap = Max(k * 64, 4096);
+	wantk = Max((int) Min((int64) k * 4, PG_INT32_MAX), 64);
 
 	/*
 	 * Over-fetch only where visibility is uncertain (1.9.0).  The x4 margin (and
@@ -7652,7 +7650,7 @@ bm25_topk_visible(Relation index, FtsQuery q, int k, bool as_distance,
 		/* Drop any results from a prior (short) attempt before re-filling. */
 		if (results)
 			pfree(results);
-		results = (ScoredTid *) palloc(k * sizeof(ScoredTid));
+		results = (ScoredTid *) FTS_ALLOC_MAYBE_HUGE((Size) Max(Min(k, ncand), 1) * sizeof(ScoredTid));
 		nvis = 0;
 
 		heap = table_open(index->rd_index->indrelid, AccessShareLock);
@@ -7678,6 +7676,7 @@ bm25_topk_visible(Relation index, FtsQuery q, int k, bool as_distance,
 			bool		all_dead = false;
 			TupleTableSlot *slot;
 
+			CHECK_FOR_INTERRUPTS();
 			while (pfnext < ncand && pfnext <= i + pfwin)
 			{
 				PrefetchBuffer(heap, MAIN_FORKNUM,
@@ -7703,14 +7702,9 @@ bm25_topk_visible(Relation index, FtsQuery q, int k, bool as_distance,
 		if (cand)
 			pfree(cand);
 
-		/*
-		 * Enough visible rows, or the corpus is exhausted (ncand < wantk means
-		 * generation returned fewer than we asked for -- no more candidates),
-		 * or we have hit the growth cap: stop.  Otherwise double wantk and redo.
-		 */
-		if (nvis >= k || ncand < wantk || wantk >= wantk_cap)
+		if (nvis >= k || ncand < wantk || wantk == PG_INT32_MAX)
 			break;
-		wantk = Min(wantk * 2, wantk_cap);
+		wantk = (int) Min((int64) wantk * 4, PG_INT32_MAX);
 	}
 
 	*out = results;
