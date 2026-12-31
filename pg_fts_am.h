@@ -21,7 +21,9 @@
 #include "storage/itemptr.h"
 
 #define BM25_MAGIC			0x42324635	/* "B2F5" */
-#define BM25_VERSION		4		/* v4: per-segment doclen sidecar (1 quantized
+#define BM25_VERSION		5		/* v5: documents without terms are indexed
+										 * (BM25_DICT_NOTERMS); the layout is v4's.
+										 * v4: per-segment doclen sidecar (1 quantized
 										 * byte/doc) replacing the per-posting doclen FOR
 										 * column; v3 (inline doclen) still read.  v3:
 										 * segmented layout + optional token positions. */
@@ -82,7 +84,8 @@ typedef struct BM25SegMeta
 	BlockNumber dictstart;		/* first dictionary page of this segment */
 	BlockNumber trgmstart;		/* first trigram directory page, or Invalid */
 	BlockNumber livedocs;		/* first live-docs tombstone page, or Invalid */
-	double		ndocs;			/* documents in this segment (incl. tombstoned) */
+	double		ndocs;			/* documents in this segment, with or without terms
+								 * (incl. tombstoned) */
 	double		sumdoclen;		/* sum of doclen in this segment */
 	uint32		nterms;			/* distinct terms in this segment */
 	uint32		ndeleted;		/* tombstoned docs (for merge accounting) */
@@ -109,7 +112,8 @@ typedef struct BM25MetaPageData
 {
 	uint32		magic;
 	uint32		version;
-	double		ndocs;			/* corpus N (all live segments + pending, minus tombstones) */
+	double		ndocs;			/* corpus N: documents that have terms (all live
+								 * segments + pending, minus tombstones) */
 	double		sumdoclen;		/* corpus sum(doclen) -> avgdl */
 	uint32		nsegments;		/* number of live segment descriptors */
 	BlockNumber pendinghead;	/* first pending page, or InvalidBlockNumber */
@@ -143,6 +147,17 @@ typedef struct BM25DictEntry
 	BlockNumber firstposting;	/* first posting page for this term */
 	char		term[FLEXIBLE_ARRAY_MEMBER];
 } BM25DictEntry;
+
+/*
+ * Is this the entry that lists the segment's documents without terms?  Each has
+ * one posting there, of frequency 0 and length 0, which makes it part of the
+ * segment: a negation can match it and VACUUM can remove it.  The entry is not a
+ * term, so nothing that looks up, expands or counts terms may see it.  It sorts
+ * first.  A document can hold an empty string as a term; that is an ordinary
+ * entry after this one, and its max_tf is at least 1.  Segments written before
+ * 1.19.0 do not have this entry, and their documents without terms are missing.
+ */
+#define BM25_DICT_NOTERMS(de)	((de)->termlen == 0 && (de)->max_tf == 0)
 
 /*
  * Sparse block index over a segment's dictionary pages: one entry per dict

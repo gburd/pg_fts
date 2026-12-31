@@ -41,9 +41,9 @@ RESET maintenance_work_mem;
 DROP FUNCTION me_hot_builds(int);
 DROP TABLE me_hot;
 
--- A flush of only empty documents adds no segment.  It added one with no terms,
--- which no merge could remove, so 128 such flushes filled the directory: every
--- later VACUUM, fts_merge and large insert failed.
+-- Segments of only empty documents merge like any others.  Until 1.18.8 no merge
+-- could remove one, so 128 such flushes filled the directory: every later VACUUM,
+-- fts_merge and large insert failed.
 CREATE TABLE me_empty (id int, body text) WITH (autovacuum_enabled = off);
 CREATE INDEX me_empty_fts ON me_empty USING fts (to_ftsdoc('simple', body));
 INSERT INTO me_empty VALUES (0, 'alpha');
@@ -51,12 +51,13 @@ SET pg_fts.pending_flush_threshold = 1;		-- every insert flushes
 DO $$ BEGIN FOR i IN 1..140 LOOP INSERT INTO me_empty VALUES (i, ''); END LOOP; END $$;
 INSERT INTO me_empty VALUES (141, 'beta');
 RESET pg_fts.pending_flush_threshold;
-SELECT ndocs, nterms FROM fts_index_segments('me_empty_fts');
+SELECT count(*) <= 16 AS few_segments, sum(ndocs) AS ndocs, sum(nterms) AS nterms
+  FROM fts_index_segments('me_empty_fts');
 VACUUM me_empty;
-SELECT fts_merge('me_empty_fts');
+SELECT fts_merge('me_empty_fts') IS NOT NULL AS merged;	-- VACUUM may have merged
 SELECT fts_count('me_empty_fts', 'alpha | beta'::ftsquery), ndocs FROM fts_index_stats('me_empty_fts');
 
--- nor does a merge whose documents are all dead
+-- a merge whose documents are all dead leaves no segment
 DELETE FROM me_empty;
 VACUUM me_empty;
 SELECT fts_vacuum('me_empty_fts');

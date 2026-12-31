@@ -44,7 +44,7 @@ static void bm25_collect_matches(Relation index, FtsQuery query, TidSet *out, bo
 static void bm25_collect_matches_split(Relation index, FtsQuery query,
 									   TidSet *exact, TidSet *unsure);
 static void bm25_recheck_exact(Relation index, FtsQuery query, TidSet *set);
-static double bm25_query_maxhits(Relation index, FtsQuery q, double N);
+static double bm25_query_maxhits(Relation index, FtsQuery q);
 static double bm25_query_segdf(Relation index, FtsQuery q, BM25MetaPageData *metap,
 							   double cap, bool *noest);
 static TidSet bm25_universe(Relation index, BlockNumber dictstart, bool has_doclen_col);
@@ -755,8 +755,7 @@ bm25_lookup_term(Relation index, const BM25SegMeta *seg,
 				break;		/* recycled/corrupt page: stop (see bm25_dict_entry_fits) */
 			esize = MAXALIGN(offsetof(BM25DictEntry, term) + de->termlen);
 
-			if ((int) de->termlen == termlen &&
-				memcmp(de->term, term, termlen) == 0)
+			if (bm25_dict_entry_is(de, term, termlen))
 			{
 				firstposting = de->firstposting;
 				firstoffset = de->firstoffset;
@@ -1081,6 +1080,11 @@ bm25_lookup_prefix(Relation index, const BM25SegMeta *seg,
 			if (!bm25_dict_entry_fits(de, end))
 				break;		/* recycled/corrupt page: stop (see bm25_dict_entry_fits) */
 			esize = MAXALIGN(offsetof(BM25DictEntry, term) + de->termlen);
+			if (BM25_DICT_NOTERMS(de))
+			{
+				ptr += esize;
+				continue;
+			}
 			cmplen = Min((int) de->termlen, prefixlen);
 			c = memcmp(de->term, prefix, cmplen);
 
@@ -1156,7 +1160,8 @@ bm25_lookup_pattern(Relation index, const BM25SegMeta *seg,
 
 			if (!bm25_dict_entry_fits(de, end))
 				break;
-			matches = pattern ? RE_compile_and_execute(pattern, de->term,
+			matches = BM25_DICT_NOTERMS(de) ? false :
+				pattern ? RE_compile_and_execute(pattern, de->term,
 				de->termlen, REG_ADVANCED, C_COLLATION_OID, 0, NULL) :
 				varstr_levenshtein_less_equal(term, it->termlen, de->term,
 					de->termlen, 1, 1, 1, it->distance, true) <= (int) it->distance;
@@ -1656,6 +1661,11 @@ bm25_fuzzy_terms(Relation index, const BM25SegMeta *seg,
 			if (!bm25_dict_entry_fits(de, end))
 				break;		/* recycled/corrupt page: stop (see bm25_dict_entry_fits) */
 			esize = MAXALIGN(offsetof(BM25DictEntry, term) + de->termlen);
+			if (BM25_DICT_NOTERMS(de))
+			{
+				ptr += esize;
+				continue;
+			}
 
 			{
 				bool ascii = query_ascii;
@@ -1876,7 +1886,8 @@ done:
 }
 
 /* Build the universe: the set of DISTINCT TIDs present in any posting list of
- * the segment, for a query that is a negation as a whole. */
+ * the segment, BM25_DICT_NOTERMS included, for a query that is a negation as a
+ * whole. */
 static TidSet
 bm25_universe(Relation index, BlockNumber dictstart, bool has_doclen_col)
 {
@@ -2504,13 +2515,8 @@ bm25_gettuple_internal(IndexScanDesc scan, ScanDirection dir)
 		 * recompute.  Growth is capped at the query's provable max hits so we
 		 * never recompute past the actual result size.
 		 */
-		double		N;
-		BM25MetaPageData m0;
-
 		pgstat_count_index_scan(scan->indexRelation);
-		bm25_read_meta(scan->indexRelation, &m0);
-		N = m0.ndocs < 1.0 ? 1.0 : m0.ndocs;
-		so->maxhits = bm25_query_maxhits(scan->indexRelation, so->query, N);
+		so->maxhits = bm25_query_maxhits(scan->indexRelation, so->query);
 		/*
 		 * Start k at a full first page (100).  Measured trade: vs k=64 this costs
 		 * the top-10 case ~1ms, but serves the entire LIMIT 11..100 range in ONE
@@ -2845,8 +2851,7 @@ bm25_lookup_term_pos(Relation index, const BM25SegMeta *seg,
 				break;		/* recycled/corrupt page: stop (see bm25_dict_entry_fits) */
 			esize = MAXALIGN(offsetof(BM25DictEntry, term) + de->termlen);
 
-			if ((int) de->termlen == termlen &&
-				memcmp(de->term, term, termlen) == 0)
+			if (bm25_dict_entry_is(de, term, termlen))
 			{
 				firstposting = de->firstposting;
 				firstoffset = de->firstoffset;
@@ -4059,8 +4064,7 @@ bm25_lookup_dict(Relation index, const BM25SegMeta *seg,
 				break;			/* recycled/corrupt page: stop (see bm25_dict_entry_fits) */
 			esize = MAXALIGN(offsetof(BM25DictEntry, term) + de->termlen);
 
-			if ((int) de->termlen == termlen &&
-				memcmp(de->term, term, termlen) == 0)
+			if (bm25_dict_entry_is(de, term, termlen))
 			{
 				*df = de->df;
 				*max_tf = de->max_tf;
@@ -4123,8 +4127,7 @@ bm25_lookup_df(Relation index, const BM25SegMeta *seg,
 				break;		/* recycled/corrupt page: stop (see bm25_dict_entry_fits) */
 			esize = MAXALIGN(offsetof(BM25DictEntry, term) + de->termlen);
 
-			if ((int) de->termlen == termlen &&
-				memcmp(de->term, term, termlen) == 0)
+			if (bm25_dict_entry_is(de, term, termlen))
 			{
 				df = de->df;
 				found = true;
@@ -6901,20 +6904,27 @@ fts_search_wand(WandCursor *cursors, int nterms, int k,
 /*
  * bm25_query_maxhits: an upper bound on the number of documents a query can
  * match, computed by walking the RPN with a stack -- VAL pushes the term's
- * global df; AND/PHRASE -> min of operands; OR -> sum; NOT -> corpus N (a NOT
- * can match almost everything).  Fuzzy/regex terms over-generate and have no
- * cheap df, so any such term makes the bound N (unbounded for our purposes).
+ * global df; AND/PHRASE -> min of operands; OR -> sum; NOT -> N, at least the
+ * number of documents in the index (a NOT can match all of them).
+ * Fuzzy/regex terms over-generate and have no cheap df, so any such term makes
+ * the bound N (unbounded for our purposes).
  * Used to decide whether the ordering scan can compute the WHOLE result set in
  * one WAND pass (avoiding the adaptive-k recompute) when the result is small.
  */
 static double
-bm25_query_maxhits(Relation index, FtsQuery q, double N)
+bm25_query_maxhits(Relation index, FtsQuery q)
 {
 	BM25MetaPageData meta;
+	double		N;
+	uint32		s;
 
 	if (q->nitems == 0)
 		return 0;
 	bm25_read_meta(index, &meta);
+	/* those with terms, plus a bound on those without */
+	N = Max(meta.ndocs, 0.0) + meta.npending;
+	for (s = 0; s < meta.nsegments; s++)
+		N += meta.segs[s].ndocs;
 	if (meta.npending > 0)
 		return N;			/* segment df omits pending documents */
 	return bm25_query_segdf(index, q, &meta, N, NULL);
@@ -8369,6 +8379,11 @@ fts_anomalous_docs(PG_FUNCTION_ARGS)
 					if (!bm25_dict_entry_fits(de, end))
 						break;	/* recycled/corrupt page: stop (see bm25_dict_entry_fits) */
 					esize = MAXALIGN(offsetof(BM25DictEntry, term) + de->termlen);
+					if (BM25_DICT_NOTERMS(de))
+					{
+						ptr += esize;
+						continue;
+					}
 					klen = Min((int) de->termlen, BM25_ANOM_TERMKEYLEN - 1);
 					memcpy(key, de->term, klen);
 					key[klen] = '\0';
@@ -8437,6 +8452,11 @@ fts_anomalous_docs(PG_FUNCTION_ARGS)
 					if (!bm25_dict_entry_fits(de, end))
 						break;	/* recycled/corrupt page: stop (see bm25_dict_entry_fits) */
 					esize = MAXALIGN(offsetof(BM25DictEntry, term) + de->termlen);
+					if (BM25_DICT_NOTERMS(de))
+					{
+						ptr += esize;
+						continue;
+					}
 					klen = Min((int) de->termlen, BM25_ANOM_TERMKEYLEN - 1);
 					memcpy(key, de->term, klen);
 					key[klen] = '\0';

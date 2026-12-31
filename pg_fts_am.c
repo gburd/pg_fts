@@ -198,6 +198,14 @@ bm25_dict_entry_fits(const BM25DictEntry *de, const char *end)
 		room - offsetof(BM25DictEntry, term) >= de->termlen;
 }
 
+/* Is this the entry of `term`?  Never BM25_DICT_NOTERMS, which is not a term. */
+static inline bool
+bm25_dict_entry_is(const BM25DictEntry *de, const char *term, int termlen)
+{
+	return (int) de->termlen == termlen && memcmp(de->term, term, termlen) == 0 &&
+		!BM25_DICT_NOTERMS(de);
+}
+
 PG_FUNCTION_INFO_V1(fts_handler);
 
 /*
@@ -304,6 +312,7 @@ typedef struct BM25BuildState
 	int			nflushes;		/* segments this participant has flushed so far */
 } BM25BuildState;
 
+/* Must order terms as merge_cmp_term() does. */
 static int
 cmp_buildterm(const void *a, const void *b)
 {
@@ -314,7 +323,10 @@ cmp_buildterm(const void *a, const void *b)
 
 	if (c != 0)
 		return c;
-	return ta->len - tb->len;
+	if (ta->len != tb->len)
+		return ta->len - tb->len;
+	/* two empty strings: BM25_DICT_NOTERMS, of frequency 0, is first */
+	return (int) (ta->tfs[0] > 0) - (int) (tb->tfs[0] > 0);
 }
 
 /*
@@ -436,7 +448,8 @@ add_posting(BM25BuildState *bs, const char *term, int len,
 		{
 			BuildTerm  *cand = &bs->terms[idx];
 
-			if (cand->len == len && memcmp(cand->term, term, len) == 0)
+			if (cand->len == len && memcmp(cand->term, term, len) == 0 &&
+				(len > 0 || (cand->tfs[0] > 0) == (tf > 0)))	/* BM25_DICT_NOTERMS */
 			{
 				bt = cand;
 				break;
@@ -551,6 +564,31 @@ bt_append_posting(BM25BuildState *bs, BuildTerm *bt, ItemPointer tid,
 		bt->poscnt[bt->nposts] = 0;
 	}
 	bt->nposts++;
+}
+
+/*
+ * Add one document to the build state.  `tid` and the document are copied.  The
+ * caller has switched to bs->ctx.
+ */
+static void
+bm25_add_document(BM25BuildState *bs, FtsDoc doc, ItemPointer tid)
+{
+	FtsTermEntry *entries = FTS_DOC_ENTRIES(doc);
+	bool		has_pos = bs->want_positions && FTS_DOC_HAS_POS(doc);
+	uint32		i;
+
+	for (i = 0; i < doc->nterms; i++)
+		add_posting(bs, FTS_DOC_TERMTEXT(doc, &entries[i]), entries[i].len,
+					tid, entries[i].tf, doc->doclen,
+					has_pos ? FTS_DOC_TERMPOS(doc, &entries[i]) : NULL,
+					has_pos ? (int) entries[i].tf : 0);
+	/* length 0 whatever the document says: ftsdoc values stored by older
+	 * versions can have a length and no terms */
+	if (doc->nterms == 0)
+		add_posting(bs, "", 0, tid, 0, 0, NULL, 0);
+	else
+		bs->sumdoclen += doc->doclen;
+	bs->ndocs += 1.0;
 }
 
 /* forward decls: segment writers are defined later; the build flush uses them */
@@ -711,8 +749,8 @@ bm25_build_flush_segment(Relation index, BM25BuildState *bs)
 	 * looks indistinguishable from a hang.  Emit a LOG line at each flush so an
 	 * operator can see the build advancing (documents indexed, segments so far).
 	 */
-	elog(LOG, "pg_fts build: index \"%s\": flushed segment (%d terms, %.0f docs); %d segments so far",
-		 RelationGetRelationName(index), bs->nterms, bs->ndocs, bs->nflushes + 1);
+	elog(LOG, "pg_fts build: index \"%s\": flushed segment (%u terms, %.0f docs); %d segments so far",
+		 RelationGetRelationName(index), seg.nterms, bs->ndocs, bs->nflushes + 1);
 
 	/*
 	 * Grow the flush budget geometrically so this participant's flush count
@@ -757,9 +795,6 @@ bm25_build_callback(Relation index, ItemPointer tid, Datum *values,
 					bool *isnull, bool tupleIsAlive, void *state)
 {
 	BM25BuildState *bs = (BM25BuildState *) state;
-	FtsDoc		doc;
-	FtsTermEntry *entries;
-	uint32		i;
 	MemoryContext old;
 
 	if (isnull[0])
@@ -788,38 +823,15 @@ bm25_build_callback(Relation index, ItemPointer tid, Datum *values,
 
 	old = MemoryContextSwitchTo(bs->ctx);
 
-	doc = (FtsDoc) PG_DETOAST_DATUM(values[0]);
-	entries = FTS_DOC_ENTRIES(doc);
-
-	for (i = 0; i < doc->nterms; i++)
-	{
-		const uint32 *pos = NULL;
-		int			npos = 0;
-
-		if (bs->want_positions && FTS_DOC_HAS_POS(doc))
-		{
-			pos = FTS_DOC_TERMPOS(doc, &entries[i]);
-			npos = (int) entries[i].tf;
-		}
-		add_posting(bs, FTS_DOC_TERMTEXT(doc, &entries[i]), entries[i].len,
-					tid, entries[i].tf, doc->doclen, pos, npos);
-	}
-
 	/*
-	 * Corpus statistics count every document that has a posting, live or not
-	 * (CHANGELOG 1.17.0).  A recently-dead tuple (tupleIsAlive = false: deleted,
-	 * but an old snapshot may still reach it through this index) is indexed and
-	 * later tombstoned by the VACUUM that removes it, and that VACUUM subtracts
-	 * it from N and the length total.  1.3.0 to 1.16.0 left it out here, so the
-	 * subtraction counted it twice: N went negative.  A document with no terms
-	 * has no posting, is in no segment's docid universe, and is never
-	 * tombstoned, so it is not counted at all (Lucene's docCount is the same).
+	 * Every document is indexed and counted, live or not (CHANGELOG 1.17.0).  A
+	 * recently-dead tuple (tupleIsAlive = false: deleted, but an old snapshot
+	 * may still reach it through this index) is later tombstoned by the VACUUM
+	 * that removes it, and that VACUUM subtracts it from N and the length total.
+	 * 1.3.0 to 1.16.0 left it out here, so the subtraction counted it twice: N
+	 * went negative.
 	 */
-	if (doc->nterms > 0)
-	{
-		bs->ndocs += 1.0;
-		bs->sumdoclen += doc->doclen;
-	}
+	bm25_add_document(bs, (FtsDoc) PG_DETOAST_DATUM(values[0]), tid);
 
 	/*
 	 * Coarse progress heartbeat.  On a heavy corpus the per-document analysis
@@ -1758,9 +1770,10 @@ bm25_meta_from_page(Page page, BM25MetaPageData *out)
 }
 
 /*
- * Upcast a v3 metapage to the v4 in-place layout under the caller's exclusive
- * lock, via GenericXLog, so subsequent in-place struct writes are correct.
- * Idempotent: a no-op if the page is already v4.  MUST be called (under the
+ * Upcast an older metapage to the current layout and version under the caller's
+ * exclusive lock, via GenericXLog, so subsequent in-place struct writes are
+ * correct, and an older library refuses segments it would misread.  Idempotent:
+ * a no-op if the page is current.  MUST be called (under the
  * metapage's exclusive lock, before read-modify-writing it) by every path that
  * mutates the metapage in place (add-segment, merge, bulkdelete livedocs swap).
  * `page` is a GenericXLog-registered writable copy.
@@ -1771,13 +1784,16 @@ bm25_meta_upcast_page(Page page)
 	BM25MetaPageData tmp;
 	BM25MetaPageData *m;
 
-	bm25_check_nsegments(BM25PageGetMeta(page)->nsegments);
-	if (BM25PageGetMeta(page)->version >= BM25_VERSION_DOCLEN_SIDECAR)
+	m = BM25PageGetMeta(page);
+	bm25_check_nsegments(m->nsegments);
+	if (m->version >= BM25_VERSION_DOCLEN_SIDECAR)
+	{
+		m->version = BM25_VERSION;	/* v4 has the same layout */
 		return;
+	}
 
 	bm25_meta_from_page(page, &tmp);	/* read v3 into a v4-shaped temp */
 	tmp.version = BM25_VERSION;
-	m = BM25PageGetMeta(page);
 	MemSet(m, 0, sizeof(BM25MetaPageData));
 	memcpy(m, &tmp, sizeof(BM25MetaPageData));
 	((PageHeader) page)->pd_lower =
@@ -3828,9 +3844,9 @@ bm25_doclen_cursor_lookup(BM25DoclenCursor *c, uint64 docid)
 
 /*
  * Write the dictionary: sorted (term, df, firstposting) entries packed into a
- * chain of dictionary pages.  Sets seg->dictstart to the first of them, and
+ * chain of dictionary pages.  Sets seg->dictstart to the first of them,
  * seg->dictindexstart to the first page of the sparse block index (both Invalid
- * if there are no terms).
+ * if there are no entries), and seg->nterms.
  */
 /*
  * One dictionary record streamed into bm25_write_dictionary_iter: the term
@@ -3877,6 +3893,7 @@ bm25_write_dictionary_iter(Relation index, DictNextFn next, void *nstate,
 
 	seg->dictstart = InvalidBlockNumber;
 	seg->dictindexstart = InvalidBlockNumber;
+	seg->nterms = 0;
 
 	while (next(nstate, &r))
 	{
@@ -3938,6 +3955,8 @@ bm25_write_dictionary_iter(Relation index, DictNextFn next, void *nstate,
 			de->firstposting = r.firstposting;
 			de->firstoffset = r.firstoffset;
 			memcpy(de->term, r.term, r.len);
+			if (!BM25_DICT_NOTERMS(de))
+				seg->nterms++;
 		}
 		((PageHeader) page)->pd_lower += need;
 	}
@@ -4146,12 +4165,56 @@ bm25_write_segment(Relation index, BM25BuildState *bs, BM25SegMeta *seg)
 	seg->livedocs = InvalidBlockNumber;
 	seg->ndocs = bs->ndocs;
 	seg->sumdoclen = bs->sumdoclen;
-	seg->nterms = bs->nterms;
 	seg->ndeleted = 0;
 	seg->livedocslen = 0;
 	hash_destroy(dc.ht);
 	pfree(postings);
 	pfree(offsets);
+}
+
+/*
+ * How many of the segment's documents have no terms, leaving out those in `dead`
+ * unless it is NULL.  seg->ndocs counts these documents.  The corpus statistics
+ * do not, because BM25's N and average length are over documents that can hold a
+ * term (Lucene's docCount is the same).
+ */
+static double
+bm25_segment_noterms(Relation index, const BM25SegMeta *seg, sm_t *dead)
+{
+	Buffer		buffer;
+	BM25DictEntry *de;
+	uint32		df = 0;
+	BlockNumber firstposting = InvalidBlockNumber;
+	uint32		firstoffset = 0;
+	BM25Posting *post;
+	sm_cursor_t cur = SM_CURSOR_INIT;
+	int			np,
+				i,
+				live = 0;
+
+	if (seg->dictstart == InvalidBlockNumber)
+		return 0;
+	buffer = bm25_readbuf(index, seg->dictstart);
+	LockBuffer(buffer, BUFFER_LOCK_SHARE);
+	de = (BM25DictEntry *) PageGetContents(BufferGetPage(buffer));
+	if (bm25_dict_entry_fits(de, bm25_page_data_end(BufferGetPage(buffer))) &&
+		BM25_DICT_NOTERMS(de))
+	{
+		df = de->df;
+		firstposting = de->firstposting;
+		firstoffset = de->firstoffset;
+	}
+	UnlockReleaseBuffer(buffer);
+	if (df == 0 || dead == NULL)
+		return df;
+
+	np = bm25_decode_term(index, firstposting, firstoffset, df, &post, NULL,
+						  false, NULL, true, seg->doclenstart == InvalidBlockNumber);
+	for (i = 0; i < np; i++)
+		if (!sm_contains(dead, bm25_tid_to_docid(&post[i].tid), &cur))
+			live++;
+	pfree(post);
+	return live;
 }
 
 /*
@@ -4166,10 +4229,10 @@ bm25_write_segment(Relation index, BM25BuildState *bs, BM25SegMeta *seg)
  * hit the old hard error here.)
  *
  * A pending flush passes pc: its documents are already in the totals, and the
- * sealed pages leave the pending list in the same update (see below).  Such a
- * flush can produce a segment with no terms (every document was empty), which
- * gets no directory entry: merges cannot combine it with anything, so entries
- * like that would fill the directory for good.
+ * sealed pages leave the pending list in the same update (see below).  A flush
+ * that skipped every document as malformed has an empty segment, which gets no
+ * directory entry: merges cannot combine it with anything, so entries like that
+ * would fill the directory for good.
  */
 static bool
 bm25_meta_add_segment(Relation index, const BM25SegMeta *seg, BM25PendingClear *pc)
@@ -4178,6 +4241,7 @@ bm25_meta_add_segment(Relation index, const BM25SegMeta *seg, BM25PendingClear *
 	GenericXLogState *state;
 	Page		page;
 	BM25MetaPageData *m;
+	double		noterms = (pc == NULL) ? bm25_segment_noterms(index, seg, NULL) : 0;
 
 	LockBuffer(buf, BUFFER_LOCK_EXCLUSIVE);
 	state = GenericXLogStart(index);
@@ -4198,7 +4262,7 @@ bm25_meta_add_segment(Relation index, const BM25SegMeta *seg, BM25PendingClear *
 	m->generation++;			/* directory changed: invalidate concurrent scan snapshots */
 	if (pc == NULL)
 	{
-		m->ndocs += seg->ndocs;
+		m->ndocs += seg->ndocs - noterms;
 		m->sumdoclen += seg->sumdoclen;
 	}
 	else
@@ -4334,6 +4398,7 @@ typedef struct MergeDictTerm
 	char	   *term;			/* term bytes (points INTO the pinned dict page) */
 	uint32		termlen;
 	uint32		df;
+	uint32		max_tf;			/* for BM25_DICT_NOTERMS */
 	BlockNumber firstposting;
 	uint32		firstoffset;
 } MergeDictTerm;
@@ -4504,6 +4569,7 @@ merge_source_load_page(MergeSource *src)
 			mt = &src->page[n++];
 			mt->termlen = de->termlen;
 			mt->df = de->df;
+			mt->max_tf = de->max_tf;
 			mt->firstposting = de->firstposting;
 			mt->firstoffset = de->firstoffset;
 			mt->term = src->pagebytes + used;
@@ -4630,16 +4696,17 @@ merge_source_open(Relation index, const BM25SegMeta *seg, MergeSource *src,
 
 }
 
-/* Order two term keys the same way cmp_buildterm orders BuildTerms. */
+/* Order two dictionary entries the same way cmp_buildterm orders BuildTerms. */
 static int
-merge_cmp_term(const char *a, uint32 alen, const char *b, uint32 blen)
+merge_cmp_term(const MergeDictTerm *a, const MergeDictTerm *b)
 {
-	uint32		min = Min(alen, blen);
-	int			c = memcmp(a, b, min);
+	int			c = memcmp(a->term, b->term, Min(a->termlen, b->termlen));
 
 	if (c != 0)
 		return c;
-	return (int) alen - (int) blen;
+	if (a->termlen != b->termlen)
+		return (int) a->termlen - (int) b->termlen;
+	return (int) BM25_DICT_NOTERMS(b) - (int) BM25_DICT_NOTERMS(a);
 }
 
 /*
@@ -4667,8 +4734,8 @@ static void
 dict_spill_begin(DictSpill *sp)
 {
 	sp->bf = BufFileCreateTemp(false);
-	sp->tbuf = NULL;
-	sp->tcap = 0;
+	sp->tcap = 256;
+	sp->tbuf = (char *) palloc(sp->tcap);	/* never NULL: a term can be empty */
 	sp->ordinal = -1;
 }
 
@@ -4711,8 +4778,8 @@ dict_spill_next(void *st, DictRec *out)
 	BufFileReadExact(sp->bf, &sp->cur.firstoffset, sizeof(uint32));
 	if (sp->cur.len > sp->tcap)
 	{
-		sp->tcap = Max(sp->cur.len, sp->tcap ? sp->tcap * 2 : 256);
-		sp->tbuf = sp->tbuf ? repalloc(sp->tbuf, sp->tcap) : palloc(sp->tcap);
+		sp->tcap = Max(sp->cur.len, sp->tcap * 2);
+		sp->tbuf = repalloc(sp->tbuf, sp->tcap);
 	}
 	if (sp->cur.len > 0)
 		BufFileReadExact(sp->bf, sp->tbuf, sp->cur.len);
@@ -4727,8 +4794,7 @@ static void
 dict_spill_end(DictSpill *sp)
 {
 	BufFileClose(sp->bf);
-	if (sp->tbuf)
-		pfree(sp->tbuf);
+	pfree(sp->tbuf);
 }
 
 
@@ -4746,13 +4812,15 @@ bm25_merge_segments_streaming(Relation index, const BM25SegMeta *chosen,
 	BM25PostWriter pw;
 	DoclenCollector mergedc;		/* v4: docid->byte for the merged output segment */
 	double	   *nolen;			/* per v3 source: survivors with no inline length */
+	double	   *noterms;		/* per v3 source: documents without terms */
 	DictSpill	spill;			/* per-output-term dict metadata, spilled to disk */
-	uint32		nout = 0;
+	uint32		nout PG_USED_FOR_ASSERTS_ONLY = 0;
 	uint32		i;
 	MemoryContext old = MemoryContextSwitchTo(bs->ctx);
 
 	srcv = (MergeSource *) palloc0(nsel * sizeof(MergeSource));
 	nolen = (double *) palloc0(nsel * sizeof(double));
+	noterms = (double *) palloc0(nsel * sizeof(double));
 	for (i = 0; i < nsel; i++)
 		merge_source_open(index, &chosen[i], &srcv[i], bs->ctx);
 
@@ -4812,8 +4880,7 @@ bm25_merge_segments_streaming(Relation index, const BM25SegMeta *chosen,
 
 	for (;;)
 	{
-		const char *smterm = NULL;
-		uint32		smlen = 0;
+		MergeDictTerm smallest = {0};
 		MemoryContext termctx;
 		MemoryContext told;
 		BM25BuildState tbs;
@@ -4830,15 +4897,10 @@ bm25_merge_segments_streaming(Relation index, const BM25SegMeta *chosen,
 
 			if (!s->valid)
 				continue;
-			if (smterm == NULL ||
-				merge_cmp_term(s->cur.term, s->cur.termlen,
-							   smterm, smlen) < 0)
-			{
-				smterm = s->cur.term;
-				smlen = s->cur.termlen;
-			}
+			if (smallest.term == NULL || merge_cmp_term(&s->cur, &smallest) < 0)
+				smallest = s->cur;
 		}
-		if (smterm == NULL)
+		if (smallest.term == NULL)
 			break;				/* all cursors exhausted */
 
 		/* gather this term's postings from every segment that carries it into a
@@ -4848,16 +4910,16 @@ bm25_merge_segments_streaming(Relation index, const BM25SegMeta *chosen,
 		told = MemoryContextSwitchTo(termctx);
 
 		/*
-		 * Copy the smallest term into termctx-owned memory: smterm points into
+		 * Copy the smallest term into termctx-owned memory: it points into
 		 * one source's page, which merge_source_advance() below overwrites as
 		 * cursors advance, so we must not alias it during the gather loop.  Sized
 		 * to the real term length (no fixed cap), freed with termctx each pass.
 		 */
 		{
-			char	   *smcopy = (char *) palloc(Max(smlen, 1u));
+			char	   *smcopy = (char *) palloc(Max(smallest.termlen, 1u));
 
-			memcpy(smcopy, smterm, smlen);
-			smterm = smcopy;
+			memcpy(smcopy, smallest.term, smallest.termlen);
+			smallest.term = smcopy;
 		}
 
 		tbs.ctx = termctx;
@@ -4883,8 +4945,10 @@ bm25_merge_segments_streaming(Relation index, const BM25SegMeta *chosen,
 			if (!s->valid)
 				continue;
 			mt = &s->cur;
-			if (merge_cmp_term(mt->term, mt->termlen, smterm, smlen) != 0)
+			if (merge_cmp_term(mt, &smallest) != 0)
 				continue;		/* this segment lacks the smallest term */
+			if (BM25_DICT_NOTERMS(mt))
+				noterms[i] = mt->df;
 
 			np = bm25_decode_term(index, mt->firstposting, mt->firstoffset,
 								  mt->df, &post, NULL, bs->want_positions,
@@ -4944,10 +5008,10 @@ bm25_merge_segments_streaming(Relation index, const BM25SegMeta *chosen,
 					if (doclen_collector_add(&mergedc, bm25_tid_to_docid(&post[k].tid), doclen))
 					{
 						bs->sumdoclen += doclen;	/* first posting of a survivor */
-						nolen[i] += doclen == 0;	/* see bm25_segment_dead_doclen */
+						nolen[i] += doclen == 0 && !BM25_DICT_NOTERMS(mt);	/* see bm25_segment_dead_doclen */
 					}
 				}
-				/* every posting gathered here is for smterm: resolve its
+				/* every posting gathered here is for one term: resolve its
 				 * BuildTerm once, then append */
 				if (tbs.nterms == 0)
 					add_posting(&tbs, mt->term, mt->termlen,
@@ -5003,8 +5067,6 @@ bm25_merge_segments_streaming(Relation index, const BM25SegMeta *chosen,
 	 * map (bounded by the vocabulary's trigram content, huge-safe), but no
 	 * longer needs a resident bs->terms[] array.
 	 */
-	bs->nterms = (int) nout;
-
 	bm25_init_segmeta(seg);
 	seg->doclenstart = bs->want_sidecar ? bm25_write_doclen_sidecar(index, &mergedc) : InvalidBlockNumber;
 	/* one entry per surviving document, whatever the inputs' counts said
@@ -5017,7 +5079,7 @@ bm25_merge_segments_streaming(Relation index, const BM25SegMeta *chosen,
 	 * sidecar output stores byte 0, length 0, and its total must match it */
 	if (!bs->want_sidecar)
 		for (i = 0; i < nsel; i++)
-			bs->sumdoclen += nolen[i] * (chosen[i].sumdoclen / Max(chosen[i].ndocs, 1.0));
+			bs->sumdoclen += nolen[i] * (chosen[i].sumdoclen / Max(chosen[i].ndocs - noterms[i], 1.0));
 	dict_spill_rewind(&spill);
 	bm25_write_dictionary_iter(index, dict_spill_next, &spill, seg);
 	if (bs->want_trigrams)
@@ -5031,7 +5093,6 @@ bm25_merge_segments_streaming(Relation index, const BM25SegMeta *chosen,
 	seg->livedocs = InvalidBlockNumber;
 	seg->ndocs = bs->ndocs;
 	seg->sumdoclen = bs->sumdoclen;
-	seg->nterms = bs->nterms;
 	seg->ndeleted = 0;
 	seg->livedocslen = 0;
 
@@ -5239,7 +5300,7 @@ bm25_walk_chain(Relation index, BlockNumber blk, bm25_page_visitor visit, void *
 
 /*
  * Visit all pages of a segment (dict + each term's postings + trigram dir+data).
- * Returns the number of dictionary entries: fewer than seg->nterms means a
+ * Returns the number of terms in the dictionary: fewer than seg->nterms means a
  * dictionary page is corrupt and the walk may have missed pages.
  */
 static uint32
@@ -5248,7 +5309,7 @@ bm25_walk_segment(Relation index, const BM25SegMeta *seg, bm25_page_visitor visi
 {
 	BlockNumber blk = seg->dictstart;
 	BlockNumber postchain = InvalidBlockNumber;
-	uint32		nentries = 0;
+	uint32		nterms = 0;
 
 	/* dictionary pages; capture the shared posting chain's first block */
 	while (blk != InvalidBlockNumber)
@@ -5272,10 +5333,11 @@ bm25_walk_segment(Relation index, const BM25SegMeta *seg, bm25_page_visitor visi
 			if (!bm25_dict_entry_fits(de, end))
 				break;			/* recycled/corrupt page: stop (see bm25_dict_entry_fits) */
 			esize = MAXALIGN(offsetof(BM25DictEntry, term) + de->termlen);
-			/* all terms share ONE posting chain; the first term names its head */
+			/* all entries share ONE posting chain; the first names its head */
 			if (postchain == InvalidBlockNumber)
 				postchain = de->firstposting;
-			nentries++;
+			if (!BM25_DICT_NOTERMS(de))
+				nterms++;
 			ptr += esize;
 		}
 		UnlockReleaseBuffer(buf);
@@ -5318,7 +5380,7 @@ bm25_walk_segment(Relation index, const BM25SegMeta *seg, bm25_page_visitor visi
 		bm25_walk_chain(index, seg->dictindexstart, visit, arg);
 	if (seg->doclenstart != InvalidBlockNumber)
 		bm25_walk_chain(index, seg->doclenstart, visit, arg);	/* v4 doclen sidecar */
-	return nentries;
+	return nterms;
 }
 
 static void
@@ -5595,8 +5657,8 @@ bm25_merge_selected(Relation index, const uint32 *sel, uint32 nsel)
 
 		INSTR_TIME_SET_CURRENT(t1);
 		INSTR_TIME_SUBTRACT(t1, t0);
-		elog(DEBUG1, "pg_fts merge: index \"%s\": wrote merged segment (%d terms, %.0f docs) in %.1f s",
-			 RelationGetRelationName(index), bs.nterms, bs.ndocs,
+		elog(DEBUG1, "pg_fts merge: index \"%s\": wrote merged segment (%u terms, %.0f docs) in %.1f s",
+			 RelationGetRelationName(index), newseg.nterms, bs.ndocs,
 			 INSTR_TIME_GET_DOUBLE(t1));
 	}
 
@@ -5937,7 +5999,7 @@ bm25_merge_all_parallel(Relation index, int request)
 }
 
 /*
- * Drop directory entries for segments with no terms; true if there were any.
+ * Drop directory entries for segments with no dictionary; true if there were any.
  * Releases before 1.18.8 published one for each flush of only empty documents
  * and for each merge of only dead ones.  They own no pages, and merges skip
  * them, so 128 of them left no slot that a merge could free.  Removing an entry
@@ -7397,8 +7459,6 @@ static void
 bm25_insert_oversized_as_segment(Relation index, FtsDoc doc, ItemPointer tid)
 {
 	BM25BuildState bs;
-	FtsTermEntry *entries = FTS_DOC_ENTRIES(doc);
-	uint32		j;
 
 	bs.ctx = AllocSetContextCreate(CurrentMemoryContext, "bm25 oversized",
 								   ALLOCSET_DEFAULT_SIZES);
@@ -7417,17 +7477,7 @@ bm25_insert_oversized_as_segment(Relation index, FtsDoc doc, ItemPointer tid)
 	{
 		MemoryContext old = MemoryContextSwitchTo(bs.ctx);
 
-		for (j = 0; j < doc->nterms; j++)
-		{
-			const uint32 *pos = (bs.want_positions && FTS_DOC_HAS_POS(doc))
-				? FTS_DOC_TERMPOS(doc, &entries[j]) : NULL;
-
-			add_posting(&bs, FTS_DOC_TERMTEXT(doc, &entries[j]), entries[j].len,
-						tid, entries[j].tf, doc->doclen,
-						pos, pos ? (int) entries[j].tf : 0);
-		}
-		bs.ndocs = 1.0;
-		bs.sumdoclen = doc->doclen;
+		bm25_add_document(&bs, doc, tid);
 		MemoryContextSwitchTo(old);
 	}
 
@@ -7553,6 +7603,8 @@ bm25_insert(Relation index, Datum *values, bool *isnull,
 {
 	FtsDoc		doc;
 	Size		doclen;
+	double		addlen;			/* what the document adds to the corpus totals */
+	double		addn;
 	Size		need;
 	Buffer		metabuf;
 	GenericXLogState *state;
@@ -7573,6 +7625,8 @@ bm25_insert(Relation index, Datum *values, bool *isnull,
 	doc = (FtsDoc) PG_DETOAST_DATUM(values[0]);
 	doclen = VARSIZE(doc);
 	need = MAXALIGN(sizeof(BM25PendingItem) + doclen);
+	addn = doc->nterms > 0 ? 1.0 : 0.0; /* see bm25_segment_noterms */
+	addlen = doc->nterms > 0 ? (double) doc->doclen : 0.0;
 
 	if (need > BLCKSZ - MAXALIGN(SizeOfPageHeaderData) - MAXALIGN(sizeof(BM25PageOpaqueData)))
 	{
@@ -7612,8 +7666,8 @@ bm25_insert(Relation index, Datum *values, bool *isnull,
 			((PageHeader) tailpage)->pd_lower += need;
 			metapage = GenericXLogRegisterBuffer(state, metabuf, 0);
 			meta = BM25PageGetMeta(metapage);
-			meta->ndocs += doc->nterms > 0 ? 1.0 : 0.0;	/* see bm25_build_callback */
-			meta->sumdoclen += doc->doclen;
+			meta->ndocs += addn;
+			meta->sumdoclen += addlen;
 			meta->npending += 1;
 			npending = meta->npending;
 			GenericXLogFinish(state);
@@ -7656,8 +7710,8 @@ bm25_insert(Relation index, Datum *values, bool *isnull,
 			metapage = GenericXLogRegisterBuffer(state, metabuf, 0);
 			meta = BM25PageGetMeta(metapage);
 			meta->pendingtail = newblk;
-			meta->ndocs += doc->nterms > 0 ? 1.0 : 0.0;	/* see bm25_build_callback */
-			meta->sumdoclen += doc->doclen;
+			meta->ndocs += addn;
+			meta->sumdoclen += addlen;
 			meta->npending += 1;
 			npending = meta->npending;
 			GenericXLogFinish(state);
@@ -7669,8 +7723,8 @@ bm25_insert(Relation index, Datum *values, bool *isnull,
 			meta = BM25PageGetMeta(metapage);
 			meta->pendinghead = newblk;
 			meta->pendingtail = newblk;
-			meta->ndocs += doc->nterms > 0 ? 1.0 : 0.0;	/* see bm25_build_callback */
-			meta->sumdoclen += doc->doclen;
+			meta->ndocs += addn;
+			meta->sumdoclen += addlen;
 			meta->npending += 1;
 			npending = meta->npending;
 			GenericXLogFinish(state);
@@ -7903,8 +7957,6 @@ bm25_flush_pending(Relation index)
 		{
 			BM25PendingItem *pi = (BM25PendingItem *) ptr;
 			FtsDoc		pdoc;
-			FtsTermEntry *entries;
-			uint32		j;
 
 			/* Stop if the item header or its doclen-sized body runs past the page
 			 * (a torn/recycled page with a garbage doclen would otherwise advance
@@ -7928,19 +7980,7 @@ bm25_flush_pending(Relation index)
 				ptr += MAXALIGN(sizeof(BM25PendingItem) + pi->doclen);
 				continue;
 			}
-			entries = FTS_DOC_ENTRIES(pdoc);
-
-			for (j = 0; j < pdoc->nterms; j++)
-			{
-				const uint32 *pos = (bs.want_positions && FTS_DOC_HAS_POS(pdoc))
-					? FTS_DOC_TERMPOS(pdoc, &entries[j]) : NULL;
-
-				add_posting(&bs, FTS_DOC_TERMTEXT(pdoc, &entries[j]),
-							entries[j].len, &pi->tid, entries[j].tf,
-							pdoc->doclen, pos, pos ? (int) entries[j].tf : 0);
-			}
-			bs.ndocs += pdoc->nterms > 0 ? 1.0 : 0.0;	/* see bm25_build_callback */
-			bs.sumdoclen += pdoc->doclen;
+			bm25_add_document(&bs, pdoc, &pi->tid);
 			ptr += MAXALIGN(sizeof(BM25PendingItem) + pi->doclen);
 		}
 		UnlockReleaseBuffer(buffer);
@@ -8262,6 +8302,7 @@ bm25_segment_dead_doclen(Relation index, const BM25SegMeta *seg,
 		bool	   *seen;		/* per dead[] entry: its length is summed */
 		int			left = ndead;
 		int			nolen = 0;	/* postings with no inline length (see below) */
+		double		noterms = 0;	/* the segment's documents without terms */
 		double		sum = 0;
 		BlockNumber blk = seg->dictstart;
 		int			k;
@@ -8301,6 +8342,8 @@ bm25_segment_dead_doclen(Relation index, const BM25SegMeta *seg,
 
 				if (!bm25_dict_entry_fits(de, end))
 					break;		/* recycled/corrupt page: stop (see bm25_dict_entry_fits) */
+				if (BM25_DICT_NOTERMS(de))
+					noterms = de->df;
 				np = bm25_decode_term(index, de->firstposting, de->firstoffset,
 									  de->df, &post, NULL, false, NULL, false, true);
 				for (p = 0; p < np; p++)
@@ -8325,7 +8368,7 @@ bm25_segment_dead_doclen(Relation index, const BM25SegMeta *seg,
 						continue;
 					seen[a] = true;
 					sum += post[p].doclen;
-					nolen += post[p].doclen == 0;
+					nolen += post[p].doclen == 0 && !BM25_DICT_NOTERMS(de);
 					left--;
 				}
 				pfree(post);
@@ -8337,10 +8380,10 @@ bm25_segment_dead_doclen(Relation index, const BM25SegMeta *seg,
 		if (map)
 			pfree(map);
 		pfree(seen);
-		/* a document with a posting has a length >= 1: 0 is a block written
+		/* a document with a term has a length >= 1: 0 is a block written
 		 * without the inline column (a 1.5.0-1.5.2 merge, CHANGELOG 1.5.3), so
 		 * count it at the segment's average */
-		return sum + nolen * (seg->sumdoclen / Max(seg->ndocs, 1.0));
+		return sum + nolen * (seg->sumdoclen / Max(seg->ndocs - noterms, 1.0));
 	}
 }
 
@@ -8363,7 +8406,8 @@ bm25_bulkdelete(IndexVacuumInfo *info, IndexBulkDeleteResult *stats,
 	uint32		s;
 	int64		num_index_tuples = 0;
 	int64		tuples_removed = 0;
-	double		seglive[BM25_MAX_SEGMENTS];	/* walked segments' live documents */
+	double		seglive[BM25_MAX_SEGMENTS];	/* live documents that have terms */
+	BM25Tombstones tombs;
 
 	/* sm_create() uses libc malloc (no palloc allocator installed), so an
 	 * ereport(ERROR) between create and sm_free would leak past transaction
@@ -8404,7 +8448,15 @@ bm25_bulkdelete(IndexVacuumInfo *info, IndexBulkDeleteResult *stats,
 	}
 
 	for (s = 0; s < BM25_MAX_SEGMENTS; s++)
-		seglive[s] = -1;		/* not walked yet */
+		seglive[s] = -1;		/* not known yet */
+	/* before the walk of each segment counts them exactly, take its counters */
+	bm25_tombstones_load(index, &meta, &tombs);
+	for (s = 0; s < meta.nsegments; s++)
+		seglive[s] = Max(meta.segs[s].ndocs - meta.segs[s].ndeleted -
+						 bm25_segment_noterms(index, &meta.segs[s],
+											  tombs.hasany && tombs.present[s] ? &tombs.maps[s] : NULL),
+						 0.0);
+	bm25_tombstones_free(&tombs);
 	for (s = 0; s < meta.nsegments; s++)
 	{
 		BM25SegMeta *sg = &meta.segs[s];
@@ -8418,6 +8470,7 @@ bm25_bulkdelete(IndexVacuumInfo *info, IndexBulkDeleteResult *stats,
 		uint64		nseen = 0;		/* documents with a posting in this segment */
 		uint64		ncarried = 0;	/* of them, tombstoned by an earlier VACUUM */
 		double		deadlen = 0;	/* summed length of the newly tombstoned docs */
+		double		noterms;	/* live documents without terms, after this pass */
 		BlockNumber oldlivedocs;
 		uint32		oldlen;
 
@@ -8551,6 +8604,7 @@ bm25_bulkdelete(IndexVacuumInfo *info, IndexBulkDeleteResult *stats,
 			dead_v = dead;		/* sm_add_many_grow may realloc: resync cleanup ptr */
 			ndead += nnew;
 			deadlen = bm25_segment_dead_doclen(index, sg, newdead, nnew);
+			noterms = bm25_segment_noterms(index, sg, dead);
 			if (newdead)
 				pfree(newdead);
 		}
@@ -8607,11 +8661,12 @@ bm25_bulkdelete(IndexVacuumInfo *info, IndexBulkDeleteResult *stats,
 					 * REINDEX).  Rows left out of the total are already dead when
 					 * the build sees them, so the first VACUUM after it tombstones
 					 * them: the first `uncounted` deaths subtract nothing.  N counts
-					 * the segment's live documents exactly, from its universe.
+					 * the segment's live documents exactly, from its universe, less
+					 * those without terms.
 					 */
 					if (nnew > 0)
 						deadlen *= Max((double) nnew - uleft, 0.0) / nnew;
-					seglive[s] = (double) (nseen - ncarried - nnew);
+					seglive[s] = (double) (nseen - ncarried - nnew) - noterms;
 					for (i = 0; i < m->nsegments; i++)
 						nd += seglive[i] >= 0 ? seglive[i]
 							: Max(m->segs[i].ndocs - m->segs[i].ndeleted, 0.0);
@@ -8702,7 +8757,7 @@ bm25_reanchor_corpus(Relation index)
 				alo += fts_byte_to_doclen(d.bytes[k]);
 				aw += fts_byte_doclen_width(d.bytes[k]);
 			}
-			nd += d.n;			/* one entry per document with a posting */
+			nd += d.n;			/* one entry per document */
 			bm25_doclens_free(&d);
 			sl += bm25_doclen_share(sg->sumdoclen, alo, aw, alo, aw);
 		}
@@ -8711,6 +8766,7 @@ bm25_reanchor_corpus(Relation index)
 			nd += sg->ndocs;
 			sl += sg->sumdoclen;
 		}
+		nd -= bm25_segment_noterms(index, sg, NULL);
 	}
 
 	mb = bm25_readbuf(index, BM25_METAPAGE_BLKNO);
