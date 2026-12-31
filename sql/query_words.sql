@@ -43,6 +43,16 @@ SELECT q, to_ftsquery('english', q) AS parsed, to_ftsdoc('english', d) @@@ to_ft
   ('vacuum -pg_class', 'vacuum speed'), ('vacuum -pg_class', 'vacuum pg_class'), ('"pg_class size"', 'the pg_class size'),
   ('joe_smith@example.com', 'mail joe_smith@example.com now'), ('error:dead', 'an error:dead line'),
   ('dead:A', 'dead'), ('pg_cl*', 'pg_class')) v(q, d);
+-- ... in every position: such a word reaches as far as a word of one term (alpha, beta
+-- and gamma are single terms), and the arms of an OR do not share their reach
+SELECT q, to_ftsdoc('english', d) @@@ to_ftsquery('english', q) AS matches,
+       to_ftsdoc('english', regexp_replace(d, w, 'zeta', 'g')) @@@ to_ftsquery('english', regexp_replace(q, w, 'zeta', 'g')) AS as_one_term
+  FROM (VALUES ('NEAR(alpha beta pkg-config, 2)', 'alpha beta pkg-config'), ('NEAR(alpha pkg-config beta, 2)', 'alpha pkg-config beta'),
+  ('alpha p/2 "beta pkg-config"', 'alpha beta pkg-config'), ('alpha p/1 "beta pkg-config"', 'alpha beta pkg-config'),
+  ('alpha p/1 (pkg-config | gamma)', 'alpha pkg-config'), ('alpha p/1 (pkg-config | gamma)', 'alpha x y gamma'),
+  ('alpha p/1 joe@example.com', 'alpha x joe@example.com'), ('sign-up p/1 beta', 'sign-up beta'), ('sign-up w/1 beta', 'sign-up beta'),
+  ('(sign-up | alpha) <-> beta', 'sign-up beta'), ('(alpha p/1 sign-up) <-> beta', 'alpha sign-up beta')) v(q, d),
+  (VALUES ('pkg-config|sign-up|joe@example.com')) r(w);
 -- the parts of a prefix or fuzzy word stay together too, and any run of '_' joins
 SELECT q, to_ftsquery('english', q) AS parsed, to_ftsdoc('english', d, 'A') @@@ to_ftsquery('english', q) AS matches FROM (VALUES
   ('pg_class:A*', 'pg_class'), ('pg_class:*A', 'pg_class'), ('vacuum -pg_cl*', 'vacuum speed'), ('vacuum -pg_cl*', 'vacuum pg_class'),
