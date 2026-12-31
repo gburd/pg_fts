@@ -1,0 +1,75 @@
+-- A query word stands for the terms the document analyzer makes of it (1.18.8).
+\set VERBOSITY terse
+
+-- words that give several terms, addresses, and words joined by - . /
+CREATE TABLE qw (t text);
+INSERT INTO qw VALUES ('joe@example.com'), ('http://example.com/a/b.html'), ('https://example.com'),
+  ('pkg-config'), ('state-of-the-art'), ('foo' || U&'\2014' || 'bar'), ('foo/bar'), ('python3.14'), ('x-ray tube'),
+  ('user@host'), ('the-end'), (U&'\00C9COLE'), ('quick');
+SELECT t, to_ftsquery('english', t) AS configured, to_ftsquery(t) AS plain FROM qw ORDER BY t COLLATE "C";
+-- every one of them finds itself, with and without a configuration, and as a phrase
+SELECT t, to_ftsdoc('english', 'see ' || t || ' now') @@@ to_ftsquery('english', t) AS english,
+       to_ftsdoc('simple', 'see ' || t || ' now') @@@ to_ftsquery('simple', t) AS simple,
+       to_ftsdoc('see ' || t || ' now') @@@ to_ftsquery(t) AS plain,
+       to_ftsdoc('english', 'see ' || t || ' now') @@@ to_ftsquery('english', '"see ' || t || ' now"') AS phrase
+  FROM qw WHERE t !~ '//' OR t ~ 'https' ORDER BY t COLLATE "C";
+-- an address still matches a document that has its parts as words
+SELECT to_ftsdoc('english', 'joe at example.com') @@@ to_ftsquery('english', 'joe@example.com') AS parts,
+       to_ftsdoc('english', 'joe alone') @@@ to_ftsquery('english', 'joe@example.com') AS one_part;
+-- a leading / still opens a regex, so a path has to be quoted
+SELECT to_ftsquery('english', '/etc/passwd') AS bare, to_ftsquery('english', $$'/etc/passwd'$$) AS quoted,
+       to_ftsdoc('english', 'cat /etc/passwd') @@@ to_ftsquery('english', $$'/etc/passwd'$$) AS found;
+-- negation excludes only a document that has the whole word
+SELECT d, to_ftsdoc(d) @@@ '!pkg-config'::ftsquery AS plain,
+       to_ftsdoc('english', d) @@@ to_ftsquery('english', '!pkg-config') AS english
+  FROM unnest(ARRAY['pkg-config', 'pkg only', 'other']) d;
+-- without a configuration a quoted literal is one term, so printed queries reload
+SELECT q::text AS printed, q::text::ftsquery::text = q::text AS reloads
+  FROM unnest(ARRAY[to_ftsquery('english', 'pkg-config'), $$'a-b' <-> c-d$$::ftsquery]) q;
+-- a phrase agrees with phraseto_tsquery(), stopwords and word parts included
+WITH p(t) AS (VALUES ('x-ray tube'), ('the x-ray tube'), ('tool x-ray'), ('see joe@example.com now'),
+  ('state-of-the-art tool'), ('a the-end b'), ('pkg-config'), ('a pkg-config b'), ('x ray tube'), ('joe example.com now'),
+  ('a foo/bar b'), ('the tool of the trade'))
+SELECT count(*) AS pairs,
+       count(*) FILTER (WHERE (to_tsvector('english', d.t) @@ phraseto_tsquery('english', q.t)) IS DISTINCT FROM
+         (to_ftsdoc('english', d.t) @@@ to_ftsquery('english', '"' || q.t || '"'))) AS disagree
+  FROM p d, p q;
+-- a very long query is rewritten without recursion
+SELECT length(to_ftsquery('english', repeat('quick ', 60000) || 'the x-ray')::text) AS long_query;
+
+-- index and operator agree, with positions and without
+CREATE TABLE qw_t AS SELECT row_number() OVER () AS id, 'see ' || t || ' now' AS body FROM qw;
+INSERT INTO qw_t SELECT g, 'filler' || g FROM generate_series(100, 2000) g;
+CREATE INDEX qw_on ON qw_t USING fts (to_ftsdoc('english', body)) WITH (positions = on);
+CREATE INDEX qw_off ON qw_t USING fts (to_ftsdoc('english', body));
+SELECT q, fts_count('qw_on', to_ftsquery('english', q)) AS pos_on, fts_count('qw_off', to_ftsquery('english', q)) AS pos_off,
+       (SELECT count(*) FROM qw_t WHERE fts_match(to_ftsdoc('english', body), to_ftsquery('english', q))) AS rows
+  FROM unnest(ARRAY['"see pkg-config now"', 'pkg-config', '!see | x-ray', '"x-ray tube"', 'x-ray w/2 now', 'joe@example.com']) q;
+DROP TABLE qw, qw_t;
+
+-- tsquery casts: AND inside a phrase means the same position
+SELECT q::ftsquery AS converted, q::ftsquery::text::ftsquery::text = q::ftsquery::text AS reloads
+  FROM unnest(ARRAY['a <-> b', 'a <-> (b | c)', 'a <-> (b & c)', '!(a <-> b)', '!a & b']::tsquery[]) q;
+SELECT v @@ q AS core, to_ftsdoc(v) @@@ q::ftsquery AS converted
+  FROM (VALUES ('a:1 b:2 c:2'::tsvector, 'a <-> (b & c)'::tsquery), ('a:1 b:2 c:3', 'a <-> (b & c)')) x(v, q);
+SELECT 'a <-> !b'::tsquery::ftsquery;
+SELECT '!a <-> b'::tsquery::ftsquery;
+SELECT 'a <-> (b & (c <-> d))'::tsquery::ftsquery;
+
+-- In a UTF-8 database with the C locale the dictionaries fold ASCII letters only.
+-- The query must fold as the documents did.
+SELECT current_database() AS db \gset
+SET client_min_messages = warning;
+DROP DATABASE IF EXISTS regress_fts_clocale;
+RESET client_min_messages;
+CREATE DATABASE regress_fts_clocale TEMPLATE template0 ENCODING 'UTF8' LOCALE_PROVIDER libc LOCALE 'C';
+\c regress_fts_clocale
+SET client_encoding = 'UTF8';
+CREATE EXTENSION pg_fts;
+SELECT to_ftsdoc('simple', w) @@@ to_ftsquery('simple', w) AS configured,
+       to_ftsdoc('simple', w) @@@ to_ftsquery('simple', left(w, 3) || '*') AS prefix,
+       to_ftsdoc(w) @@@ to_ftsquery(w) AS plain,
+       fts_highlight('l' || w || ' ' || w, to_ftsquery('simple', w)) = 'l' || w || ' <b>' || w || '</b>' AS highlighted
+  FROM (SELECT U&'\00C9COLE' AS w) s;
+\c :db
+DROP DATABASE regress_fts_clocale;

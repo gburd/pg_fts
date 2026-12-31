@@ -21,13 +21,17 @@
 #include "postgres.h"
 
 #include "pg_fts.h"
+#include "catalog/pg_collation.h"
 #include "catalog/pg_type.h"
 #include "mb/pg_wchar.h"
+#include "miscadmin.h"
 #include "parser/scansup.h"
 #include "tsearch/ts_cache.h"
+#include "tsearch/ts_locale.h"
 #include "tsearch/ts_type.h"
 #include "tsearch/ts_utils.h"
 #include "utils/builtins.h"
+#include "utils/formatting.h"
 #include "utils/memutils.h"
 
 /* qsort_arg comparator: elements are indices into a ParsedWord array (arg).
@@ -402,6 +406,7 @@ fts_analyze_with_config(Oid cfgId, const char *str, int len, uint8 label)
 			uint32		used;
 			bool		found = false;
 
+			CHECK_FOR_INTERRUPTS();
 			if (haveref)
 			{
 				int			j,
@@ -557,7 +562,7 @@ to_ftsdoc_from_tsvector(PG_FUNCTION_ARGS)
 
 	if (n == 0)
 	{
-		doc = fts_doc_build(0, NULL, NULL, NULL, false, NULL, "ftsdoc");
+		doc = fts_doc_build(0, NULL, NULL, NULL, false, NULL, 0, "ftsdoc");
 		PG_FREE_IF_COPY(tsv, 0);
 		PG_RETURN_FTSDOC(doc);
 	}
@@ -604,7 +609,7 @@ to_ftsdoc_from_tsvector(PG_FUNCTION_ARGS)
 		}
 	}
 
-	doc = fts_doc_build((uint32) n, terms, lens, tfs, has_pos, positions,
+	doc = fts_doc_build((uint32) n, terms, lens, tfs, has_pos, positions, npos,
 						"ftsdoc");
 	PG_FREE_IF_COPY(tsv, 0);
 	PG_RETURN_FTSDOC(doc);
@@ -631,10 +636,17 @@ PG_FUNCTION_INFO_V1(to_ftsdoc_byid_weight);
 Datum
 to_ftsdoc_byid_weight(PG_FUNCTION_ARGS)
 {
-	Oid			cfgId = PG_GETARG_OID(0);
-	text	   *in = PG_GETARG_TEXT_PP(1);
-	char		w = PG_GETARG_CHAR(2);
+	Oid			cfgId;
+	text	   *in;
+	char		w;
 	FtsDoc		doc;
+
+	/* the function is not STRICT until ALTER EXTENSION ... UPDATE has run */
+	if (PG_ARGISNULL(0) || PG_ARGISNULL(1) || PG_ARGISNULL(2))
+		PG_RETURN_NULL();
+	cfgId = PG_GETARG_OID(0);
+	in = PG_GETARG_TEXT_PP(1);
+	w = PG_GETARG_CHAR(2);
 
 	if (w != 'A' && w != 'B' && w != 'C' && w != 'D' &&
 		w != 'a' && w != 'b' && w != 'c' && w != 'd')
@@ -648,40 +660,60 @@ to_ftsdoc_byid_weight(PG_FUNCTION_ARGS)
 }
 
 /*
- * fts_normalize_term -- run a single query term through a text-search config's
- * parser+dictionary pipeline and return its normalized lexeme (palloc'd), so a
- * query term matches the same stemmed/stopword-processed form the document
- * index stores.  Returns NULL and sets *outlen=0 if the term normalizes away
- * (e.g. it is a stopword), in which case the caller should drop it.  If the
- * term produces multiple lexemes only the first is used (query terms are single
- * words in stage-1 syntax).
+ * fts_normalize_term -- run a query word through a text search configuration.
+ *
+ * Returns every lexeme, in position order, exactly as the document side would
+ * store them, so a query can ask for the same terms at the same positions.  No
+ * lexemes means the word normalizes away (a stopword).
  */
-char *
-fts_normalize_term(Oid cfgId, const char *term, int len, int *outlen)
+FtsLexemes
+fts_normalize_term(Oid cfgId, const char *term, int len)
 {
 	ParsedText	prs;
 	char	   *buf;
-	char	   *result = NULL;
+	FtsLexemes	result;
+	int			i;
 
-	*outlen = 0;
 	prs.lenwords = 4;
 	prs.curwords = 0;
 	prs.pos = 0;
 	prs.words = (ParsedWord *) palloc(sizeof(ParsedWord) * prs.lenwords);
 
-	buf = (char *) palloc(len + 1);
-	memcpy(buf, term, len);
-	buf[len] = '\0';
+	/* parsetext wants a writable, NUL-terminated buffer */
+	buf = pnstrdup(term, len);
 	parsetext(cfgId, &prs, buf, len);
 
-	if (prs.curwords > 0)
+	result.n = prs.curwords;
+	result.npos = prs.pos;
+	result.lex = (FtsLexeme *) palloc(sizeof(FtsLexeme) * Max(prs.curwords, 1));
+	for (i = 0; i < prs.curwords; i++)
 	{
-		result = (char *) palloc(prs.words[0].len);
-		memcpy(result, prs.words[0].word, prs.words[0].len);
-		*outlen = prs.words[0].len;
+		result.lex[i].term = prs.words[i].word;
+		result.lex[i].len = prs.words[i].len;
+		result.lex[i].pos = prs.words[i].pos.pos;
+		result.lex[i].variant = prs.words[i].nvariant;
 	}
 	pfree(buf);
-	if (prs.words)
-		pfree(prs.words);
+	pfree(prs.words);
 	return result;
+}
+
+/*
+ * Fold case the way PostgreSQL's dictionaries do, for a query term that is
+ * compared with stored lexemes without going through a dictionary.  In a
+ * database with the C locale that leaves non-ASCII letters alone, unlike
+ * fold_token().
+ */
+char *
+fts_dict_fold(const char *term, int len, int *outlen)
+{
+	char	   *low;
+
+#if PG_VERSION_NUM >= 180000
+	low = str_tolower(term, len, DEFAULT_COLLATION_OID);
+#else
+	low = lowerstr_with_len(term, len);
+#endif
+	*outlen = strlen(low);
+	return low;
 }
