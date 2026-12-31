@@ -4419,14 +4419,10 @@ topk_siftdown(TopK *t, int i)
 	t->h[i] = e;
 }
 
-/* Offer one document; it stays while it is among the best k. */
-static inline void
-topk_add(TopK *t, const ItemPointerData *tid, double score)
+/* Store an entry that belongs among the best k.  Kept out of line: see topk_add. */
+static pg_noinline void
+topk_insert(TopK *t, ScoredTid e)
 {
-	ScoredTid	e;
-
-	e.tid = *tid;
-	e.score = score;
 	if (t->n < t->k)
 	{
 		int			i;
@@ -4442,14 +4438,28 @@ topk_add(TopK *t, const ItemPointerData *tid, double score)
 		for (i = t->n / 2 - 1; i >= 0; i--)
 			topk_siftdown(t, i);
 	}
-	else if (scored_worse(&t->h[0], &e))
+	else
 	{
 		t->h[0] = e;
 		topk_siftdown(t, 0);
 	}
-	else
-		return;
 	t->threshold = t->h[0].score;
+}
+
+/*
+ * Offer one document; it stays while it is among the best k.  Nearly every
+ * document of a common word is turned away here, often on a tied score, so that
+ * test must stay inline in the scoring loops.
+ */
+static pg_attribute_always_inline void
+topk_add(TopK *t, const ItemPointerData *tid, double score)
+{
+	ScoredTid	e;
+
+	e.tid = *tid;
+	e.score = score;
+	if (t->n < t->k || scored_worse(&t->h[0], &e))
+		topk_insert(t, e);
 }
 
 /* The entries, best first; returns how many. */
