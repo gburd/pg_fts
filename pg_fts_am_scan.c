@@ -24,6 +24,7 @@
  *-------------------------------------------------------------------------
  */
 
+#include "storage/predicate.h"
 #include "utils/rls.h"
 
 /* A materialized, sorted, duplicate-free set of TIDs. */
@@ -46,8 +47,7 @@ static void bm25_recheck_exact(Relation index, FtsQuery query, TidSet *set);
 static double bm25_query_maxhits(Relation index, FtsQuery q, double N);
 static double bm25_query_segdf(Relation index, FtsQuery q, BM25MetaPageData *metap,
 							   double cap, bool *noest);
-static TidSet bm25_universe_bounded(Relation index, BlockNumber dictstart,
-									double ndocs, bool has_doclen_col);
+static TidSet bm25_universe(Relation index, BlockNumber dictstart, bool has_doclen_col);
 /* forward decl: blob reader (pg_fts_trgm_index.c, included after this file) */
 static uint8 *bm25_read_blob(Relation index, BlockNumber blk, Size len);
 
@@ -207,15 +207,6 @@ tidset_sort_uniq(TidSet *s)
 	int			i,
 				j;
 
-	/* A garbage .n (from a stale/recycled read under concurrent merge) would
-	 * qsort/scan s->tids out of bounds; treat an implausible count as empty and
-	 * let the scan's generation re-check restart.  See tidset_sane(). */
-	if (s->n < 0 || (Size) s->n > MaxAllocSize / sizeof(ItemPointerData))
-	{
-		s->tids = NULL;
-		s->n = 0;
-		return;
-	}
 	if (s->n <= 1)
 		return;
 	sort_tids_inline(s->tids, s->n);
@@ -547,14 +538,6 @@ bm25_filter_tombstoned_seg(BM25Tombstones *t, uint32 segidx, TidSet *s)
 
 	if (!t->hasany || s->n == 0 || segidx >= t->nseg || !t->present[segidx])
 		return;
-	if (s->n < 0 || (Size) s->n > MaxAllocSize / sizeof(ItemPointerData))
-	{
-		/* garbage count from a stale/recycled read: treat as empty (the scan's
-		 * generation re-check restarts).  Guards the s->tids[] sweep below. */
-		s->tids = NULL;
-		s->n = 0;
-		return;
-	}
 
 	/*
 	 * Batched membership: extract this set's docids (already ascending, since
@@ -844,27 +827,15 @@ tidset_gallop(const ItemPointerData *t, int n, int lo, const ItemPointerData *ke
 }
 
 /*
- * A TidSet's .n must be a plausible element count.  Under concurrent merge a
- * scan can read a segment whose pages were freed and recycled (pg_fts recycles
- * freed pages with no deletion-xid gate), yielding a decoded set whose .n is
- * garbage (e.g. leftover pointer bytes -> ~1.4 billion).  Feeding that to the
- * set-algebra primitives below made them palloc a multi-gigabyte result
- * ("invalid memory alloc request size") and walk a.tids[]/b.tids[] out of
- * bounds (SIGSEGV) -- the field-reported crash under read+insert+merge.  The
- * primitives treat an implausible operand as EMPTY: a bounded wrong (under-
- * count) result, never a crash, and the scan's generation re-check then detects
- * the stale read and restarts with a fresh directory snapshot.
+ * A TidSet counts its members in an int.  Members are distinct rows, so only a
+ * query matching more than 2^31 of them gets here.
  */
-#define TIDSET_MAX_N ((int) (MaxAllocSize / sizeof(ItemPointerData)))
-static inline TidSet
-tidset_sane(TidSet s)
+static void
+tidset_too_large(void)
 {
-	if (s.n < 0 || s.n > TIDSET_MAX_N)
-	{
-		s.tids = NULL;
-		s.n = 0;
-	}
-	return s;
+	ereport(ERROR,
+			(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+			 errmsg("fts query matches too many rows")));
 }
 
 static TidSet
@@ -875,8 +846,6 @@ tidset_and(TidSet a, TidSet b)
 				j = 0,
 				k = 0;
 
-	a = tidset_sane(a);
-	b = tidset_sane(b);
 	r.tids = FTS_ALLOC_MAYBE_HUGE((Size) Min(a.n, b.n) * sizeof(ItemPointerData) + 1);
 
 	/*
@@ -932,12 +901,12 @@ tidset_or(TidSet a, TidSet b)
 				j = 0,
 				k = 0;
 
-	a = tidset_sane(a);
-	b = tidset_sane(b);
-	r.tids = FTS_ALLOC_MAYBE_HUGE((Size) (a.n + b.n) * sizeof(ItemPointerData) + 1);
+	if ((int64) a.n + b.n > PG_INT32_MAX)
+		tidset_too_large();
+	r.tids = FTS_ALLOC_MAYBE_HUGE(((Size) a.n + b.n) * sizeof(ItemPointerData) + 1);
 	while (i < a.n && j < b.n)
 	{
-		int			c = ItemPointerCompare(&a.tids[i], &b.tids[j]);
+		int			c = tid_key_cmp(&a.tids[i], &b.tids[j]);
 
 		if (c == 0)
 		{
@@ -967,8 +936,6 @@ tidset_andnot(TidSet a, TidSet b)
 				j = 0,
 				k = 0;
 
-	a = tidset_sane(a);
-	b = tidset_sane(b);
 	r.tids = FTS_ALLOC_MAYBE_HUGE((Size) a.n * sizeof(ItemPointerData) + 1);
 	while (i < a.n)
 	{
@@ -994,6 +961,76 @@ tidset_andnot(TidSet a, TidSet b)
 }
 
 /*
+ * Union of many posting lists.  Their total length can be hundreds of times the
+ * number of documents, so duplicates are dropped along the way: postings go to
+ * `buf`, and a full buffer is sorted and merged into `set`.  The buffer grows
+ * with the set, which keeps the merging linear overall and the memory within a
+ * few times the result's.
+ */
+#define TIDUNION_MIN_BUF	(4 * 1024 * 1024)
+#define TIDUNION_MAX_BUF	(16 * 1024 * 1024)
+
+typedef struct TidUnion
+{
+	TidSet		set;			/* what was merged so far */
+	ItemPointerData *buf;
+	int			n;
+	int			cap;
+} TidUnion;
+
+static void
+tidunion_merge(TidUnion *u)
+{
+	TidSet		part;
+
+	part.tids = u->buf;
+	part.n = u->n;
+	tidset_sort_uniq(&part);
+	if (u->set.n > 0)
+	{
+		TidSet		both = tidset_or(u->set, part);
+
+		pfree(u->set.tids);
+		pfree(u->buf);
+		u->set = both;
+	}
+	else
+		u->set = part;
+	u->buf = NULL;
+	u->n = u->cap = 0;
+}
+
+static void
+tidunion_add(TidUnion *u, const BM25Posting *post, int np)
+{
+	int			i;
+
+	for (i = 0; i < np; i++)
+	{
+		if (u->n == u->cap)
+		{
+			int			max = Min(Max(u->set.n, TIDUNION_MIN_BUF), TIDUNION_MAX_BUF);
+
+			if (u->cap >= max)
+				tidunion_merge(u);
+			u->cap = Min(Max(u->cap * 2, 64), max);
+			u->buf = u->buf
+				? (ItemPointerData *) FTS_REALLOC_MAYBE_HUGE(u->buf, (Size) u->cap * sizeof(ItemPointerData))
+				: (ItemPointerData *) FTS_ALLOC_MAYBE_HUGE((Size) u->cap * sizeof(ItemPointerData));
+		}
+		u->buf[u->n++] = post[i].tid;
+	}
+}
+
+static TidSet
+tidunion_finish(TidUnion *u)
+{
+	if (u->n > 0)
+		tidunion_merge(u);
+	return u->set;
+}
+
+/*
  * bm25_lookup_prefix -- union the posting lists of every dictionary term that
  * begins with the given prefix.  Dictionary entries are byte-sorted, so the
  * matching terms are contiguous: seek (via the sparse per-page block index) to
@@ -1006,11 +1043,7 @@ bm25_lookup_prefix(Relation index, const BM25SegMeta *seg,
 				   const char *prefix, int prefixlen, TidSet *out)
 {
 	BlockNumber blk = bm25_dict_seek(index, seg, prefix, prefixlen);
-	int			cap = 32;
-	int			n = 0;
-	/* A common prefix can match a match-set-scale number of TIDs over a large
-	 * corpus, past MaxAllocSize; grow through the huge-safe path. */
-	ItemPointerData *tids = FTS_ALLOC_MAYBE_HUGE((Size) cap * sizeof(ItemPointerData));
+	TidUnion	u = {{NULL, 0}, NULL, 0, 0};
 	bool		done = false;
 
 	while (blk != InvalidBlockNumber && !done)
@@ -1065,17 +1098,8 @@ bm25_lookup_prefix(Relation index, const BM25SegMeta *seg,
 												  de->firstoffset, de->df,
 												  &post, NULL, false, NULL, true,
 												  seg->doclenstart == InvalidBlockNumber);
-				int			k;
 
-				for (k = 0; k < np; k++)
-				{
-					if (n >= cap)
-					{
-						cap *= 2;
-						tids = FTS_REALLOC_MAYBE_HUGE(tids, (Size) cap * sizeof(ItemPointerData));
-					}
-					tids[n++] = post[k].tid;
-				}
+				tidunion_add(&u, post, np);
 				pfree(post);
 			}
 			ptr += esize;
@@ -1084,9 +1108,7 @@ bm25_lookup_prefix(Relation index, const BM25SegMeta *seg,
 		blk = next;
 	}
 
-	out->tids = tids;
-	out->n = n;
-	tidset_sort_uniq(out);
+	*out = tidunion_finish(&u);
 }
 
 /*
@@ -1099,14 +1121,11 @@ static TidSet
 bm25_lookup_pattern(Relation index, const BM25SegMeta *seg,
                     FtsQuery q, FtsQueryItem *it)
 {
-	TidSet result;
+	TidUnion u = {{NULL, 0}, NULL, 0, 0};
 	BlockNumber blk = seg->dictstart;
 	const char *term = FTS_QUERY_ITEMTEXT(q, it);
 	text *pattern = it->flags & FTS_QF_REGEX ?
 		cstring_to_text_with_len(term, it->termlen) : NULL;
-	ItemPointerData *acc = NULL;
-	Size		nacc = 0,
-				capacc = 0;
 
 	while (blk != InvalidBlockNumber)
 	{
@@ -1141,20 +1160,8 @@ bm25_lookup_pattern(Relation index, const BM25SegMeta *seg,
 				int np = bm25_decode_term(index, de->firstposting,
 					de->firstoffset, de->df, &post, NULL, false, NULL, true,
 					seg->doclenstart == InvalidBlockNumber);
-				int j;
 
-				/* append; sorted once below (an OR per matching term copied
-				 * the whole set each time: quadratic in the matching terms) */
-				if ((Size) nacc + np > capacc)
-				{
-					Size		want = Max((Size) capacc * 2, (Size) nacc + np);
-
-					acc = acc ? FTS_REALLOC_MAYBE_HUGE(acc, want * sizeof(ItemPointerData))
-						: FTS_ALLOC_MAYBE_HUGE(want * sizeof(ItemPointerData));
-					capacc = want;
-				}
-				for (j = 0; j < np; j++)
-					acc[nacc++] = post[j].tid;
+				tidunion_add(&u, post, np);
 				pfree(post);
 			}
 			ptr += MAXALIGN(offsetof(BM25DictEntry, term) + de->termlen);
@@ -1164,10 +1171,7 @@ bm25_lookup_pattern(Relation index, const BM25SegMeta *seg,
 	}
 	if (pattern)
 		pfree(pattern);
-	result.tids = acc;
-	result.n = (int) nacc;
-	tidset_sort_uniq(&result);
-	return result;
+	return tidunion_finish(&u);
 }
 
 /*
@@ -1560,8 +1564,8 @@ bm25_eval_query(Relation index, const BM25SegMeta *seg, FtsQuery q)
 		 */
 		TidSet		universe;
 
-		universe = bm25_universe_bounded(index, seg->dictstart, seg->ndocs,
-										 seg->doclenstart == InvalidBlockNumber);
+		universe = bm25_universe(index, seg->dictstart,
+								 seg->doclenstart == InvalidBlockNumber);
 		result = tidset_andnot(universe, stack[0].set);
 	}
 	else
@@ -1866,40 +1870,12 @@ done:
 }
 
 /* Build the universe: the set of DISTINCT TIDs present in any posting list of
- * the segment.  Used by top-level NOT and by the regex/fuzzy fallback when no
- * trigram acceleration is available.
- *
- * The distinct TID count is bounded by the segment's live+dead doc count
- * (ndocs), but the raw postings summed across every term total Sum(df) -- the
- * whole expanded inverted index, often two orders of magnitude larger than
- * ndocs.  Accumulating all of them before a single final sort_uniq made the
- * scratch buffer grow to Sum(df) TIDs and could reach a multi-gigabyte
- * "invalid memory alloc request size" on a high-vocabulary corpus.  We instead
- * fold (sort_uniq) whenever the buffer grows past a small multiple of ndocs,
- * so peak memory stays O(ndocs) regardless of Sum(df). */
+ * the segment, for a query that is a negation as a whole. */
 static TidSet
-bm25_universe_bounded(Relation index, BlockNumber dictstart, double ndocs,
-					  bool has_doclen_col)
+bm25_universe(Relation index, BlockNumber dictstart, bool has_doclen_col)
 {
-	TidSet		u;
+	TidUnion	u = {{NULL, 0}, NULL, 0, 0};
 	BlockNumber blk = dictstart;
-	int			cap = 64;
-	int			n = 0;
-	ItemPointerData *tids = palloc(cap * sizeof(ItemPointerData));	/* alloc-ok: grows under the > MaxAllocSize ereport below */
-
-	/* Fold threshold: once the buffer holds more than fold_at raw TIDs,
-	 * sort_uniq collapses it back to the <= ndocs distinct ones.  A distinct
-	 * count can never exceed ndocs, so this keeps peak memory O(ndocs) instead
-	 * of O(Sum(df)).  Guard against a bogus/zero ndocs with a floor. */
-	int			fold_at;
-
-	{
-		double		f = ndocs * 2.0 + 1024.0;
-
-		if (f > (double) TIDSET_MAX_N)
-			f = (double) TIDSET_MAX_N;
-		fold_at = (f < 1024.0) ? 1024 : (int) f;
-	}
 
 	while (blk != InvalidBlockNumber)
 	{
@@ -1926,7 +1902,6 @@ bm25_universe_bounded(Relation index, BlockNumber dictstart, double ndocs,
 			Size		esize;
 			BM25Posting *post;
 			int			np;
-			int			k;
 
 			if (!bm25_dict_entry_fits(de, end))
 				break;		/* recycled/corrupt page: stop (see bm25_dict_entry_fits) */
@@ -1935,37 +1910,7 @@ bm25_universe_bounded(Relation index, BlockNumber dictstart, double ndocs,
 								  de->firstoffset, de->df,
 								  &post, NULL, false, NULL, true,
 								  has_doclen_col);
-
-			for (k = 0; k < np; k++)
-			{
-				if (n >= cap)
-				{
-					/* Fold before growing past the ndocs-relative threshold:
-					 * collapse duplicates so the buffer stays O(ndocs), never
-					 * O(Sum df).  After folding, either there is now room (the
-					 * common case -- fall through to store) or the distinct set
-					 * itself is genuinely near cap, in which case we grow. */
-					if (n >= fold_at)
-					{
-						u.tids = tids;
-						u.n = n;
-						tidset_sort_uniq(&u);
-						tids = u.tids;
-						n = u.n;
-					}
-					if (n >= cap)
-					{
-						if ((Size) cap * 2 * sizeof(ItemPointerData) > MaxAllocSize)
-							ereport(ERROR,
-									(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
-									 errmsg("pg_fts: candidate set for this query is too large"),
-									 errhint("Build the index WITH (trigrams = on) so fuzzy/regex/NOT queries can be accelerated.")));
-						cap *= 2;
-						tids = repalloc(tids, cap * sizeof(ItemPointerData));	/* alloc-ok: bounded by the > MaxAllocSize ereport above */
-					}
-				}
-				tids[n++] = post[k].tid;
-			}
+			tidunion_add(&u, post, np);
 			pfree(post);
 			ptr += esize;
 		}
@@ -1973,10 +1918,7 @@ bm25_universe_bounded(Relation index, BlockNumber dictstart, double ndocs,
 		blk = next;
 	}
 
-	u.tids = tids;
-	u.n = n;
-	tidset_sort_uniq(&u);
-	return u;
+	return tidunion_finish(&u);
 }
 
 IndexScanDesc
@@ -2927,6 +2869,8 @@ bm25_tidbuf_push(ItemPointerData **tids, int *ntids, int *captids,
 {
 	if (*ntids >= *captids)
 	{
+		if (*captids > PG_INT32_MAX / 2)
+			tidset_too_large();
 		*captids = Max(*captids * 2, 16);
 		/* A candidate TID buffer (phrase/proximity path) can grow to match-set
 		 * scale on a common term over a large corpus, past MaxAllocSize; use the
@@ -4194,6 +4138,8 @@ bm25_open_readable(Oid indexoid)
 					 errhint("Query the table with @@@ and <=> instead.")));
 		aclcheck_error(ACLCHECK_NO_PRIV, OBJECT_TABLE, table);
 	}
+	/* index_beginscan() does this for an index scan */
+	PredicateLockRelation(index, GetActiveSnapshot());
 	return index;
 }
 
@@ -7921,21 +7867,73 @@ bm25_count_dictdf_fastpath(Relation index, FtsQuery q)
 	if (bm25_read_meta_generation(index) != gen0)
 		return -1;
 
+	/* the count depends on every row the index covers and has read none */
+	heap = table_open(index->rd_index->indrelid, AccessShareLock);
+	PredicateLockRelation(heap, GetActiveSnapshot());
+	table_close(heap, AccessShareLock);
 	return (int64) sumdf;
+}
+
+/*
+ * How many of the sorted, distinct TIDs are visible to the snapshot.  With
+ * `usevm`, those on a page the visibility map marks all-visible are counted
+ * without reading it; the map is asked once per page.
+ */
+static int64
+bm25_count_tids(Relation heap, TidSet set, Snapshot snap, bool usevm)
+{
+	IndexFetchTableData *fetch;
+	TupleTableSlot *slot = table_slot_create(heap, NULL);
+	Buffer		vmbuf = InvalidBuffer;
+	BlockNumber lastblk = InvalidBlockNumber;
+	bool		lastvis = false;
+	int64		count = 0;
+	int			i;
+
+#if PG_VERSION_NUM >= 190000
+	fetch = table_index_fetch_begin(heap, SO_NONE);
+#else
+	fetch = table_index_fetch_begin(heap);
+#endif
+	for (i = 0; i < set.n; i++)
+	{
+		ItemPointerData tid = set.tids[i];
+		BlockNumber blk = ItemPointerGetBlockNumber(&tid);
+		bool		call_again = false,
+					all_dead = false;
+
+		if (usevm && blk != lastblk)
+		{
+			CHECK_FOR_INTERRUPTS();
+			lastvis = VM_ALL_VISIBLE(heap, blk, &vmbuf);
+			lastblk = blk;
+			/* rows counted unread are read all the same, as in an index-only
+			 * scan; the fetch below locks the rows it finds itself */
+			if (lastvis)
+				PredicateLockPage(heap, blk, snap);
+		}
+		if (lastvis)
+		{
+			count++;
+			continue;
+		}
+		CHECK_FOR_INTERRUPTS();
+		if (table_index_fetch_tuple(fetch, &tid, snap, slot, &call_again, &all_dead))
+			count++;
+		ExecClearTuple(slot);
+	}
+	table_index_fetch_end(fetch);
+	ExecDropSingleTupleTableSlot(slot);
+	if (vmbuf != InvalidBuffer)
+		ReleaseBuffer(vmbuf);
+	return count;
 }
 
 /*
  * bm25_count_visible: MVCC-correct count of documents matching `q`, computed in
  * bulk from the index without the per-tuple executor round-trips of an
- * index(-only) scan.  Collect the matching TIDs (sorted), then count those
- * visible to the snapshot: on an all-visible heap page (visibility map) the
- * whole run of TIDs counts without touching the heap; only pages the VM does
- * not mark all-visible are probed with table_index_fetch_tuple.  This is the
- * count-pushdown path the CustomScan uses to answer count(*) at index speed.
- * The candidates the index cannot decide (fuzzy/regex funnel, weight-restricted
- * terms, phrase/NEAR candidates whose positions were not stored) are rechecked
- * by bm25_recheck_exact() (recomputing the heap ftsdoc and re-running @@@)
- * before the visibility count; the exact matches only need visibility.
+ * index(-only) scan: collect the exact match set, then count the visible ones.
+ * The caller has predicate-locked the index.
  */
 static int64
 bm25_count_visible(Relation index, FtsQuery q)
@@ -7943,10 +7941,8 @@ bm25_count_visible(Relation index, FtsQuery q)
 	TidSet		matches;
 	Snapshot	snap = GetActiveSnapshot();
 	Relation	heap;
-	IndexFetchTableData *fetch = NULL;
-	Buffer		vmbuf = InvalidBuffer;
-	int64		count = 0;
-	int			i;
+	int64		count;
+	uint32		gen0;
 
 	/*
 	 * The count pushdown (CustomScan), fts_count() and bm25_count_visible_oid()
@@ -7961,91 +7957,32 @@ bm25_count_visible(Relation index, FtsQuery q)
 	 * pending-free index is counted from the dictionary df alone -- no posting
 	 * decode, no heap probe.  Returns -1 (fall through) on any doubt.
 	 */
+	count = bm25_count_dictdf_fastpath(index, q);
+	if (count >= 0)
 	{
-		int64		fast = bm25_count_dictdf_fastpath(index, q);
-
-		if (fast >= 0)
-		{
-			pgstat_count_index_tuples(index, fast);
-			return fast;
-		}
+		pgstat_count_index_tuples(index, count);
+		return count;
 	}
 
+	gen0 = bm25_read_meta_generation(index);
 	matches = bm25_collect_exact(index, q);
 	pgstat_count_index_tuples(index, matches.n);
 	if (matches.n == 0)
 		return 0;
 
-	heap = table_open(index->rd_index->indrelid, AccessShareLock);
-
 	/*
-	 * The collected TIDs are now exactly the matches (over-generation already
-	 * rechecked above), so we only need visibility.  Count visible via the VM,
-	 * heap-probing only pages the map does not mark all-visible.
-	 *
-	 * ONE VM LOOKUP PER BLOCK RUN, not per TID.  tidset_sort_uniq() has sorted
-	 * these by (block, offset) and de-duplicated them, and a docid is
-	 * block * MaxHeapTuplesPerPage + offset -- monotonic in (block, offset) -- so
-	 * every match on a given heap page forms a strictly contiguous run.  The
-	 * previous loop asked the VM about the same block once for every matching
-	 * tuple on it; a page holding 32 matches paid 32 identical lookups.
-	 * (PostgreSQL's own visibility map is page-granular, which is what makes this
-	 * safe: the answer cannot differ between two TIDs on one page within a scan.)
-	 *
-	 * The tuple slot is likewise created ONCE for the whole call rather than per
-	 * probed TID; it is only reset between probes.  Both are pure overhead
-	 * removals -- the set of counted tuples is unchanged.
+	 * No index page stays pinned between collecting the TIDs and reading the
+	 * visibility map, so a VACUUM can remove dead rows among them and then mark
+	 * their pages all-visible.  It records its tombstones in the index first,
+	 * which moves the generation: if that happened, take nothing from the map.
+	 * The heap knows which of these TIDs are visible, whatever became of them.
 	 */
-	{
-		BlockNumber lastblk = InvalidBlockNumber;
-		bool		lastvis = false;
-		TupleTableSlot *slot = NULL;
-
-		for (i = 0; i < matches.n; i++)
-		{
-			BlockNumber blk = ItemPointerGetBlockNumber(&matches.tids[i]);
-
-			if (blk != lastblk)
-			{
-				lastvis = VM_ALL_VISIBLE(heap, blk, &vmbuf);
-				lastblk = blk;
-			}
-			if (lastvis)
-			{
-				/* whole page visible: this TID counts, no heap access */
-				count++;
-				continue;
-			}
-			/* page not all-visible: probe the heap for this TID's visibility */
-			if (fetch == NULL)
-			{
-#if PG_VERSION_NUM >= 190000
-				fetch = table_index_fetch_begin(heap, SO_NONE);
-#else
-				fetch = table_index_fetch_begin(heap);
-#endif
-			}
-			if (slot == NULL)
-				slot = table_slot_create(heap, NULL);
-			else
-				ExecClearTuple(slot);
-			{
-				ItemPointerData tid = matches.tids[i];
-				bool		ca = false,
-							ad = false;
-
-				if (table_index_fetch_tuple(fetch, &tid, snap, slot, &ca, &ad))
-					count++;
-			}
-		}
-		if (slot != NULL)
-			ExecDropSingleTupleTableSlot(slot);
-	}
-	if (fetch != NULL)
-		table_index_fetch_end(fetch);
-	if (vmbuf != InvalidBuffer)
-		ReleaseBuffer(vmbuf);
+	heap = table_open(index->rd_index->indrelid, AccessShareLock);
+	count = bm25_count_tids(heap, matches, snap, true);
+	if (bm25_read_meta_generation(index) != gen0)
+		count = bm25_count_tids(heap, matches, snap, false);
 	table_close(heap, AccessShareLock);
+	pfree(matches.tids);
 	return count;
 }
 
@@ -8058,8 +7995,10 @@ int64
 bm25_count_visible_oid(Oid indexoid, FtsQuery q)
 {
 	Relation	index = index_open(indexoid, AccessShareLock);
-	int64		c = bm25_count_visible(index, q);
+	int64		c;
 
+	PredicateLockRelation(index, GetActiveSnapshot());
+	c = bm25_count_visible(index, q);
 	index_close(index, AccessShareLock);
 	return c;
 }
