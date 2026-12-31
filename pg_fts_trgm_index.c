@@ -483,6 +483,7 @@ bm25_trgm_candidates(Relation index, BlockNumber trgmstart,
 	while (dblk != InvalidBlockNumber)
 	{
 		Buffer		buf;
+		PGAlignedBlock copy;
 		Page		page;
 		char	   *ptr,
 				   *end;
@@ -490,8 +491,7 @@ bm25_trgm_candidates(Relation index, BlockNumber trgmstart,
 
 		CHECK_FOR_INTERRUPTS();	/* between dictionary pages, no buffer lock held: safe to unwind */
 		buf = ReadBuffer(index, dblk);
-		LockBuffer(buf, BUFFER_LOCK_SHARE);
-		page = BufferGetPage(buf);
+		page = bm25_copy_page(buf, &copy);
 		ptr = (char *) PageGetContents(page);
 		end = bm25_page_data_end(page);
 		next = BM25PageGetOpaque(page)->nextblk;
@@ -537,7 +537,6 @@ bm25_trgm_candidates(Relation index, BlockNumber trgmstart,
 			ordinal++;
 			ptr += esize;
 		}
-		UnlockReleaseBuffer(buf);
 		dblk = next;
 	}
 	if (pattern)

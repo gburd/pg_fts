@@ -1084,12 +1084,16 @@ bm25_decode_term(Relation index, BlockNumber firstblk, uint32 firstoff,
 
 	while (blk != InvalidBlockNumber && n < (int) df)
 	{
-		Buffer		buf = bm25_readbuf(index, blk);
+		Buffer		buf;
 		Page		page;
 		char	   *p,
 				   *pend;
 		BlockNumber next;
 
+		/* a merge calls this holding its output page, which defers the interrupt
+		 * to bm25_check_interrupts */
+		CHECK_FOR_INTERRUPTS();
+		buf = bm25_readbuf(index, blk);
 		LockBuffer(buf, BUFFER_LOCK_SHARE);
 		page = BufferGetPage(buf);
 		pend = bm25_page_data_end(page);
