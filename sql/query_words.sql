@@ -43,6 +43,13 @@ SELECT q, to_ftsquery('english', q) AS parsed, to_ftsdoc('english', d) @@@ to_ft
   ('vacuum -pg_class', 'vacuum speed'), ('vacuum -pg_class', 'vacuum pg_class'), ('"pg_class size"', 'the pg_class size'),
   ('joe_smith@example.com', 'mail joe_smith@example.com now'), ('error:dead', 'an error:dead line'),
   ('dead:A', 'dead'), ('pg_cl*', 'pg_class')) v(q, d);
+-- the parts of a prefix or fuzzy word stay together too, and any run of '_' joins
+SELECT q, to_ftsquery('english', q) AS parsed, to_ftsdoc('english', d, 'A') @@@ to_ftsquery('english', q) AS matches FROM (VALUES
+  ('pg_class:A*', 'pg_class'), ('pg_class:*A', 'pg_class'), ('vacuum -pg_cl*', 'vacuum speed'), ('vacuum -pg_cl*', 'vacuum pg_class'),
+  ('vacuum -pg_class~1', 'vacuum speed'), ('vacuum -pg_class~1', 'vacuum pg_clasz'), ('"pg_cl* size"', 'pg_class size'),
+  ('"pg_cl* size"', 'pg x class size'), ('vacuum -foo__bar', 'vacuum speed'), ('vacuum -foo__bar', 'vacuum foo__bar'),
+  ('status:bad-request', 'status of my request'), ('status:bad_request', 'status request'), ('cc:bad@example.com', 'cc example.com')) v(q, d);
+SELECT to_ftsquery('vacuum -foo_ba*') AS plain_prefix, to_ftsquery('vacuum -foo_bar~1') AS plain_fuzzy;
 -- a very long query is rewritten without recursion
 SELECT length(to_ftsquery('english', repeat('quick ', 60000) || 'the x-ray')::text) AS long_query;
 

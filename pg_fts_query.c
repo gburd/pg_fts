@@ -101,7 +101,6 @@ typedef struct ParseState
 	int			maxitems;
 	bool		error;
 	bool		no_literal;		/* no later ' can open a quoted term */
-	int			no_address;		/* no address starts before this offset */
 	bool		have_peeked;	/* is peeked valid? */
 	Token		peeked;			/* one-token lookahead cache */
 } ParseState;
@@ -138,8 +137,8 @@ parse_distance(const char *s, int len, uint32 *distance)
  *   'a-b' 'a' 'b' 'c/d' 'e.f' 'g' 'h' 'i' 'j'
  * -- so '-', '/' and '.' are kept inside a token (PostgreSQL classifies them
  * asciihword / file / file) while '_' and '+' SPLIT.  The query lexer has to agree
- * with that or a token the user typed can never match the token we stored.  ('_' is
- * lexed with the word all the same, see word_end().)  The
+ * with that or a token the user typed can never match the token we stored.  (A run
+ * of '_' is lexed with the word all the same, see joiner_len().)  The
  * built-in analyzer does split there, so without a configuration expand_words()
  * splits the word again; lexing it whole keeps its '-' and '/' from being read as
  * operators, and its parts from being read as keywords.
@@ -210,39 +209,52 @@ lex_text(ParseState *st, const char *src, int len, int *outlen)
 }
 
 /*
- * Does a prefix or fuzzy mark follow at p?  Such a term is matched as written, so
- * text that the document analyzer splits must be left in parts.
+ * Length of the '-', '.', '/' or run of '_' at p when a word character follows,
+ * so that it joins the parts of a word, or 0.
  */
-static bool
-at_pattern_suffix(ParseState *st, int p)
+static int
+joiner_len(ParseState *st, int p)
 {
-	const char *s = st->buf;
+	int			end = p + 1;
 
-	return p < st->len && (s[p] == '*' || s[p] == '~' ||
-						   (s[p] == ':' && p + 1 < st->len && s[p + 1] == '*'));
+	if (st->buf[p] == '_')
+	{
+		while (end < st->len && st->buf[end] == '_')
+			end++;
+	}
+	else if (!is_term_infix_byte((unsigned char) st->buf[p]))
+		return 0;
+	return end < st->len && is_token_byte((unsigned char) st->buf[end]) ? end - p : 0;
 }
 
 /*
- * End of the word at st->pos.  With `underscore`, one between two word characters
- * belongs to it: the analyzer splits there, and expand_words() then keeps the
- * parts together, under a NOT or in a phrase.
+ * End of the word at st->pos.  The analyzer splits at '_', and expand_words() then
+ * keeps the parts together, under a NOT or in a phrase.
  */
 static int
-word_end(ParseState *st, bool underscore)
+word_end(ParseState *st)
 {
 	int			p = st->pos;
 
 	while (p < st->len)
 	{
-		unsigned char ch = (unsigned char) st->buf[p];
+		int			n = is_token_byte((unsigned char) st->buf[p]) ? 1 : joiner_len(st, p);
 
-		if (!is_token_byte(ch) &&
-			!((is_term_infix_byte(ch) || (underscore && ch == '_')) &&
-			  p + 1 < st->len && is_token_byte((unsigned char) st->buf[p + 1])))
+		if (n == 0)
 			break;
-		p++;
+		p += n;
 	}
 	return p;
+}
+
+/* Does the word go on at p, right after what looks like a weight? */
+static bool
+word_goes_on(ParseState *st, int p)
+{
+	return p < st->len &&
+		(is_token_byte((unsigned char) st->buf[p]) || joiner_len(st, p) > 0 ||
+		 (st->buf[p] == '@' && p + 1 < st->len &&
+		  is_token_byte((unsigned char) st->buf[p + 1])));
 }
 
 /*
@@ -258,15 +270,18 @@ address_len(ParseState *st)
 	bool		found = false;
 	bool		scheme = false;
 
-	if (p < st->no_address)
-		return 0;
 	while (p < st->len)
 	{
-		if (is_token_byte((unsigned char) s[p]))
+		int			n = is_token_byte((unsigned char) s[p]) ? 1 : joiner_len(st, p);
+
+		if (n > 0)
+			p += n;
+		else if (s[p] == '@' && p + 1 < st->len &&
+				 is_token_byte((unsigned char) s[p + 1]))
+		{
+			found = true;
 			p++;
-		else if ((is_term_infix_byte((unsigned char) s[p]) || s[p] == '@' || s[p] == '_') &&
-				 p + 1 < st->len && is_token_byte((unsigned char) s[p + 1]))
-			found |= (s[p++] == '@');
+		}
 		else if (p + 3 < st->len && memcmp(s + p, "://", 3) == 0 &&
 				 is_token_byte((unsigned char) s[p + 3]))
 		{
@@ -279,11 +294,6 @@ address_len(ParseState *st)
 	if (scheme && p < st->len && s[p] == '/' &&
 		(p + 1 == st->len || s[p + 1] == ' ' || s[p + 1] == ')'))
 		p++;
-	if (at_pattern_suffix(st, p))
-	{
-		st->no_address = p;
-		return 0;
-	}
 	return found ? p - st->pos : 0;
 }
 
@@ -352,9 +362,13 @@ lex_term_suffix(ParseState *st, Token *tok)
 					break;
 				p++;
 			}
-			/* `error:dead` is two words, not a weight */
-			if (!prefix &&
-				(mask == 0 || (p < st->len && is_token_byte((unsigned char) st->buf[p]))))
+			/* `error:dead` and `status:bad-request` are two words, not a weight */
+			if (word_goes_on(st, p))
+			{
+				mask = 0;
+				p = st->pos + 2;
+			}
+			if (!prefix && mask == 0)
 				return;
 			if (tok->weightmask != 0 ||
 				(prefix && (tok->prefix || tok->fuzzy_k > 0)))
@@ -572,10 +586,7 @@ lex_raw(ParseState *st)
 		lex_term_suffix(st, &tok);
 		return tok;
 	}
-	flen = word_end(st, true);
-	if (at_pattern_suffix(st, flen))
-		flen = word_end(st, false);
-	st->pos = flen;
+	st->pos = word_end(st);
 	flen = st->pos - start;
 
 	/* fold for the keyword checks; the folded length may differ from the raw run
@@ -1007,6 +1018,7 @@ emit_lexemes(ParseState *out, const ParsedItem *src, const FtsLexemes *lx, Opera
 	{
 		uint32		pos = lx->lex[i].pos;
 		int			nvariants = 0;
+		uint16		patterns = FTS_QF_PREFIX | FTS_QF_FUZZY;
 
 		while (i < lx->n && lx->lex[i].pos == pos)
 		{
@@ -1016,10 +1028,12 @@ emit_lexemes(ParseState *out, const ParsedItem *src, const FtsLexemes *lx, Opera
 			for (; i < lx->n && lx->lex[i].pos == pos &&
 				 lx->lex[i].variant == variant; i++)
 			{
-				/* only the end of a word can be cut short */
+				/* a pattern mark applies to the end of the word */
+				bool		plain = (src->flags & patterns) && i < lx->n - 1;
+
 				emit_dist(out, FTS_QI_VAL, 0, lx->lex[i].term, lx->lex[i].len,
-						  i < lx->n - 1 ? src->flags & ~FTS_QF_PREFIX : src->flags,
-						  src->distance);
+						  plain ? src->flags & ~patterns : src->flags,
+						  plain && (src->flags & FTS_QF_FUZZY) ? 0 : src->distance);
 				if (nterms++ > 0)
 					emit(out, FTS_QI_OPR, all, NULL, 0, 0);	/* EXACT: same position */
 			}
@@ -1265,6 +1279,45 @@ word_lexemes(Oid cfgId, const char *s, int len, bool address)
 	return result;
 }
 
+/*
+ * The terms of a prefix or fuzzy word.  Its end is compared with the stored terms
+ * as written, but for case.  Whatever stands before the last '_' or '@' is a word
+ * of its own to the document analyzer.  A URL is stored without its scheme.
+ */
+static FtsLexemes
+pattern_lexemes(Oid cfgId, const ParsedItem *it)
+{
+	FtsLexemes	result = {NULL, 0, 0};
+	FtsLexeme	one = {.pos = 1};
+	FtsLexemes	last = {&one, 1, 1};
+	int			head = 0;
+	int			tail = 0;
+	int			i;
+
+	for (i = 0; i < it->termlen && !it->quoted; i++)
+	{
+		if (it->term[i] == '_' || it->term[i] == '@')
+		{
+			head = i;
+			tail = i + 1;
+		}
+		else if (i + 3 <= it->termlen && memcmp(it->term + i, "://", 3) == 0)
+		{
+			head = 0;
+			tail = i + 3;
+			break;
+		}
+	}
+	if (head > 0)
+		result = word_lexemes(cfgId, it->term, head, false);
+	one.term = it->term + tail;
+	one.len = it->termlen - tail;
+	if (OidIsValid(cfgId))
+		one.term = fts_dict_fold(one.term, one.len, &one.len);
+	lexemes_append(&result, &last);
+	return result;
+}
+
 /* Replace every word of the parsed query by its terms. */
 static void
 expand_words(ParseState *st)
@@ -1281,21 +1334,18 @@ expand_words(ParseState *st)
 		CHECK_FOR_INTERRUPTS();
 		if (it->type != FTS_QI_VAL || (it->flags & FTS_QF_REGEX))
 			continue;
-		if (OidIsValid(st->cfgId) &&
-			(it->flags & (FTS_QF_PREFIX | FTS_QF_FUZZY)))
-		{
-			/* compared with the stored lexemes as written, but for case */
-			it->term = fts_dict_fold(it->term, it->termlen, &it->termlen);
-			continue;
-		}
 		/* without a configuration a quoted literal is one term, as ftsquery_out
-		 * writes it, and a fuzzy one is matched as written */
-		if (!OidIsValid(st->cfgId) &&
-			(it->quoted || (it->flags & FTS_QF_FUZZY)))
+		 * writes it */
+		if (!OidIsValid(st->cfgId) && it->quoted)
 			continue;
 
-		lx = word_lexemes(st->cfgId, it->term, it->termlen, false);
+		if ((it->flags & FTS_QF_FUZZY) ||
+			(OidIsValid(st->cfgId) && (it->flags & FTS_QF_PREFIX)))
+			lx = pattern_lexemes(st->cfgId, it);
+		else
+			lx = word_lexemes(st->cfgId, it->term, it->termlen, false);
 		if (OidIsValid(st->cfgId) && !it->quoted &&
+			!(it->flags & (FTS_QF_PREFIX | FTS_QF_FUZZY)) &&
 			(memchr(it->term, '@', it->termlen) || memchr(it->term, ':', it->termlen)))
 			exp[i].parts = word_lexemes(st->cfgId, it->term, it->termlen, true);
 		if (lx.n == 1 && lx.npos == 1 && exp[i].parts.n == 0)
@@ -1346,7 +1396,6 @@ fts_parse_query_cfg(const char *str, int len, Oid cfgId)
 	st.maxitems = 0;
 	st.error = false;
 	st.no_literal = false;
-	st.no_address = 0;
 	st.have_peeked = false;
 
 	/* Only parse if there is at least one token; else empty query. */
