@@ -78,6 +78,9 @@ check_reclaimed('c', 'cancelled merges');
 
 # --- 2. crash while a merge writes ---
 make_table('k');
+# VACUUM has no transaction id, so its commit does not flush the WAL, and the
+# crash could undo it: the second segment would be back on the pending list
+$node->safe_psql('postgres', 'CHECKPOINT');
 my $before = blocks('k_fts');
 my $merge = $node->background_psql('postgres', on_error_stop => 0);
 $merge->query_until(qr/started/, "\\echo started\nSELECT fts_merge('k_fts');\n");
@@ -86,8 +89,6 @@ $node->stop('immediate');
 $merge->{run}->finish;
 $node->start;
 cmp_ok(sql("SELECT fts_index_nsegments('k_fts')"), '>', 1, 'the crash hit an unpublished merge');
-diag('after the crash: segments ' . sql("SELECT string_agg(ndocs::text, ',') FROM fts_index_segments('k_fts')")
-  . ', indexed ' . sql("SELECT ndocs FROM fts_index_stats('k_fts')"));
 check_reclaimed('k', 'crash');
 
 # --- 3. mappings of replaced copies ---
