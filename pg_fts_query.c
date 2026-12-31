@@ -104,6 +104,7 @@ typedef struct ParseState
 	int			maxitems;
 	bool		error;
 	bool		no_literal;		/* no later ' can open a quoted term */
+	bool		in_phrase;		/* between double quotes */
 	bool		have_peeked;	/* is peeked valid? */
 	Token		peeked;			/* one-token lookahead cache */
 } ParseState;
@@ -456,6 +457,13 @@ lex_raw(ParseState *st)
 			is_token_byte((unsigned char) st->buf[st->pos + 1]))
 			break;				/* intra-word separator: part of the term */
 
+		/* in a phrase operators are punctuation, as in the document */
+		if (st->in_phrase && strchr("&|!-(),<", c) != NULL)
+		{
+			st->pos++;
+			continue;
+		}
+
 		switch (c)
 		{
 			case '&':
@@ -748,6 +756,23 @@ emit_term(ParseState *st, const Token *tok)
 	st->items[st->nitems - 1].quoted = tok->quoted;
 }
 
+/*
+ * In a phrase, make the sign before a number part of it: PostgreSQL's parser reads
+ * 'covid -19' as 'covid' and '-19'.  A '+' before a prefix or fuzzy number stays a
+ * separator, so that "size +5*" finds 'size 5' and 'size 50'.
+ */
+static void
+include_sign(ParseState *st, Token *tok)
+{
+	const char *word = st->buf + tok->start;
+
+	if (!OidIsValid(st->cfgId) || tok->end == 0 || word[0] < '0' || word[0] > '9')
+		return;
+	if (word[-1] == '-' ||
+		(word[-1] == '+' && !tok->prefix && tok->fuzzy_k == 0))
+		tok->term = lex_text(st, word - 1, tok->end - tok->start + 1, &tok->termlen);
+}
+
 /* primary := '(' expr ')' | '"' term+ '"' | term */
 static void
 parse_primary(ParseState *st)
@@ -766,12 +791,14 @@ parse_primary(ParseState *st)
 		/* Quoted phrases require exact adjacency, including stopword gaps. */
 		int			nterms = 0;
 
+		st->in_phrase = true;
 		for (;;)
 		{
 			Token		p = next_token(st);
 
 			if (p.kind == TOK_QUOTE)
 			{
+				st->in_phrase = false;
 				/* Modifiers apply to individual terms, not to a whole phrase. */
 				lex_term_suffix(st, &p);
 				if (p.prefix || p.fuzzy_k > 0 || p.weightmask != 0)
@@ -791,6 +818,7 @@ parse_primary(ParseState *st)
 				st->error = true;
 				break;
 			}
+			include_sign(st, &p);
 			emit_term(st, &p);
 			if (st->error)
 				return;
@@ -1514,6 +1542,7 @@ fts_parse_query_cfg(const char *str, int len, Oid cfgId)
 	st.maxitems = 0;
 	st.error = false;
 	st.no_literal = false;
+	st.in_phrase = false;
 	st.have_peeked = false;
 
 	/* Only parse if there is at least one token; else empty query. */

@@ -88,6 +88,12 @@
       <literal>&lt;0&gt;</literal> permits the same position. Quoted phrases
       preserve removed stopword gaps: <literal>"breach of contract"</literal>
       under English becomes <literal>'breach' &lt;2&gt; 'contract'</literal>.
+      Inside a phrase <literal>&amp;</literal>, <literal>|</literal>,
+      <literal>!</literal>, <literal>-</literal>, <literal>(</literal>,
+      <literal>)</literal>, <literal>,</literal> and <literal>&lt;</literal> only
+      separate words, and with a configuration a sign belongs to the number
+      after it, as in <function>phraseto_tsquery</function>:
+      <literal>"covid -19"</literal> finds <literal>covid-19</literal>.
      </para>
      <para>
       A leading <literal>-</literal> is also accepted as NOT

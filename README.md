@@ -268,6 +268,9 @@ A NOT covers everything up to the next white space or query syntax, so `-10:30` 
 Quoted phrases use exact adjacency, with removed stopwords preserving their
 spacing: `to_ftsquery('english','"breach of contract"')` yields
 `'breach' <2> 'contract'`. Exact `<N>` includes `<0>` for the same position.
+Inside a phrase `&`, `|`, `!`, `-`, `(`, `)`, `,` and `<` only separate words, and with a
+configuration a sign belongs to the number after it, as in `phraseto_tsquery`:
+`"covid -19"` finds `covid-19`.
 Prefix, fuzzy and regex terms work positionally inside phrases. Prefixes may
 also carry weights (`attorn*:A`); fuzzy+weight and regex modifiers error.
 

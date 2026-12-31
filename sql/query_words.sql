@@ -43,6 +43,17 @@ SELECT count(*) AS pairs,
        count(*) FILTER (WHERE (to_tsvector('english', d.t) @@ phraseto_tsquery('english', q.t)) IS DISTINCT FROM
          (to_ftsdoc('english', d.t) @@@ to_ftsquery('english', '"' || q.t || '"'))) AS disagree
   FROM p d, p q;
+-- ... and operators, which are punctuation there; a sign belongs to its number
+WITH p(t) AS (VALUES ('covid -19'), ('covid-19'), ('covid 19'), ('due 2024-02-01'), ('due 2024 02 01'), ('AT&T bill'), ('at & t bill'),
+  ('salt | pepper'), ('salt, pepper'), ('stop! now'), ('stop (now)'), ('stop now'), ('size < 5'), ('size 5'), ('size +5'), ('salt !pepper - now'))
+SELECT count(*) AS pairs, count(*) FILTER (WHERE to_tsvector('english', d.t) @@ phraseto_tsquery('english', q.t)) AS matches,
+       count(*) FILTER (WHERE (to_tsvector('english', d.t) @@ phraseto_tsquery('english', q.t)) IS DISTINCT FROM
+         (to_ftsdoc('english', d.t) @@@ to_ftsquery('english', '"' || q.t || '"'))) AS disagree
+  FROM p d, p q;
+SELECT q, to_ftsquery('english', q) AS english, to_ftsquery(q) AS plain
+  FROM unnest(ARRAY['"covid -19"', '"covid -1*"', '"size +5"', '"size +5*"', '"a1 & (b1 | !c1), <d1"', '"x1 <2> y1" -z1',
+                    $$"x1 & 'y-z' /^b/ c*"$$]) q;
+SELECT to_ftsquery('english', '"&"');
 -- p/N and NEAR reach across a word of several terms; '_' joins a word; a weight
 -- must end it
 SELECT q, to_ftsquery('english', q) AS parsed, to_ftsdoc('english', d) @@@ to_ftsquery('english', q) AS matches FROM (VALUES
