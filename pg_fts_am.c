@@ -57,6 +57,7 @@
 #include "access/visibilitymap.h"
 #include "catalog/index.h"
 #include "catalog/pg_am.h"
+#include "catalog/pg_inherits.h"
 #include "catalog/pg_type.h"
 #include "catalog/pg_collation.h"
 #include "regex/regex.h"

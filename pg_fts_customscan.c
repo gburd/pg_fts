@@ -5,8 +5,10 @@
  *	    1. COUNT pushdown -- answer  SELECT count(*) ... WHERE col @@@ q
  *	       from the bm25 index (VM-based bulk count) instead of a bitmap heap
  *	       scan, ~3x faster on a common term.
- *	    2. After planning, give ORDER BY d <=> q the index's statistics and the
- *	       scan's LIMIT (fts_planner, fts_executor_start).
+ *	    2. Give d <=> q the index's statistics while it is planned
+ *	       (fts_distance_support).
+ *	    3. After planning, give the ordering scan its LIMIT and reuse its distance
+ *	       (fts_planner, fts_executor_start).
  *
  * The provider is installed by _PG_init via create_upper_paths_hook.  It is
  * strictly additive: a candidate
@@ -23,6 +25,7 @@
 #include "access/relscan.h"
 #include "access/table.h"
 #include "catalog/index.h"
+#include "catalog/pg_inherits.h"
 #include "commands/defrem.h"
 #include "catalog/pg_operator.h"
 #include "catalog/pg_type.h"
@@ -34,6 +37,7 @@
 #include "nodes/nodeFuncs.h"
 #include "nodes/pathnodes.h"
 #include "nodes/plannodes.h"
+#include "nodes/supportnodes.h"
 #include "optimizer/optimizer.h"
 #include "optimizer/pathnode.h"
 #include "optimizer/paths.h"
@@ -226,43 +230,377 @@ fts_hint_indexscan(IndexScan *scan, Limit *limit)
  * therefore return a different order, and no cost estimate can rule those plans
  * out.
  *
- * So once the plan is final, every `<=>` whose document side is an expression
- * an fts index covers gets that index as a hidden third argument, and
- * fts_distance() then scores with the index's statistics.  The plan's shape is
- * never changed.  All of a plan's expressions must be treated alike: a join on
- * the distance compares two of them.  A `<=>` no index covers, or one computed
- * above an Append (each child has its own index), keeps the neutral score.
+ * So the operator's functions have a planner support function.  While the
+ * planner simplifies expressions it finds the fts index that covers the document
+ * side and attaches it to the query (fts_query_bind).  fts_distance() and the
+ * ordering scan both take their statistics from there.  This happens before any
+ * plan is made and to every expression of the statement, so all copies of a
+ * distance have one value and the choice of plan cannot change it.
+ *
+ * A partitioned table is bound to its partitioned index, whose statistics are
+ * those of all partitions together (bm25_rank_stats).  A distance over an
+ * inheritance parent or a UNION ALL is not bound, because each child has its own
+ * index: the operator is neutral there, and each child's ordering scan ranks with
+ * its own statistics.
  */
-typedef struct FtsAdjust
-{
-	PlannedStmt *stmt;
-	MemoryContext plancxt;		/* where the plan lives */
-	List	   *params;			/* FtsParamSource, once params_known */
-	bool		params_known;
-} FtsAdjust;
 
-/* Where the value of an executor parameter comes from. */
-typedef struct FtsParamSource
+/* Set while quals are simplified for a proof, which must not start another. */
+static bool fts_proving = false;
+
+/*
+ * Follow a column to where it comes from, through joins, subqueries and CTEs.
+ * Returns a Var of a table of *query, or the expression that computes the column
+ * there, or NULL if it has no single source.  *root is the planner's state for
+ * *query, or NULL for a subquery that is planned separately.
+ */
+static Node *
+fts_follow_var(PlannerInfo **root, Query **query, Node *node)
 {
-	int			paramid;
-	Plan	   *plan;			/* node that computes it */
-	Node	   *expr;
-} FtsParamSource;
+	for (;;)
+	{
+		Query	   *sub = NULL;
+		TargetEntry *tle;
+		RangeTblEntry *rte;
+		Var		   *var;
+		Index		up;
+		ListCell   *lc;
+
+		CHECK_FOR_INTERRUPTS();
+		while (node != NULL && (IsA(node, RelabelType) || IsA(node, PlaceHolderVar)))
+			node = IsA(node, RelabelType) ? (Node *) ((RelabelType *) node)->arg :
+				(Node *) ((PlaceHolderVar *) node)->phexpr;
+		if (node == NULL || !IsA(node, Var))
+			return node;
+		var = (Var *) node;
+		for (up = var->varlevelsup; up > 0; up--)
+		{
+			if (*root == NULL || (*root)->parent_root == NULL)
+				return NULL;
+			*root = (*root)->parent_root;
+			*query = (*root)->parse;
+		}
+		if (var->varattno <= 0 || IS_SPECIAL_VARNO(var->varno) ||
+			var->varno > list_length((*query)->rtable))
+			return NULL;
+		rte = rt_fetch(var->varno, (*query)->rtable);
+		switch (rte->rtekind)
+		{
+			case RTE_RELATION:
+				return (Node *) makeVar(var->varno, var->varattno, var->vartype,
+										var->vartypmod, var->varcollid, 0);
+			case RTE_JOIN:
+				if (var->varattno > list_length(rte->joinaliasvars))
+					return NULL;
+				node = (Node *) list_nth(rte->joinaliasvars, var->varattno - 1);
+				continue;
+#if PG_VERSION_NUM >= 180000
+			case RTE_GROUP:
+				if (var->varattno > list_length(rte->groupexprs))
+					return NULL;
+				node = (Node *) list_nth(rte->groupexprs, var->varattno - 1);
+				continue;
+#endif
+			case RTE_SUBQUERY:
+				sub = rte->subquery;
+				break;
+			case RTE_CTE:
+				for (up = rte->ctelevelsup; up > 0; up--)
+				{
+					if (*root == NULL || (*root)->parent_root == NULL)
+						return NULL;
+					*root = (*root)->parent_root;
+					*query = (*root)->parse;
+				}
+				foreach(lc, (*query)->cteList)
+				{
+					CommonTableExpr *cte = (CommonTableExpr *) lfirst(lc);
+
+					/* the arms of a recursive query can read different tables */
+					if (strcmp(cte->ctename, rte->ctename) == 0 && !cte->cterecursive)
+						sub = (Query *) cte->ctequery;
+				}
+				break;
+			default:
+				break;
+		}
+		if (sub == NULL || !IsA(sub, Query) || sub->commandType != CMD_SELECT ||
+			sub->setOperations != NULL)
+			return NULL;
+		tle = get_tle_by_resno(sub->targetList, var->varattno);
+		if (tle == NULL)
+			return NULL;
+		node = (Node *) tle->expr;
+		*query = sub;
+		*root = NULL;
+	}
+}
 
 typedef struct FtsBaseContext
 {
-	FtsAdjust  *adj;
-	Plan	   *plan;			/* node the expression belongs to */
-	bool		excluded;		/* its INNER_VARs are ON CONFLICT's EXCLUDED */
-	Plan	   *scan;			/* out: scan node its Vars come from */
-	Index		rti;			/* out: that scan's range table index */
+	PlannerInfo *root;			/* where the expression stands */
+	Query	   *query;
+	PlannerInfo *baseroot;		/* out: where its one table stands */
+	Query	   *basequery;
+	Index		rti;
 	bool		failed;
 } FtsBaseContext;
 
-typedef void (*fts_plan_visitor) (Plan *plan, FtsAdjust *adj);
+/*
+ * Rewrite a document expression in terms of the table it reads, as an index
+ * expression is written.  A column inside it has to come straight from the
+ * table, which also keeps nested subqueries from multiplying the expression.
+ */
+static Node *
+fts_base_expr_mutator(Node *node, FtsBaseContext *ctx)
+{
+	if (node == NULL || ctx->failed)
+		return NULL;
+	if (IsA(node, PlaceHolderVar))
+		return fts_base_expr_mutator((Node *) ((PlaceHolderVar *) node)->phexpr, ctx);
+	if (IsA(node, Var))
+	{
+		PlannerInfo *root = ctx->root;
+		Query	   *query = ctx->query;
+		Var		   *var = (Var *) fts_follow_var(&root, &query, node);
+
+		if (var == NULL || !IsA(var, Var) ||
+			(ctx->basequery != NULL &&
+			 (ctx->basequery != query || ctx->rti != (Index) var->varno)))
+		{
+			ctx->failed = true;
+			return NULL;
+		}
+		ctx->baseroot = root;
+		ctx->basequery = query;
+		ctx->rti = var->varno;
+		var->varno = 1;
+		return (Node *) var;
+	}
+	return expression_tree_mutator(node, fts_base_expr_mutator, ctx);
+}
+
+/* The conditions that every row of the jointree satisfies. */
+static List *
+fts_jointree_quals(Node *jtnode)
+{
+	List	   *quals = NIL;
+	ListCell   *lc;
+
+	if (jtnode == NULL)
+		return NIL;
+	if (IsA(jtnode, FromExpr))
+	{
+		FromExpr   *f = (FromExpr *) jtnode;
+
+		if (f->quals != NULL)
+			quals = list_make1(f->quals);
+		foreach(lc, f->fromlist)
+			quals = list_concat(quals, fts_jointree_quals((Node *) lfirst(lc)));
+	}
+	else if (IsA(jtnode, JoinExpr))
+	{
+		JoinExpr   *j = (JoinExpr *) jtnode;
+
+		if (j->jointype == JOIN_INNER && j->quals != NULL)
+			quals = list_make1(j->quals);
+		if (j->jointype != JOIN_RIGHT && j->jointype != JOIN_FULL)
+			quals = list_concat(quals, fts_jointree_quals(j->larg));
+		if (j->jointype == JOIN_RIGHT || j->jointype == JOIN_INNER)
+			quals = list_concat(quals, fts_jointree_quals(j->rarg));
+	}
+	return quals;
+}
+
+/*
+ * Do the query's conditions admit only rows this partial index holds?  The
+ * planner may not have simplified them yet.  Do it here then, so that the answer
+ * is the same for every expression of the statement.
+ */
+static bool
+fts_within_index(FtsBaseContext *ctx, Relation irel)
+{
+	List	   *predicate = RelationGetIndexPredicate(irel);
+	List	   *quals = NIL;
+	ListCell   *lc;
+
+	ChangeVarNodes((Node *) predicate, 1, ctx->rti, 0);
+	fts_proving = true;
+	PG_TRY();
+	{
+		foreach(lc, fts_jointree_quals((Node *) ctx->basequery->jointree))
+		{
+			Node	   *qual = (Node *) lfirst(lc);
+
+			if (!IsA(qual, List))	/* an implicit AND: already simplified */
+			{
+				qual = flatten_join_alias_vars(ctx->baseroot, ctx->basequery,
+											   (Node *) copyObject(qual));
+				qual = eval_const_expressions(ctx->baseroot, qual);
+				qual = (Node *) make_ands_implicit(canonicalize_qual((Expr *) qual, false));
+			}
+			quals = list_concat_copy(quals, (List *) qual);
+		}
+	}
+	PG_FINALLY();
+	{
+		fts_proving = false;
+	}
+	PG_END_TRY();
+	return predicate_implied_by(predicate, quals, false);
+}
+
+/*
+ * The fts index whose statistics score `doc`, or InvalidOid.  An index over the
+ * whole table is preferred to a partial one, whichever of them a plan will read.
+ */
+static Oid
+fts_statistics_index(PlannerInfo *root, Node *doc)
+{
+	FtsBaseContext ctx = {0};
+	RangeTblEntry *rte;
+	Relation	rel;
+	List	   *indexes;
+	ListCell   *lc;
+	Oid			full = InvalidOid;
+	Oid			partial = InvalidOid;
+
+	ctx.root = root;
+	ctx.query = root->parse;
+	doc = fts_follow_var(&ctx.root, &ctx.query, doc);
+	doc = fts_base_expr_mutator(doc, &ctx);
+	if (ctx.failed || ctx.basequery == NULL)
+		return InvalidOid;
+	/* a child of an Append is as neutral as its parent */
+	if (ctx.baseroot != NULL && ctx.baseroot->append_rel_array != NULL &&
+		ctx.baseroot->append_rel_array[ctx.rti] != NULL)
+		return InvalidOid;
+	rte = rt_fetch(ctx.rti, ctx.basequery->rtable);
+	if (rte->relkind != RELKIND_PARTITIONED_TABLE &&
+		((rte->relkind != RELKIND_RELATION && rte->relkind != RELKIND_MATVIEW) ||
+		 (rte->inh && has_subclass(rte->relid))))
+		return InvalidOid;
+	doc = eval_const_expressions(NULL, doc);	/* as index expressions are */
+
+	rel = table_open(rte->relid, AccessShareLock);
+	indexes = RelationGetIndexList(rel);
+	foreach(lc, indexes)
+	{
+		Relation	irel = index_open(lfirst_oid(lc), AccessShareLock);
+
+		if (irel->rd_indam->amgettuple == bm25_gettuple && irel->rd_index->indisvalid)
+		{
+			AttrNumber	att = irel->rd_index->indkey.values[0];
+			bool		covers = att != 0
+				? IsA(doc, Var) && ((Var *) doc)->varattno == att
+				: equal(linitial(RelationGetIndexExpressions(irel)), doc);
+
+			if (covers && RelationGetIndexPredicate(irel) == NIL)
+				full = RelationGetRelid(irel);
+			else if (covers && !OidIsValid(partial) && fts_within_index(&ctx, irel))
+				partial = RelationGetRelid(irel);
+		}
+		index_close(irel, NoLock);
+		if (OidIsValid(full))
+			break;
+	}
+	list_free(indexes);
+	table_close(rel, NoLock);
+	return OidIsValid(full) ? full : partial;
+}
+
+/* `query` with the index attached; NULL if it cannot be, or already is. */
+static Node *
+fts_bind_query_expr(Node *query, Oid indexoid, Oid distancefn)
+{
+	Oid			argtypes[2] = {exprType(query), INTERNALOID};
+	Oid			bindfn;
+
+	if (IsA(query, Const))
+	{
+		Const	   *c = (Const *) query;
+		FtsQuery	q;
+
+		if (c->constisnull)
+			return NULL;
+		q = DatumGetFtsQuery(c->constvalue);
+		if (OidIsValid(fts_query_statistics(q)))
+			return NULL;
+		c = (Const *) copyObject(c);
+		c->constvalue = PointerGetDatum(fts_query_bind(q, indexoid));
+		return (Node *) c;
+	}
+	bindfn = GetSysCacheOid3(PROCNAMEARGSNSP, Anum_pg_proc_oid,
+							 CStringGetDatum("fts_query_with_statistics"),
+							 PointerGetDatum(buildoidvector(argtypes, 2)),
+							 ObjectIdGetDatum(get_func_namespace(distancefn)));
+	if (!OidIsValid(bindfn) ||
+		(IsA(query, FuncExpr) && ((FuncExpr *) query)->funcid == bindfn))
+		return NULL;
+	return (Node *) makeFuncExpr(bindfn, argtypes[0],
+								 list_make2(query,
+											makeConst(REGCLASSOID, -1, InvalidOid,
+													  sizeof(Oid),
+													  ObjectIdGetDatum(indexoid),
+													  false, true)),
+								 InvalidOid, InvalidOid, COERCE_EXPLICIT_CALL);
+}
+
+/* The planner support function of fts_distance() and its commutator. */
+PG_FUNCTION_INFO_V1(fts_distance_support);
+Datum
+fts_distance_support(PG_FUNCTION_ARGS)
+{
+	SupportRequestSimplify *req = (SupportRequestSimplify *) PG_GETARG_POINTER(0);
+	FuncExpr   *call;
+	bool		doc_first;
+	Node	   *doc;
+	Node	   *query;
+	Oid		   *argtypes;
+	int			nargs;
+	Oid			indexoid;
+	Oid			opno;
+	OpExpr	   *op;
+
+	/* no root: an index expression or constraint, which must not change */
+	if (!IsA(req, SupportRequestSimplify) || req->root == NULL || fts_proving)
+		PG_RETURN_POINTER(NULL);
+	call = req->fcall;
+	doc_first = fts_is_own_function(call->funcid, "fts_distance");
+	doc = doc_first ? linitial(call->args) : lsecond(call->args);
+	query = doc_first ? lsecond(call->args) : linitial(call->args);
+
+	if (IsA(query, Const) && !((Const *) query)->constisnull &&
+		OidIsValid(fts_query_statistics(DatumGetFtsQuery(((Const *) query)->constvalue))))
+		PG_RETURN_POINTER(NULL);	/* simplified before */
+	indexoid = fts_statistics_index(req->root, doc);
+	if (!OidIsValid(indexoid))
+		PG_RETURN_POINTER(NULL);
+	query = fts_bind_query_expr(query, indexoid, call->funcid);
+	/* the result has to be an operator, for an ordering scan to match it */
+	(void) get_func_signature(call->funcid, &argtypes, &nargs);
+	opno = GetSysCacheOid4(OPERNAMENSP, Anum_pg_operator_oid,
+						   CStringGetDatum("<=>"),
+						   ObjectIdGetDatum(argtypes[0]), ObjectIdGetDatum(argtypes[1]),
+						   ObjectIdGetDatum(get_func_namespace(call->funcid)));
+	if (query == NULL || !OidIsValid(opno))
+		PG_RETURN_POINTER(NULL);
+	op = (OpExpr *) make_opclause(opno, FLOAT8OID, false,
+								  (Expr *) (doc_first ? doc : query),
+								  (Expr *) (doc_first ? query : doc),
+								  InvalidOid, call->inputcollid);
+	set_opfuncid(op);
+	PG_RETURN_POINTER(op);
+}
+
+/*
+ * ===== Changes to finished plans =====
+ *
+ * The LIMIT hint above, and reuse of the ordering scan's distance.
+ */
+typedef void (*fts_plan_visitor) (Plan *plan, PlannedStmt *stmt);
 
 static void
-fts_walk_plan(Plan *plan, fts_plan_visitor visit, FtsAdjust *adj)
+fts_walk_plan(Plan *plan, fts_plan_visitor visit, PlannedStmt *stmt)
 {
 	List	   *children = NIL;
 	ListCell   *lc;
@@ -270,369 +608,37 @@ fts_walk_plan(Plan *plan, fts_plan_visitor visit, FtsAdjust *adj)
 	if (plan == NULL)
 		return;
 	check_stack_depth();
-	visit(plan, adj);
-	fts_walk_plan(outerPlan(plan), visit, adj);
-	fts_walk_plan(innerPlan(plan), visit, adj);
+	visit(plan, stmt);
+	fts_walk_plan(outerPlan(plan), visit, stmt);
+	fts_walk_plan(innerPlan(plan), visit, stmt);
 	if (IsA(plan, Append))
 		children = ((Append *) plan)->appendplans;
 	else if (IsA(plan, MergeAppend))
 		children = ((MergeAppend *) plan)->mergeplans;
-	else if (IsA(plan, BitmapAnd))
-		children = ((BitmapAnd *) plan)->bitmapplans;
-	else if (IsA(plan, BitmapOr))
-		children = ((BitmapOr *) plan)->bitmapplans;
 	else if (IsA(plan, CustomScan))
 		children = ((CustomScan *) plan)->custom_plans;
 	else if (IsA(plan, SubqueryScan))
-		fts_walk_plan(((SubqueryScan *) plan)->subplan, visit, adj);
+		fts_walk_plan(((SubqueryScan *) plan)->subplan, visit, stmt);
 	foreach(lc, children)
-		fts_walk_plan((Plan *) lfirst(lc), visit, adj);
+		fts_walk_plan((Plan *) lfirst(lc), visit, stmt);
 }
 
-static void
-fts_walk_statement(fts_plan_visitor visit, FtsAdjust *adj)
+typedef struct FtsReuseContext
 {
-	ListCell   *lc;
-
-	fts_walk_plan(adj->stmt->planTree, visit, adj);
-	foreach(lc, adj->stmt->subplans)
-		fts_walk_plan((Plan *) lfirst(lc), visit, adj);
-}
-
-/* The fields of a plan node that hold expressions evaluated per row. */
-static List *
-fts_plan_exprs(Plan *plan)
-{
-	List	   *r = list_make2(&plan->targetlist, &plan->qual);
-
-	switch (nodeTag(plan))
-	{
-		case T_NestLoop:
-			r = lappend(r, &((Join *) plan)->joinqual);
-			break;
-		case T_MergeJoin:
-			r = lappend(r, &((Join *) plan)->joinqual);
-			r = lappend(r, &((MergeJoin *) plan)->mergeclauses);
-			break;
-		case T_HashJoin:
-			r = lappend(r, &((Join *) plan)->joinqual);
-			r = lappend(r, &((HashJoin *) plan)->hashclauses);
-			r = lappend(r, &((HashJoin *) plan)->hashkeys);
-			break;
-		case T_Hash:
-			r = lappend(r, &((Hash *) plan)->hashkeys);
-			break;
-		case T_IndexScan:
-			r = lappend(r, &((IndexScan *) plan)->indexqual);
-			r = lappend(r, &((IndexScan *) plan)->indexqualorig);
-			break;
-		case T_IndexOnlyScan:
-			r = lappend(r, &((IndexOnlyScan *) plan)->indexqual);
-			r = lappend(r, &((IndexOnlyScan *) plan)->recheckqual);
-			break;
-		case T_BitmapIndexScan:
-			r = lappend(r, &((BitmapIndexScan *) plan)->indexqual);
-			r = lappend(r, &((BitmapIndexScan *) plan)->indexqualorig);
-			break;
-		case T_BitmapHeapScan:
-			r = lappend(r, &((BitmapHeapScan *) plan)->bitmapqualorig);
-			break;
-		case T_FunctionScan:
-			r = lappend(r, &((FunctionScan *) plan)->functions);
-			break;
-		case T_ValuesScan:
-			r = lappend(r, &((ValuesScan *) plan)->values_lists);
-			break;
-		case T_ModifyTable:
-			r = lappend(r, &((ModifyTable *) plan)->returningLists);
-			r = lappend(r, &((ModifyTable *) plan)->mergeActionLists);
-			r = lappend(r, &((ModifyTable *) plan)->onConflictSet);
-			r = lappend(r, &((ModifyTable *) plan)->onConflictWhere);
-			break;
-		default:
-			break;
-	}
-	return r;
-}
-
-static void
-fts_add_param_source(FtsAdjust *adj, int paramid, Plan *plan, Node *expr)
-{
-	FtsParamSource *src = (FtsParamSource *) palloc(sizeof(FtsParamSource));
-
-	src->paramid = paramid;
-	src->plan = plan;
-	src->expr = expr;
-	adj->params = lappend(adj->params, src);
-}
-
-typedef struct FtsSubPlanContext
-{
-	FtsAdjust  *adj;
-	Plan	   *plan;
-} FtsSubPlanContext;
-
-static bool
-fts_subplan_params_walker(Node *node, FtsSubPlanContext *ctx)
-{
-	if (node == NULL)
-		return false;
-	if (IsA(node, SubPlan))
-	{
-		ListCell   *id,
-				   *arg;
-
-		forboth(id, ((SubPlan *) node)->parParam, arg, ((SubPlan *) node)->args)
-			fts_add_param_source(ctx->adj, lfirst_int(id), ctx->plan, (Node *) lfirst(arg));
-	}
-	return expression_tree_walker(node, fts_subplan_params_walker, ctx);
-}
-
-/* What a plan node passes down: a nested loop to its inner side, a correlated
- * subquery's caller to the subquery. */
-static void
-fts_collect_params(Plan *plan, FtsAdjust *adj)
-{
-	FtsSubPlanContext ctx;
-	ListCell   *lc;
-
-	if (IsA(plan, NestLoop))
-		foreach(lc, ((NestLoop *) plan)->nestParams)
-		{
-			NestLoopParam *nlp = (NestLoopParam *) lfirst(lc);
-
-			fts_add_param_source(adj, nlp->paramno, plan, (Node *) nlp->paramval);
-		}
-	ctx.adj = adj;
-	ctx.plan = plan;
-	foreach(lc, fts_plan_exprs(plan))
-		(void) fts_subplan_params_walker(*(Node **) lfirst(lc), &ctx);
-}
-
-/* The source of a parameter that is set before its reader runs, or NULL. */
-static FtsParamSource *
-fts_param_source(FtsAdjust *adj, Param *param)
-{
-	ListCell   *lc;
-
-	if (param->paramkind != PARAM_EXEC)
-		return NULL;
-	if (!adj->params_known)
-	{
-		adj->params_known = true;
-		fts_walk_statement(fts_collect_params, adj);
-	}
-	foreach(lc, adj->params)
-		if (((FtsParamSource *) lfirst(lc))->paramid == param->paramid)
-			return (FtsParamSource *) lfirst(lc);
-	return NULL;
-}
-
-/* Rewrite an expression of a plan node in terms of the table it reads. */
-static Node *
-fts_base_expr_mutator(Node *node, FtsBaseContext *ctx)
-{
-	Plan	   *plan = ctx->plan;
-	Plan	   *child = NULL;	/* the node whose output `expr` belongs to */
-	Node	   *expr = NULL;
-	bool		excluded = ctx->excluded;
-	Node	   *result;
-
-	if (node == NULL || ctx->failed)
-		return NULL;
-	if (IsA(node, Param))
-	{
-		FtsParamSource *src = fts_param_source(ctx->adj, (Param *) node);
-
-		if (src == NULL)
-			return (Node *) copyObject(node);
-		child = src->plan;
-		expr = src->expr;
-	}
-	else if (IsA(node, Var))
-	{
-		Var		   *var = (Var *) node;
-		List	   *tlist = NIL;
-		TargetEntry *tle;
-
-		if (var->varno == INDEX_VAR)
-		{
-			child = plan;
-			if (IsA(plan, IndexOnlyScan))
-				tlist = ((IndexOnlyScan *) plan)->indextlist;
-		}
-		else
-		{
-			if (var->varno == OUTER_VAR)
-				child = outerPlan(plan);
-			else if (var->varno == INNER_VAR)
-				child = !IsA(plan, ModifyTable) ? innerPlan(plan) :
-					excluded ? NULL : outerPlan(plan);	/* MERGE's source */
-			else if (IsA(plan, SubqueryScan))
-				child = ((SubqueryScan *) plan)->subplan;
-			else if (IsA(plan, CteScan))
-				child = (Plan *) list_nth(ctx->adj->stmt->subplans,
-										  ((CteScan *) plan)->ctePlanId - 1);
-			else if (ctx->rti == 0 || ctx->rti == (Index) var->varno)
-			{
-				ctx->rti = var->varno;
-				ctx->scan = plan;
-				var = (Var *) copyObject(var);
-#if PG_VERSION_NUM >= 180000
-				var->varreturningtype = VAR_RETURNING_DEFAULT;
-#endif
-				return (Node *) var;
-			}
-			/* the arms of a recursive query can read different tables */
-			if (child != NULL && !IsA(child, RecursiveUnion))
-				tlist = child->targetlist;
-		}
-		tle = get_tle_by_resno(tlist, var->varattno);
-		if (tle != NULL)
-			expr = (Node *) tle->expr;
-	}
-	else
-		return expression_tree_mutator(node, fts_base_expr_mutator, ctx);
-
-	if (expr == NULL)
-	{
-		ctx->failed = true;
-		return NULL;
-	}
-	ctx->plan = child;
-	ctx->excluded = false;
-	result = fts_base_expr_mutator(expr, ctx);
-	ctx->plan = plan;
-	ctx->excluded = excluded;
-	return result;
-}
-
-/* Does the plan below a table scan read this index? */
-static bool
-fts_scan_uses_index(Plan *plan, Oid indexoid)
-{
-	List	   *children = NIL;
-	ListCell   *lc;
-
-	if (plan == NULL)
-		return false;
-	if (IsA(plan, IndexScan))
-		return ((IndexScan *) plan)->indexid == indexoid;
-	if (IsA(plan, BitmapIndexScan))
-		return ((BitmapIndexScan *) plan)->indexid == indexoid;
-	if (IsA(plan, BitmapAnd))
-		children = ((BitmapAnd *) plan)->bitmapplans;
-	else if (IsA(plan, BitmapOr))
-		children = ((BitmapOr *) plan)->bitmapplans;
-	else if (IsA(plan, BitmapHeapScan))
-		return fts_scan_uses_index(outerPlan(plan), indexoid);
-	foreach(lc, children)
-		if (fts_scan_uses_index((Plan *) lfirst(lc), indexoid))
-			return true;
-	return false;
-}
-
-/* Do a table scan's conditions admit only rows this index holds? */
-static bool
-fts_scan_within_index(Plan *scan, Index rti, Relation irel)
-{
-	List	   *predicate = RelationGetIndexPredicate(irel);
-	List	   *quals = scan->qual;
-
-	if (predicate == NIL)
-		return true;
-	if (IsA(scan, IndexScan))
-		quals = list_concat_copy(quals, ((IndexScan *) scan)->indexqualorig);
-	else if (IsA(scan, BitmapHeapScan))
-		quals = list_concat_copy(quals, ((BitmapHeapScan *) scan)->bitmapqualorig);
-	ChangeVarNodes((Node *) predicate, 1, rti, 0);
-	return predicate_implied_by(predicate, quals, false);
-}
+	Node	   *scanned;		/* the distance the scan computed */
+	Node	   *repl;			/* what replaces it */
+	Oid			distancefn;		/* a function of this library */
+} FtsReuseContext;
 
 /*
- * The fts index whose statistics score `doc`, an expression of ctx->plan, or
- * InvalidOid.  The index the plan reads wins.  Another one must hold every row
- * the scan can return.
- */
-static Oid
-fts_rank_index(FtsBaseContext *ctx, Node *doc)
-{
-	RangeTblEntry *rte;
-	Relation	rel;
-	List	   *indexes;
-	ListCell   *lc;
-	Oid			found = InvalidOid;
-
-	doc = fts_base_expr_mutator(doc, ctx);
-	if (ctx->failed || ctx->rti == 0)
-		return InvalidOid;
-	rte = rt_fetch(ctx->rti, ctx->adj->stmt->rtable);
-	if (rte->rtekind != RTE_RELATION ||
-		(rte->relkind != RELKIND_RELATION && rte->relkind != RELKIND_MATVIEW))
-		return InvalidOid;
-
-	rel = table_open(rte->relid, AccessShareLock);
-	indexes = RelationGetIndexList(rel);
-	foreach(lc, indexes)
-	{
-		Relation	irel = index_open(lfirst_oid(lc), AccessShareLock);
-		Oid			indexoid = RelationGetRelid(irel);
-		bool		used = fts_scan_uses_index(ctx->scan, indexoid);
-
-		if (irel->rd_indam->amgettuple == bm25_gettuple &&
-			irel->rd_index->indisvalid && (used || !OidIsValid(found)))
-		{
-			AttrNumber	att = irel->rd_index->indkey.values[0];
-			bool		match;
-
-			if (att != 0)
-			{
-				Node	   *col = doc;
-
-				while (IsA(col, RelabelType))	/* a domain over ftsdoc */
-					col = (Node *) ((RelabelType *) col)->arg;
-				match = IsA(col, Var) && ((Var *) col)->varattno == att;
-			}
-			else
-			{
-				Node	   *expr = (Node *) linitial(RelationGetIndexExpressions(irel));
-
-				ChangeVarNodes(expr, 1, ctx->rti, 0);
-				match = equal(expr, doc);
-			}
-			if (match && (used || fts_scan_within_index(ctx->scan, ctx->rti, irel)))
-				found = indexoid;
-		}
-		index_close(irel, NoLock);
-		if (used && found == indexoid)
-			break;
-	}
-	list_free(indexes);
-	table_close(rel, NoLock);
-	return found;
-}
-
-typedef struct FtsRankContext
-{
-	FtsAdjust  *adj;
-	Plan	   *plan;
-	bool		excluded;		/* see FtsBaseContext */
-	Node	   *scanned;		/* the distance this ordering scan already
-								 * computed and may hand over, else NULL */
-	Oid			currentfn;		/* fts_current_distance() */
-	Oid			distancefn;		/* the operator's function in `scanned` */
-} FtsRankContext;
-
-/*
- * Can calling this function run a query, and with it another ordering scan?
- * Of the built-in functions only volatile ones can (ts_rewrite(), for example).
- * Any other might, unless it is in this library (fts_snippet() beside a ranked
- * query is common).
+ * Can calling this function run a query, and with it another ordering scan?  Not
+ * an immutable built-in function, nor one of this library (fts_snippet() beside
+ * a ranked query is common).
  */
 static bool
 fts_function_runs_query(Oid funcid, void *context)
 {
-	Oid			own = ((FtsRankContext *) context)->distancefn;
+	Oid			own = ((FtsReuseContext *) context)->distancefn;
 	HeapTuple	tup[2];
 	Datum		lib[2] = {0};
 	bool		isnull[2] = {true, true};
@@ -642,7 +648,7 @@ fts_function_runs_query(Oid funcid, void *context)
 	if (funcid == own)
 		return false;
 	if (funcid < FirstNormalObjectId)
-		return func_volatile(funcid) == PROVOLATILE_VOLATILE;
+		return func_volatile(funcid) != PROVOLATILE_IMMUTABLE;
 	for (i = 0; i < 2; i++)
 	{
 		tup[i] = SearchSysCache1(PROCOID, ObjectIdGetDatum(i == 0 ? funcid : own));
@@ -657,20 +663,63 @@ fts_function_runs_query(Oid funcid, void *context)
 	return !same;
 }
 
-/* Can evaluating this, apart from `scanned` itself, run a query? */
+/* Can evaluating this, apart from `scanned` itself, run a query?  Yes for every
+ * kind of expression not known to be safe: domain checks, casts through text,
+ * and subqueries all can. */
 static bool
-fts_may_run_query(Node *node, FtsRankContext *ctx)
+fts_may_run_query(Node *node, FtsReuseContext *ctx)
 {
 	if (node == NULL || equal(node, ctx->scanned))
 		return false;
-	if (IsA(node, SubPlan) || IsA(node, AlternativeSubPlan) ||
-		check_functions_in_node(node, fts_function_runs_query, ctx))
-		return true;
-	/* an uncorrelated subquery runs when its result is first asked for */
-	if (IsA(node, Param) && ((Param *) node)->paramkind == PARAM_EXEC &&
-		fts_param_source(ctx->adj, (Param *) node) == NULL)
-		return true;
-	return expression_tree_walker(node, fts_may_run_query, ctx);
+	switch (nodeTag(node))
+	{
+		case T_List:
+		case T_TargetEntry:
+		case T_Var:
+		case T_Const:
+		case T_RelabelType:
+		case T_FuncExpr:
+		case T_OpExpr:
+		case T_DistinctExpr:
+		case T_NullIfExpr:
+		case T_ScalarArrayOpExpr:
+		case T_BoolExpr:
+		case T_NullTest:
+		case T_BooleanTest:
+		case T_CaseExpr:
+		case T_CaseWhen:
+		case T_CaseTestExpr:
+		case T_CoalesceExpr:
+		case T_ArrayExpr:
+		case T_RowExpr:
+			break;
+		case T_Param:
+			/* an uncorrelated subquery runs when its result is first asked for */
+			return ((Param *) node)->paramkind != PARAM_EXTERN;
+		default:
+			return true;
+	}
+	return check_functions_in_node(node, fts_function_runs_query, ctx) ||
+		expression_tree_walker(node, fts_may_run_query, ctx);
+}
+
+static bool
+fts_has_scanned(Node *node, FtsReuseContext *ctx)
+{
+	if (node == NULL)
+		return false;
+	return equal(node, ctx->scanned) ||
+		expression_tree_walker(node, fts_has_scanned, ctx);
+}
+
+static Node *
+fts_replace_scanned(Node *node, FtsReuseContext *ctx)
+{
+	if (node == NULL)
+		return NULL;
+	if (equal(node, ctx->scanned))
+		return (Node *) copyObject(ctx->repl);
+	return expression_tree_mutator(node, fts_replace_scanned, ctx);
 }
 
 /*
@@ -679,164 +728,100 @@ fts_may_run_query(Node *node, FtsRankContext *ctx)
  * re-scoring the document.  It is only valid until the next ordering scan step
  * in this backend, so not if something evaluated between the two could run a
  * query, and not when a row lock can re-evaluate the row without the scan.
+ *
+ * Where the distance is not bound to an index, the operator would give a neutral
+ * value that a MergeAppend above cannot merge by.  The scan's own index is bound
+ * then, if the distance cannot be reused.
  */
 static void
-fts_allow_reuse(FtsRankContext *ctx)
+fts_reuse_distance(IndexScan *scan, PlannedStmt *stmt)
 {
-	IndexScan  *scan = (IndexScan *) ctx->plan;
-	PlannedStmt *stmt = ctx->adj->stmt;
+	FtsReuseContext ctx = {0};
 	OpExpr	   *orig;
 	OpExpr	   *cond;
+	Node	   *query;
+	Node	   *bound;
 	Oid			fn;
 	bool		doc_first;
 	bool		unsafe;
+	MemoryContext old;
 
-	if (!IsA(scan, IndexScan) || list_length(scan->indexorderbyorig) != 1 ||
-		!fts_is_bm25_indexscan(scan) || stmt->commandType != CMD_SELECT ||
-		stmt->hasModifyingCTE || stmt->rowMarks != NIL)
+	if (list_length(scan->indexorderbyorig) != 1)
 		return;
 	orig = (OpExpr *) linitial(scan->indexorderbyorig);
-	if (!fts_is_distance_op((Node *) orig, &doc_first))
+	ctx.scanned = (Node *) orig;
+	if (!fts_is_distance_op((Node *) orig, &doc_first) ||
+		!fts_has_scanned((Node *) scan->scan.plan.targetlist, &ctx))
 		return;
-	ctx->distancefn = orig->opfuncid;
-	ctx->scanned = (Node *) orig;
-	unsafe = fts_may_run_query((Node *) scan->scan.plan.targetlist, ctx) ||
-		fts_may_run_query((Node *) scan->scan.plan.qual, ctx);
+	query = doc_first ? lsecond(orig->args) : linitial(orig->args);
+	ctx.distancefn = OidIsValid(orig->opfuncid) ? orig->opfuncid : get_opcode(orig->opno);
 
+	unsafe = stmt->commandType != CMD_SELECT || stmt->hasModifyingCTE ||
+		stmt->rowMarks != NIL ||
+		fts_may_run_query((Node *) scan->scan.plan.targetlist, &ctx) ||
+		fts_may_run_query((Node *) scan->scan.plan.qual, &ctx);
 	/* the condition is evaluated again too, unless it is one key with the query
 	 * ranked by (bm25_rescan) */
 	cond = scan->indexqual != NIL ? (OpExpr *) linitial(scan->indexqual) : NULL;
 	if (cond != NULL &&
-		!(list_length(scan->indexqual) == 1 && IsA(cond, OpExpr) &&
-		  equal(lsecond(cond->args), doc_first ? lsecond(orig->args) : linitial(orig->args))))
-		unsafe |= fts_may_run_query((Node *) scan->indexqualorig, ctx);
+		!(list_length(scan->indexqual) == 1 && IsA(cond, OpExpr) && IsA(query, Const) &&
+		  IsA(lsecond(cond->args), Const) &&
+		  !((Const *) query)->constisnull && !((Const *) lsecond(cond->args))->constisnull &&
+		  fts_query_same(DatumGetFtsQuery(((Const *) query)->constvalue),
+						 DatumGetFtsQuery(((Const *) lsecond(cond->args))->constvalue))))
+		unsafe |= fts_may_run_query((Node *) scan->indexqualorig, &ctx);
 
 	fn = GetSysCacheOid3(PROCNAMEARGSNSP, Anum_pg_proc_oid,
 						 CStringGetDatum("fts_current_distance"),
 						 PointerGetDatum(buildoidvector(NULL, 0)),
-						 ObjectIdGetDatum(get_func_namespace(orig->opfuncid)));
+						 ObjectIdGetDatum(get_func_namespace(ctx.distancefn)));
+	bound = fts_bind_query_expr(query, scan->indexid, ctx.distancefn);
 	if (!unsafe && fts_is_own_function(fn, "fts_current_distance"))
-		ctx->currentfn = fn;	/* absent before 1.9.0's SQL */
+		ctx.repl = (Node *) makeFuncExpr(fn, FLOAT8OID, NIL, InvalidOid, InvalidOid,
+										 COERCE_EXPLICIT_CALL);
+	else if (bound != NULL)
+	{
+		OpExpr	   *op = (OpExpr *) copyObject(orig);
+
+		if (doc_first)
+			lsecond(op->args) = bound;
+		else
+			linitial(op->args) = bound;
+		ctx.repl = (Node *) op;
+	}
 	else
-		ctx->scanned = NULL;
-}
-
-static bool
-fts_has_distance_walker(Node *node, void *context)
-{
-	bool		doc_first;
-
-	if (node == NULL)
-		return false;
-	if (fts_is_distance_op(node, &doc_first))
-		return true;
-	return expression_tree_walker(node, fts_has_distance_walker, context);
-}
-
-/* The call that replaces this expression, or NULL to leave it alone. */
-static Node *
-fts_ranked_call(Node *node, FtsRankContext *ctx)
-{
-	OpExpr	   *op = (OpExpr *) node;
-	FtsBaseContext base = {0};
-	bool		doc_first;
-	Oid			indexoid;
-
-	if (!fts_is_distance_op(node, &doc_first))
-		return NULL;
-	if (ctx->scanned != NULL && equal(node, ctx->scanned))
-		return (Node *) makeFuncExpr(ctx->currentfn, FLOAT8OID, NIL,
-									 InvalidOid, InvalidOid,
-									 COERCE_EXPLICIT_CALL);
-	base.adj = ctx->adj;
-	base.plan = ctx->plan;
-	base.excluded = ctx->excluded;
-	indexoid = fts_rank_index(&base, doc_first ? linitial(op->args) : lsecond(op->args));
-	if (!OidIsValid(indexoid))
-		return NULL;
-	return (Node *) makeFuncExpr(op->opfuncid, FLOAT8OID,
-								 lappend((List *) copyObject(op->args),
-										 makeConst(REGCLASSOID, -1, InvalidOid,
-												   sizeof(Oid),
-												   ObjectIdGetDatum(indexoid),
-												   false, true)),
-								 InvalidOid, op->inputcollid,
-								 COERCE_EXPLICIT_CALL);
-}
-
-static bool
-fts_has_ranked_walker(Node *node, FtsRankContext *ctx)
-{
-	if (node == NULL)
-		return false;
-	if (fts_ranked_call(node, ctx) != NULL)
-		return true;
-	return expression_tree_walker(node, fts_has_ranked_walker, ctx);
-}
-
-static Node *
-fts_rank_mutator(Node *node, FtsRankContext *ctx)
-{
-	Node	   *call;
-
-	if (node == NULL)
-		return NULL;
-	call = fts_ranked_call(node, ctx);
-	if (call != NULL)
-		return call;
-	return expression_tree_mutator(node, fts_rank_mutator, ctx);
+		return;
+	old = MemoryContextSwitchTo(GetMemoryChunkContext(stmt));
+	scan->scan.plan.targetlist = (List *)
+		fts_replace_scanned((Node *) scan->scan.plan.targetlist, &ctx);
+	MemoryContextSwitchTo(old);
 }
 
 static void
-fts_adjust_node(Plan *plan, FtsAdjust *adj)
+fts_adjust_node(Plan *plan, PlannedStmt *stmt)
 {
-	FtsRankContext ctx = {0};
-	MemoryContext old;
-	ListCell   *lc;
-
-	ctx.adj = adj;
-	ctx.plan = plan;
 	if (IsA(plan, Limit) && outerPlan(plan) != NULL && IsA(outerPlan(plan), IndexScan) &&
 		fts_is_bm25_indexscan((IndexScan *) outerPlan(plan)))
 	{
-		old = MemoryContextSwitchTo(adj->plancxt);
+		MemoryContext old = MemoryContextSwitchTo(GetMemoryChunkContext(stmt));
+
 		fts_hint_indexscan((IndexScan *) outerPlan(plan), (Limit *) plan);
 		MemoryContextSwitchTo(old);
 	}
-
-	foreach(lc, fts_plan_exprs(plan))
-	{
-		Node	  **field = (Node **) lfirst(lc);
-
-		if (!fts_has_distance_walker(*field, NULL))
-			continue;
-		ctx.scanned = NULL;
-		if (field == (Node **) &plan->targetlist)
-			fts_allow_reuse(&ctx);
-		ctx.excluded = IsA(plan, ModifyTable) &&
-			(field == (Node **) &((ModifyTable *) plan)->onConflictSet ||
-			 field == &((ModifyTable *) plan)->onConflictWhere);
-		/* only if something changes, so that adjusting a cached plan again
-		 * allocates nothing in the plan's memory */
-		if (!fts_has_ranked_walker(*field, &ctx))
-			continue;
-		old = MemoryContextSwitchTo(adj->plancxt);
-		*field = fts_rank_mutator(*field, &ctx);
-		MemoryContextSwitchTo(old);
-	}
+	if (IsA(plan, IndexScan) && ((IndexScan *) plan)->indexorderbyorig != NIL &&
+		fts_is_bm25_indexscan((IndexScan *) plan))
+		fts_reuse_distance((IndexScan *) plan, stmt);
 }
 
 /*
- * Adjust a finished plan in place.  Doing it twice changes nothing.  The plan
- * lists every function it calls that is not built in, so most plans need only
- * the first test.
+ * Adjust a finished plan in place.  A cached plan comes back here each time it is
+ * executed; doing it twice changes nothing and allocates nothing in the plan's
+ * memory.  The plan lists every function it calls that is not built in, so most
+ * plans need only the first test.
  */
 static void
 fts_adjust_statement(PlannedStmt *stmt)
 {
-	FtsAdjust	adj = {0};
-	MemoryContext work,
-				old;
 	ListCell   *lc;
 	bool		calls_functions = false;
 
@@ -845,14 +830,9 @@ fts_adjust_statement(PlannedStmt *stmt)
 			calls_functions = true;
 	if (!calls_functions)
 		return;
-	adj.stmt = stmt;
-	adj.plancxt = GetMemoryChunkContext(stmt);
-	work = AllocSetContextCreate(CurrentMemoryContext, "pg_fts plan adjustment",
-								 ALLOCSET_SMALL_SIZES);
-	old = MemoryContextSwitchTo(work);
-	fts_walk_statement(fts_adjust_node, &adj);
-	MemoryContextSwitchTo(old);
-	MemoryContextDelete(work);
+	fts_walk_plan(stmt->planTree, fts_adjust_node, stmt);
+	foreach(lc, stmt->subplans)
+		fts_walk_plan((Plan *) lfirst(lc), fts_adjust_node, stmt);
 }
 
 /*
@@ -1117,7 +1097,7 @@ fallback:
 /*
  * fts_current_distance() -> float8: the exact <=> distance the bm25 ordering scan
  * stored for the tuple it most recently returned in this backend.  Only ever
- * placed in a plan by fts_rank_mutator(), directly in the target list of the
+ * placed in a plan by fts_reuse_distance(), directly in the target list of the
  * bm25 IndexScan that sets it, so it is read for the same tuple it was set for.
  * Not meant to be called by users (it is not exposed with a useful meaning
  * outside that position).

@@ -108,14 +108,16 @@ typedef struct ScoredTid
 	double		score;
 }			ScoredTid;
 
-static int bm25_topk_visible(Relation index, FtsQuery q, int k,
-							 bool as_distance, ScoredTid **out);
-static int bm25_topk_candidates_range(Relation index, FtsQuery q, int wantk,
+static int bm25_topk_visible(Relation index, FtsQuery q, const FtsRankStats *rs,
+							 int k, bool as_distance, ScoredTid **out);
+static int bm25_topk_candidates_range(Relation index, FtsQuery q,
+									  const FtsRankStats *rs, int wantk,
 									  uint64 docid_lo, uint64 docid_hi,
 									  ScoredTid **out);
 
 typedef struct BM25ScanOpaqueData
 {
+	MemoryContext owner;		/* the execution's: shares its statistics (bm25_scan_stats) */
 	MemoryContext cxt;			/* what the scan allocates; emptied by a rescan */
 	FtsQuery	query;			/* the WHERE query the scan evaluates (bm25_rescan) */
 	bool		queryValid;
@@ -1931,6 +1933,7 @@ bm25_beginscan(Relation r, int nkeys, int norderbys)
 	IndexScanDesc scan = RelationGetIndexScan(r, nkeys, norderbys);
 	BM25ScanOpaque so = (BM25ScanOpaque) palloc0(sizeof(BM25ScanOpaqueData));
 
+	so->owner = CurrentMemoryContext;
 	so->cxt = AllocSetContextCreate(CurrentMemoryContext, "pg_fts scan",
 									ALLOCSET_DEFAULT_SIZES);
 	so->query = NULL;
@@ -1955,21 +1958,6 @@ bm25_beginscan(Relation r, int nkeys, int norderbys)
 		scan->xs_orderbynulls = palloc(sizeof(bool) * norderbys);
 	}
 	return scan;
-}
-
-/*
- * Same query, ignoring `flags` -- the planner-only LIMIT hint the ordering
- * scan's copy carries (pg_fts_customscan.c) and the WHERE copy does not.
- */
-static bool
-fts_query_same(FtsQuery a, FtsQuery b)
-{
-	Size		la = VARSIZE_ANY(a),
-				lb = VARSIZE_ANY(b);
-	Size		off = offsetof(FtsQueryData, nitems);
-
-	return la == lb && a->version == b->version &&
-		memcmp((const char *) a + off, (const char *) b + off, la - off) == 0;
 }
 
 void
@@ -2143,11 +2131,31 @@ bm25_set_itup(IndexScanDesc scan, BM25ScanOpaque so)
  */
 static uint32 bm25_lookup_df(Relation index, const BM25SegMeta *seg,
 							 const char *term, int termlen);
-static double *bm25_rank_idf(Relation index, const BM25MetaPageData *meta,
-							 const char **terms, const int *lens, int nterms,
-							 double N);
+static uint64 *bm25_rank_df(Relation index, const BM25MetaPageData *meta,
+							const char **terms, const int *lens, int nterms,
+							const BM25DoclenDirCache *dir);
+static bool bm25_lookup_dict(Relation index, const BM25SegMeta *seg,
+							 const char *term, int termlen,
+							 uint32 *df, uint32 *max_tf, BlockNumber *firstposting,
+							 uint32 *firstoffset, const BM25DoclenDirCache *dc);
 
 static bool fts_query_has_modifier(FtsQuery q);
+
+/*
+ * Does this index score documents by their rounded length?  A sidecar segment
+ * stores only that, so if there is one, every length is rounded: a document must
+ * not change its score when a merge moves it to another kind of segment.
+ */
+static bool
+bm25_scores_rounded(const BM25MetaPageData *meta)
+{
+	uint32		s;
+
+	for (s = 0; s < meta->nsegments; s++)
+		if (meta->segs[s].doclenstart != InvalidBlockNumber)
+			return true;
+	return false;
+}
 
 static int
 cmp_scored_dist(const void *a, const void *b)
@@ -2162,33 +2170,69 @@ cmp_scored_dist(const void *a, const void *b)
 
 /*
  * Load what scoring `q` needs from the index: average length and one idf per
- * term.  Allocates in the current context; the result points into q.  Repeats
- * if a merge replaced the segments while their dictionaries were being read.
+ * term.  For a partitioned index these are taken over all partitions, so that
+ * their distances can be compared.  Allocates in the current context; the result
+ * points into q.
  */
 static void
 bm25_rank_stats(Relation index, FtsQuery q, FtsRankStats *rs)
 {
-	BM25MetaPageData meta;
-	uint32		s;
+	List	   *leaves = list_make1_oid(RelationGetRelid(index));
+	double		ndocs = 0.0;
+	double		sumdoclen = 0.0;
+	uint64	   *df;
+	ListCell   *lc;
+	int			t;
 
 	rs->nterms = fts_query_terms(q, &rs->terms, &rs->lens);
-	for (;;)
-	{
-		CHECK_FOR_INTERRUPTS();
-		bm25_read_meta(index, &meta);
-		rs->idf = bm25_rank_idf(index, &meta, rs->terms, rs->lens, rs->nterms,
-								Max(meta.ndocs, 1.0));
-		if (bm25_read_meta_generation(index) == meta.generation)
-			break;
-		pfree(rs->idf);
-	}
-	rs->avgdl = meta.ndocs > 0 && meta.sumdoclen > 0 ? meta.sumdoclen / meta.ndocs : 1.0;	/* as fts_bm25_score */
-	/* as the scan does: bm25_topk_exact scores the length in the document */
 	rs->quantize = false;
-	if (!fts_query_has_modifier(q))
-		for (s = 0; s < meta.nsegments; s++)
-			if (meta.segs[s].doclenstart != InvalidBlockNumber)
-				rs->quantize = true;
+	df = (uint64 *) palloc0(Max(rs->nterms, 1) * sizeof(uint64));	/* alloc-ok: query terms */
+	if (index->rd_rel->relkind == RELKIND_PARTITIONED_INDEX)
+		leaves = find_all_inheritors(RelationGetRelid(index), NoLock, NULL);
+	foreach(lc, leaves)
+	{
+		Relation	leaf = index;
+		BM25MetaPageData meta;
+		uint64	   *leafdf;
+
+		if (lfirst_oid(lc) != RelationGetRelid(index))
+			leaf = try_index_open(lfirst_oid(lc), AccessShareLock);
+		if (leaf == NULL)
+			continue;			/* a partition dropped meanwhile */
+		if (leaf->rd_rel->relkind == RELKIND_INDEX)
+		{
+			/* again if a merge replaced the segments while they were read */
+			for (;;)
+			{
+				CHECK_FOR_INTERRUPTS();
+				bm25_read_meta(leaf, &meta);
+				/* a cache for every partition would cost more than it saves */
+				leafdf = bm25_rank_df(leaf, &meta, rs->terms, rs->lens, rs->nterms,
+									  leaf == index ? bm25_doclendir_cache(leaf, &meta) : NULL);
+				if (bm25_read_meta_generation(leaf) == meta.generation)
+					break;
+				pfree(leafdf);
+			}
+			ndocs += meta.ndocs;
+			sumdoclen += meta.sumdoclen;
+			for (t = 0; t < rs->nterms; t++)
+				df[t] += leafdf[t];
+			pfree(leafdf);
+			rs->quantize |= bm25_scores_rounded(&meta);
+		}
+		if (leaf != index)
+			index_close(leaf, AccessShareLock);
+	}
+	rs->idf = (double *) palloc0(Max(rs->nterms, 1) * sizeof(double));	/* alloc-ok: query terms */
+	/* a term the index does not have counts as being in one document: the
+	 * document scored can be newer than the statistics */
+	for (t = 0; t < rs->nterms; t++)
+		rs->idf[t] = bm25_index_idf(Max(ndocs, 1.0), (double) df[t]);
+	pfree(df);
+	rs->avgdl = ndocs > 0 && sumdoclen > 0 ? sumdoclen / ndocs : 1.0;	/* as fts_bm25_score */
+	/* as the scan does: bm25_topk_exact scores the length in the document */
+	if (fts_query_has_modifier(q))
+		rs->quantize = false;
 }
 
 /* The same by OID; false if the index is gone, dropped under an open cursor. */
@@ -2219,7 +2263,7 @@ bm25_rank_doc(const FtsRankStats *rs, FtsDoc doc)
 	{
 		FtsTermEntry *e = fts_doc_lookup(doc, rs->terms[t], rs->lens[t]);
 
-		if (e != NULL && rs->idf[t] > 0.0)
+		if (e != NULL)
 		{
 			double		tf = (double) e->tf;
 
@@ -2231,11 +2275,11 @@ bm25_rank_doc(const FtsRankStats *rs, FtsDoc doc)
 }
 
 static int
-bm25_order_split(Relation index, FtsQuery where, FtsQuery order, ScoredTid **out)
+bm25_order_split(Relation index, FtsQuery where, const FtsRankStats *rs,
+				 ScoredTid **out)
 {
 	TidSet		matches;
 	bool		recheck;
-	FtsRankStats rs = {0};
 	Relation	heap;
 	IndexInfo  *indexInfo;
 	EState	   *estate;
@@ -2251,9 +2295,6 @@ bm25_order_split(Relation index, FtsQuery where, FtsQuery order, ScoredTid **out
 	bm25_collect_matches(index, where, &matches, &recheck);
 	if (matches.n == 0)
 		return 0;
-
-	if (order != NULL)
-		bm25_rank_stats(index, order, &rs);
 
 	res = (ScoredTid *) FTS_ALLOC_MAYBE_HUGE((Size) matches.n * sizeof(ScoredTid));
 	heap = table_open(index->rd_index->indrelid, AccessShareLock);
@@ -2300,7 +2341,7 @@ bm25_order_split(Relation index, FtsQuery where, FtsQuery order, ScoredTid **out
 					/* not `tid`: the fetch moved it to the visible HOT member, and
 					 * the executor can only follow a chain from its root */
 					res[n].tid = matches.tids[i];
-					res[n].score = 1.0 / (1.0 + bm25_rank_doc(&rs, doc));
+					res[n].score = rs == NULL ? 1.0 : 1.0 / (1.0 + bm25_rank_doc(rs, doc));
 					n++;
 				}
 			}
@@ -2315,10 +2356,27 @@ bm25_order_split(Relation index, FtsQuery where, FtsQuery order, ScoredTid **out
 	FreeExecutorState(estate);
 	table_close(heap, AccessShareLock);
 	pfree(matches.tids);
-	if (order != NULL && n > 1)
+	if (rs != NULL && n > 1)
 		qsort(res, n, sizeof(ScoredTid), cmp_scored_dist);
 	*out = res;
 	return n;
+}
+
+/*
+ * The statistics an ordering scan ranks with: those of the index the planner
+ * attached to the query, which for a partition is the partitioned table's, else
+ * its own.  Asked for again for each batch, which finds them loaded.
+ */
+static const FtsRankStats *
+bm25_scan_stats(Relation index, BM25ScanOpaque so, FtsQuery q)
+{
+	const FtsRankStats *rs = NULL;
+
+	if (OidIsValid(fts_query_statistics(q)))
+		rs = fts_shared_rank_stats(so->owner, q);
+	if (rs == NULL)
+		rs = fts_shared_rank_stats(so->owner, fts_query_bind(q, RelationGetRelid(index)));
+	return rs;
 }
 
 /*
@@ -2354,7 +2412,8 @@ bm25_next_batch(Relation index, BM25ScanOpaque so)
 		pfree(so->ordered);
 	so->ordered = NULL;
 
-	n = bm25_topk_visible(index, so->query, so->curk, true, &so->ordered);
+	n = bm25_topk_visible(index, so->query, bm25_scan_stats(index, so, so->query),
+						  so->curk, true, &so->ordered);
 	so->orderMore = (n == so->curk);
 	if (so->emitted.n > 0)
 	{
@@ -2425,7 +2484,8 @@ bm25_gettuple_internal(IndexScanDesc scan, ScanDirection dir)
 		 * with NULL distances); exhaustive, see bm25_rescan */
 		pgstat_count_index_scan(scan->indexRelation);
 		so->nordered = bm25_order_split(scan->indexRelation, so->query,
-										so->orderNull ? NULL : so->orderQuery,
+										so->orderNull ? NULL :
+										bm25_scan_stats(scan->indexRelation, so, so->orderQuery),
 										&so->ordered);
 		so->curk = so->nordered;
 		so->maxhits = (double) so->nordered;
@@ -3379,50 +3439,20 @@ bm25_collect_segment(Relation index, BM25SegMeta *sg, uint32 s, BM25CollectCtx *
  * the per-segment evaluation inlined.  Behaviour is unchanged.
  */
 /*
- * Exact BM25 of one pending document for the ranked scan: the index's own
- * formula (cursor idf, k1 = 1.2, b = 0.75) over the ranked terms, with the
- * length a v4 sidecar would store when any segment quantizes it, so a pending
- * document scores what it will score once flushed.
+ * What a walk of the pending list gathers: matching documents scored exactly as
+ * they will be once flushed (bm25_rank_doc), or how many documents hold each term.
  */
 typedef struct PendingRank
 {
-	int			nterms;
-	const char **terms;
-	const int  *lens;
-	const double *idf;			/* 0 for a term absent from every segment */
-	double		avgdl;
-	bool		quantize;
+	const FtsRankStats *rs;		/* rank mode: what to score with */
 	ScoredTid  *hits;			/* matching pending docs, scored */
 	int			nhits;
 	int			caphits;
 	uint64	   *pdf;			/* count mode: pending docs holding each term */
+	int			nterms;
+	const char **terms;
+	const int  *lens;
 } PendingRank;
-
-static double
-pending_rank_score(const PendingRank *pr, FtsDoc doc)
-{
-	const double k1 = 1.2,
-				b = 0.75;
-	double		dl = (double) doc->doclen;
-	double		score = 0.0;
-	int			t;
-
-	if (pr->quantize)
-		dl = (double) fts_byte_to_doclen(fts_doclen_to_byte(doc->doclen));
-	for (t = 0; t < pr->nterms; t++)
-	{
-		FtsTermEntry *e = fts_doc_lookup(doc, pr->terms[t], pr->lens[t]);
-
-		if (e != NULL && pr->idf[t] > 0.0)
-		{
-			double		tf = (double) e->tf;
-
-			score += pr->idf[t] * (k1 + 1.0) * tf /
-				(tf + k1 * (1.0 - b) + k1 * b / pr->avgdl * dl);
-		}
-	}
-	return score;
-}
 
 static void bm25_collect_pending_ex(Relation index, const BM25MetaPageData *meta,
 									FtsQuery query, TidSet *out, PendingRank *pr);
@@ -3529,7 +3559,7 @@ bm25_collect_pending_ex(Relation index, const BM25MetaPageData *meta,
 							: palloc((Size) pr->caphits * sizeof(ScoredTid));
 					}
 					pr->hits[pr->nhits].tid = pi->tid;
-					pr->hits[pr->nhits].score = pending_rank_score(pr, pdoc);
+					pr->hits[pr->nhits].score = bm25_rank_doc(pr->rs, pdoc);
 					pr->nhits++;
 				}
 			}
@@ -3573,27 +3603,34 @@ bm25_pending_df(Relation index, const BM25MetaPageData *meta,
 	return pr.pdf;
 }
 
-/* per-term ranking idf: segment df plus pending df (bm25_pending_df) */
-static double *
-bm25_rank_idf(Relation index, const BM25MetaPageData *meta,
-			  const char **terms, const int *lens, int nterms, double N)
+/* each term's document count: segments plus pending documents */
+static uint64 *
+bm25_rank_df(Relation index, const BM25MetaPageData *meta,
+			 const char **terms, const int *lens, int nterms,
+			 const BM25DoclenDirCache *dir)
 {
-	uint64	   *pdf = bm25_pending_df(index, meta, terms, lens, nterms);
-	double	   *idf = (double *) palloc0(Max(nterms, 1) * sizeof(double));	/* alloc-ok: nterms = query term count */
+	uint64	   *df = bm25_pending_df(index, meta, terms, lens, nterms);
 	int			t;
 
+	if (df == NULL)
+		df = (uint64 *) palloc0(Max(nterms, 1) * sizeof(uint64));	/* alloc-ok: nterms = query term count */
 	for (t = 0; t < nterms; t++)
 	{
-		uint64		gdf = pdf ? pdf[t] : 0;
 		uint32		s;
 
 		for (s = 0; s < meta->nsegments; s++)
-			gdf += bm25_lookup_df(index, &meta->segs[s], terms[t], lens[t]);
-		idf[t] = gdf > 0 ? bm25_index_idf(N, (double) gdf) : 0.0;
+		{
+			uint32		segdf,
+						max_tf,
+						firstoff;
+			BlockNumber firstblk;
+
+			if (bm25_lookup_dict(index, &meta->segs[s], terms[t], lens[t],
+								 &segdf, &max_tf, &firstblk, &firstoff, dir))
+				df[t] += segdf;
+		}
 	}
-	if (pdf)
-		pfree(pdf);
-	return idf;
+	return df;
 }
 
 /*
@@ -4535,6 +4572,7 @@ typedef struct WandCursor
 	bool		blk_no_dl;		/* v3 cursor, but the current block has no doclen
 								 * column (merged by 1.5.0-1.5.2): |D| is the
 								 * block's min length (wand_inline_dl) */
+	bool		rounded;		/* score every length rounded (bm25_scores_rounded) */
 	bool		has_doclen_col;	/* v3 segment: doclen inline in the block (read at
 								 * dloff).  v4 segment: false -- doclen comes from
 								 * the doclen sidecar cursor. */
@@ -4807,6 +4845,23 @@ wand_prime(WandCursor *c)
 		wand_skip_own_tombstoned(c);
 }
 
+/*
+ * The length a block's score bound assumes, from its header.  The header was
+ * computed from the lengths the segment stores.  Where those are exact but
+ * scored rounded, rounding the header's length is not enough: it can lie above
+ * max_tf * |D| / tf for the rounded |D| of a posting.  Rounding takes less than a
+ * ninth off a length, so take that much off the header's.
+ */
+static inline double
+wand_bound_doclen(const WandCursor *c, uint32 min_doclen)
+{
+	if (!c->rounded)
+		return (double) min_doclen;
+	if (c->has_doclen_col)
+		return (double) ((uint64) min_doclen * 8 / 9);
+	return (double) fts_byte_to_doclen(fts_doclen_to_byte(min_doclen));
+}
+
 /* The block-max contribution upper bound for the current 128-block.
  * Uses the block's max_tf AND min |D|: impact is increasing in tf and
  * decreasing in |D|, so impact(max_tf, min_dl) is a sound (and much tighter
@@ -4818,8 +4873,7 @@ wand_prime(WandCursor *c)
  * header stores the EXACT min |D| from build time; using it directly would make
  * the bound too small (a quantized-down doc could out-score the bound and be
  * wrongly skipped -- WAND unsoundness that misses true top-k docs on multi-term
- * AND).  So for a sidecar (v4) cursor we bound with the quantized-floor of the
- * block min |D|, matching the smallest effective |D| scoring can produce.
+ * AND).  wand_bound_doclen() gives a length no larger than any scoring can use.
  *
  * The expression is wand_contrib_cur's, operation for operation, at (max tf,
  * min |D|): the order a double expression is evaluated in changes its last
@@ -4832,10 +4886,7 @@ static inline double
 wand_block_max_contrib(WandCursor *c)
 {
 	double		mtf = (double) c->blk_max_tf;
-	uint32		mindl_raw = c->blk_min_dl;
-	double		mindl = (double) (c->has_doclen_col
-									 ? mindl_raw			/* v3: exact inline doclen */
-									 : fts_byte_to_doclen(fts_doclen_to_byte(mindl_raw)));
+	double		mindl = wand_bound_doclen(c, c->blk_min_dl);
 
 	return c->idf_k1p1 * mtf / (mtf + c->k1_1mb + c->k1b_inv_avgdl * mindl);
 }
@@ -4900,7 +4951,9 @@ wand_next(WandCursor *c)
 static inline uint64
 wand_inline_dl(const WandCursor *c, int i)
 {
-	return c->blk_no_dl ? c->blk_min_dl : bm25_for_get(c->blkbuf + c->dloff, i);
+	uint32		dl = c->blk_no_dl ? c->blk_min_dl : bm25_for_get(c->blkbuf + c->dloff, i);
+
+	return c->rounded ? fts_byte_to_doclen(fts_doclen_to_byte(dl)) : dl;
 }
 
 /* Exact BM25 contribution of the current posting.  tf and |D| are extracted
@@ -6124,9 +6177,7 @@ bestfirst_collect(WandCursor *c, BestFirstBlock **out)
 				pfree(v);
 				return -1;		/* torn or recycled page: let the caller fall back */
 			}
-			mindl = (double) (c->has_doclen_col
-							  ? bh->min_doclen
-							  : fts_byte_to_doclen(fts_doclen_to_byte(bh->min_doclen)));
+			mindl = wand_bound_doclen(c, bh->min_doclen);
 			v[n].blk = blk;
 			v[n].off = (uint32) (p - (char *) page);
 			v[n].nbefore = (uint32) nread;
@@ -6971,11 +7022,11 @@ fts_query_has_modifier(FtsQuery q)
  * ranking change.
  */
 static int
-bm25_topk_exact(Relation index, FtsQuery q, int k, uint64 docid_lo, uint64 docid_hi, ScoredTid **out)
+bm25_topk_exact(Relation index, FtsQuery q, const FtsRankStats *rs, int k,
+				uint64 docid_lo, uint64 docid_hi, ScoredTid **out)
 {
 	TidSet		matches;
 	bool		recheck;
-	FtsRankStats rs;
 	TopK		best;
 	Relation	heap;
 	IndexInfo  *indexInfo;
@@ -6989,7 +7040,6 @@ bm25_topk_exact(Relation index, FtsQuery q, int k, uint64 docid_lo, uint64 docid
 	int			i;
 
 	topk_init(&best, k);
-	bm25_rank_stats(index, q, &rs);
 	bm25_collect_matches(index, q, &matches, &recheck);
 	heap = table_open(index->rd_index->indrelid, AccessShareLock);
 	indexInfo = BuildIndexInfo(index);
@@ -7035,7 +7085,7 @@ bm25_topk_exact(Relation index, FtsQuery q, int k, uint64 docid_lo, uint64 docid
 				ResetExprContext(econtext);
 				continue;
 			}
-			score = bm25_rank_doc(&rs, doc);
+			score = bm25_rank_doc(rs, doc);
 			MemoryContextSwitchTo(oldctx);
 			ResetExprContext(econtext);
 		}
@@ -7125,14 +7175,13 @@ bm25_lazy_phrase_ok(Relation index, FtsQuery q, PhraseGate *g)
  * (documented), and PR #12 ranked every query with a pending document through
  * a heap pass over the whole match set (155 ms vs 1.2 ms for a common term on
  * 200k rows).  The pending list is small and stored verbatim, so score its
- * matches exactly (pending_rank_score: the cursors' formula and idf) and keep
+ * matches exactly (bm25_rank_doc: the cursors' formula and idf) and keep
  * the best wantk of both lists.  `cand` is sorted best-first (cmp_scored_desc);
- * `idf` is the cursors' (bm25_rank_idf: pending documents counted in df).
+ * `rs` is what the cursors score with (pending documents are counted in it).
  */
 static int
 bm25_topk_add_pending(Relation index, FtsQuery q, const BM25MetaPageData *meta,
-					  const char **terms, const int *lens, int nterms,
-					  const double *idf, double avgdl, int wantk,
+					  const FtsRankStats *rs, int wantk,
 					  ScoredTid *cand, int ncand, ScoredTid **out)
 {
 	PendingRank pr;
@@ -7141,17 +7190,9 @@ bm25_topk_add_pending(Relation index, FtsQuery q, const BM25MetaPageData *meta,
 #ifdef USE_ASSERT_CHECKING
 	int			i;
 #endif
-	uint32		s;
 
 	memset(&pr, 0, sizeof(pr));
-	pr.nterms = nterms;
-	pr.terms = terms;
-	pr.lens = lens;
-	pr.idf = idf;
-	pr.avgdl = avgdl;
-	for (s = 0; s < meta->nsegments; s++)
-		if (meta->segs[s].doclenstart != InvalidBlockNumber)
-			pr.quantize = true;
+	pr.rs = rs;
 	bm25_collect_pending_ex(index, meta, q, NULL, &pr);
 	if (pr.nhits == 0)
 	{
@@ -7254,15 +7295,15 @@ bm25_collect_exact(Relation index, FtsQuery q)
 }
 
 static int
-bm25_topk_candidates_range(Relation index, FtsQuery q, int wantk,
-						   uint64 docid_lo, uint64 docid_hi, ScoredTid **out)
+bm25_topk_candidates_range(Relation index, FtsQuery q, const FtsRankStats *rs,
+						   int wantk, uint64 docid_lo, uint64 docid_hi,
+						   ScoredTid **out)
 {
 	BM25MetaPageData meta;
-	double		N,
-				avgdl;
-	const char **terms;
-	int		   *lens;
-	int			nterms;
+	double		avgdl = rs->avgdl;
+	const char **terms = rs->terms;
+	int		   *lens = rs->lens;
+	int			nterms = rs->nterms;
 	WandCursor *cursors;
 	ScoredTid  *cand;
 	BM25DoclenDirCache *doclendir;	/* relcache-cached page directory over the v4
@@ -7280,8 +7321,6 @@ bm25_topk_candidates_range(Relation index, FtsQuery q, int wantk,
 	BoolGate   *gatep = NULL;
 	PhraseGate	phrase;
 	PhraseGate *pgate = NULL;
-	uint64	   *pdf;			/* pending df per term (NULL: none pending) */
-	double	   *tidf;			/* per-term idf the cursors score with */
 	int			ncand;
 	int			t,
 				nactive = 0;
@@ -7292,9 +7331,7 @@ bm25_topk_candidates_range(Relation index, FtsQuery q, int wantk,
 
 	bm25_read_meta(index, &meta);
 	if (fts_query_has_modifier(q))
-		return bm25_topk_exact(index, q, wantk, docid_lo, docid_hi, out);
-	N = meta.ndocs < 1.0 ? 1.0 : meta.ndocs;
-	avgdl = meta.ndocs > 0 && meta.sumdoclen > 0 ? meta.sumdoclen / meta.ndocs : 1.0;	/* as fts_bm25_score */
+		return bm25_topk_exact(index, q, rs, wantk, docid_lo, docid_hi, out);
 	/* relcache page directory over the v4 doclen sidecars (built once per backend,
 	 * keyed by meta.generation); NULL if no v4 sidecar segment exists */
 	doclendir = bm25_doclendir_cache(index, &meta);
@@ -7387,20 +7424,11 @@ bm25_topk_candidates_range(Relation index, FtsQuery q, int wantk,
 				pfree(matches.tids);
 			*out = NULL;
 			if (meta.npending > 0)
-			{
-				nterms = fts_query_terms(q, &terms, &lens);
-				return bm25_topk_add_pending(index, q, &meta, terms, lens, nterms,
-											 bm25_rank_idf(index, &meta, terms, lens,
-														   nterms, N),
-											 avgdl, wantk, NULL, 0, out);
-			}
+				return bm25_topk_add_pending(index, q, &meta, rs, wantk, NULL, 0, out);
 			return 0;
 		}
 	}
 
-	nterms = fts_query_terms(q, &terms, &lens);
-	pdf = bm25_pending_df(index, &meta, terms, lens, nterms);
-	tidf = (double *) palloc0(Max(nterms, 1) * sizeof(double));	/* alloc-ok: nterms = query term count */
 	/* up to one cursor per (term, segment) */
 	cursors = (WandCursor *) palloc(Max(nterms * Max((int) meta.nsegments, 1), 1) *	/* alloc-ok: query terms x <=128 segments */
 									sizeof(WandCursor));
@@ -7416,27 +7444,9 @@ bm25_topk_candidates_range(Relation index, FtsQuery q, int wantk,
 
 	for (t = 0; t < nterms; t++)
 	{
-		uint64		gdf = 0;	/* summed across segments; uint64 (feeds IDF as double) */
 		uint32		s;
-		double		idf;
+		double		idf = rs->idf[t];
 		double		b = 0.75;
-
-		/* global df across all segments -> IDF (segments share the corpus) */
-		for (s = 0; s < meta.nsegments; s++)
-		{
-			uint32		df,
-						max_tf;
-			BlockNumber firstblk;
-			uint32		firstoff;
-
-			if (bm25_lookup_dict(index, &meta.segs[s], terms[t], lens[t],
-								 &df, &max_tf, &firstblk, &firstoff, doclendir))
-				gdf += df;
-		}
-		if (gdf == 0 && (pdf == NULL || pdf[t] == 0))
-			continue;			/* term absent in every segment */
-		idf = bm25_index_idf(N, (double) (gdf + (pdf ? pdf[t] : 0)));
-		tidf[t] = idf;
 
 		/* one cursor per segment that contains the term */
 		for (s = 0; s < meta.nsegments; s++)
@@ -7479,6 +7489,8 @@ bm25_topk_candidates_range(Relation index, FtsQuery q, int wantk,
 			cursors[nactive].segidx = s;
 			cursors[nactive].has_doclen_col =
 				(meta.segs[s].doclenstart == InvalidBlockNumber);
+			/* a merge can have added the first sidecar since rs was loaded */
+			cursors[nactive].rounded = rs->quantize || !cursors[nactive].has_doclen_col;
 			bm25_doclen_cursor_init(&cursors[nactive].doclenc, index,
 									&meta.segs[s], doclendir,
 									doclenres ? &doclenres[s] : NULL);
@@ -7520,8 +7532,7 @@ bm25_topk_candidates_range(Relation index, FtsQuery q, int wantk,
 				bm25_tombstones_free(&tombs);
 				*out = NULL;
 				if (meta.npending > 0)
-					return bm25_topk_add_pending(index, q, &meta, terms, lens,
-												 nterms, tidf, avgdl, wantk,
+					return bm25_topk_add_pending(index, q, &meta, rs, wantk,
 												 NULL, 0, out);
 				return 0;
 			}
@@ -7541,8 +7552,7 @@ bm25_topk_candidates_range(Relation index, FtsQuery q, int wantk,
 		ncand = fts_search_wand(cursors, nactive, wantk, filterp, gatep, &cand);
 	bm25_tombstones_free(&tombs);
 	if (meta.npending > 0)
-		ncand = bm25_topk_add_pending(index, q, &meta, terms, lens, nterms, tidf,
-									  avgdl, wantk, cand, ncand, &cand);
+		ncand = bm25_topk_add_pending(index, q, &meta, rs, wantk, cand, ncand, &cand);
 	if ((ncand < wantk || cand[ncand - 1].score <= 0.0) &&
 		fts_query_matches_without_terms(q))
 	{
@@ -7581,7 +7591,7 @@ bm25_topk_candidates_range(Relation index, FtsQuery q, int wantk,
 			lazy_phrase_suppressed = true;
 			PG_TRY();
 			{
-				ncand = bm25_topk_candidates_range(index, q, wantk, docid_lo,
+				ncand = bm25_topk_candidates_range(index, q, rs, wantk, docid_lo,
 												   docid_hi, &cand);
 			}
 			PG_FINALLY();
@@ -7611,8 +7621,8 @@ bm25_topk_candidates_range(Relation index, FtsQuery q, int wantk,
  * returns fewer candidates than asked for, which means it has no more.
  */
 static int
-bm25_topk_visible(Relation index, FtsQuery q, int k, bool as_distance,
-				  ScoredTid **out)
+bm25_topk_visible(Relation index, FtsQuery q, const FtsRankStats *rs, int k,
+				  bool as_distance, ScoredTid **out)
 {
 	ScoredTid  *cand;
 	ScoredTid  *results = NULL;
@@ -7667,7 +7677,7 @@ bm25_topk_visible(Relation index, FtsQuery q, int k, bool as_distance,
 		for (;;)
 		{
 			gen0 = bm25_read_meta_generation(index);
-			ncand = bm25_topk_candidates_range(index, q, wantk, 0, UINT64_MAX, &cand);
+			ncand = bm25_topk_candidates_range(index, q, rs, wantk, 0, UINT64_MAX, &cand);
 			if (bm25_read_meta_generation(index) == gen0 || gen_retries++ >= 10)
 				break;
 			if (cand)
@@ -8115,6 +8125,7 @@ fts_search(PG_FUNCTION_ARGS)
 		int			k = PG_GETARG_INT32(2);
 		MemoryContext oldctx;
 		Relation	index;
+		FtsRankStats rs;
 		int			nvis;
 		TupleDesc	tupdesc;
 
@@ -8129,7 +8140,8 @@ fts_search(PG_FUNCTION_ARGS)
 		/* This native top-k bypasses the executor's index-scan machinery; count
 		 * the scan and the returned index entries ourselves. */
 		pgstat_count_index_scan(index);
-		nvis = bm25_topk_visible(index, q, k, false, &results);
+		bm25_rank_stats(index, q, &rs);
+		nvis = bm25_topk_visible(index, q, &rs, k, false, &results);
 		pgstat_count_index_tuples(index, nvis);
 		index_close(index, AccessShareLock);
 

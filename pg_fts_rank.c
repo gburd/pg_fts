@@ -460,53 +460,156 @@ fts_bm25f(PG_FUNCTION_ARGS)
 }
 
 /*
- * Score for the `<=>` operator.  On its own the operator knows nothing about the
- * corpus, so it scores neutrally: every term as rare as any other, the document
- * of average length.  The planner adds a third argument, the fts index covering
- * the document expression, wherever there is one (pg_fts_customscan.c); the
- * score is then the BM25 the index's ordering scan computes.  The statistics are
- * loaded once per query and kept for the life of the calling expression.
+ * A copy of q that names the index whose statistics `<=>` scores with.  Only the
+ * planner makes one, as an operand of `<=>`; it is never stored, sent or parsed.
  */
-typedef struct FtsDistanceCache
+FtsQuery
+fts_query_bind(FtsQuery q, Oid indexoid)
 {
-	MemoryContext cxt;
-	FtsQuery	query;			/* what stats below were loaded for */
+	Size		len = VARSIZE(q);
+	FtsQuery	r = (FtsQuery) palloc(len + sizeof(Oid));
+
+	memcpy(r, q, len);
+	memcpy((char *) r + len, &indexoid, sizeof(Oid));
+	SET_VARSIZE(r, len + sizeof(Oid));
+	r->version |= FTS_QUERY_BOUND;
+	return r;
+}
+
+/* That index, or InvalidOid if the query names none. */
+Oid
+fts_query_statistics(FtsQuery q)
+{
+	Oid			indexoid = InvalidOid;
+
+	if (q->version & FTS_QUERY_BOUND)
+		memcpy(&indexoid, (char *) q + VARSIZE(q) - sizeof(Oid), sizeof(Oid));
+	return indexoid;
+}
+
+/* Same query, whatever the planner attached to either: an index, a LIMIT hint. */
+bool
+fts_query_same(FtsQuery a, FtsQuery b)
+{
+	Size		la = VARSIZE(a) - ((a->version & FTS_QUERY_BOUND) ? sizeof(Oid) : 0);
+	Size		lb = VARSIZE(b) - ((b->version & FTS_QUERY_BOUND) ? sizeof(Oid) : 0);
+	Size		off = offsetof(FtsQueryData, nitems);
+
+	return la == lb && ((a->version ^ b->version) & ~FTS_QUERY_BOUND) == 0 &&
+		memcmp((char *) a + off, (char *) b + off, la - off) == 0;
+}
+
+/* fts_query_bind() for a query that is not a constant.  Its second argument is
+ * "internal" so that only the planner can call it (fts_bind_query_expr). */
+PG_FUNCTION_INFO_V1(fts_query_with_statistics);
+Datum
+fts_query_with_statistics(PG_FUNCTION_ARGS)
+{
+	PG_RETURN_FTSQUERY(fts_query_bind(PG_GETARG_FTSQUERY(0), PG_GETARG_OID(1)));
+}
+
+/*
+ * Statistics loaded for `<=>`, shared by everything that computes a distance in one
+ * execution of a statement.  A statement that writes changes the statistics while
+ * it runs, and its distances must still agree.  Most recently used first.
+ */
+typedef struct FtsSharedStats
+{
+	struct FtsSharedStats *next;
+	MemoryContext owner;		/* lives as long as the execution */
+	MemoryContext cxt;			/* holds this and the statistics */
+	FtsQuery	query;			/* what they were loaded for, index included */
 	bool		known;			/* false: the index is gone */
 	FtsRankStats stats;
-} FtsDistanceCache;
+	MemoryContextCallback gone;
+} FtsSharedStats;
 
+/* The query can be a column, with another value in each row. */
+#define FTS_SHARED_STATS_MAX	32
+
+static FtsSharedStats *shared_stats = NULL;
+
+static void
+fts_shared_stats_unlink(void *arg)
+{
+	FtsSharedStats **p;
+
+	for (p = &shared_stats; *p != NULL; p = &(*p)->next)
+		if (*p == (FtsSharedStats *) arg)
+		{
+			*p = (*p)->next;
+			return;
+		}
+}
+
+/*
+ * The statistics for q from the index attached to it, or NULL if that index was
+ * dropped (under an open cursor).  `owner` is the memory context of the execution.
+ */
+const FtsRankStats *
+fts_shared_rank_stats(MemoryContext owner, FtsQuery q)
+{
+	FtsSharedStats *c;
+	FtsSharedStats *last = NULL;
+	MemoryContext cxt,
+				old;
+	int			n = 0;
+
+	for (c = shared_stats; c != NULL; c = c->next)
+	{
+		if (c->owner != owner)
+			continue;
+		if (VARSIZE(c->query) == VARSIZE(q) && memcmp(c->query, q, VARSIZE(q)) == 0)
+		{
+			if (c != shared_stats)
+			{
+				fts_shared_stats_unlink(c);
+				c->next = shared_stats;
+				shared_stats = c;
+			}
+			return c->known ? &c->stats : NULL;
+		}
+		last = c;
+		n++;
+	}
+	if (n >= FTS_SHARED_STATS_MAX)
+		MemoryContextDelete(last->cxt);
+
+	cxt = AllocSetContextCreate(owner, "pg_fts distance statistics",
+								ALLOCSET_SMALL_SIZES);
+	old = MemoryContextSwitchTo(cxt);
+	c = (FtsSharedStats *) palloc0(sizeof(FtsSharedStats));
+	c->owner = owner;
+	c->cxt = cxt;
+	c->query = (FtsQuery) palloc(VARSIZE(q));
+	memcpy(c->query, q, VARSIZE(q));
+	c->known = bm25_rank_stats_oid(fts_query_statistics(q), c->query, &c->stats);
+	MemoryContextSwitchTo(old);
+	c->gone.func = fts_shared_stats_unlink;
+	c->gone.arg = c;
+	MemoryContextRegisterResetCallback(cxt, &c->gone);
+	c->next = shared_stats;
+	shared_stats = c;
+	return c->known ? &c->stats : NULL;
+}
+
+/*
+ * Score for the `<=>` operator.  On its own the operator knows nothing about the
+ * corpus, so it scores neutrally: every term as rare as any other, the document
+ * of average length.  Where an fts index covers the document expression, the
+ * planner attaches it to the query (fts_distance_support), and the score is then
+ * the BM25 that the index's ordering scan computes.
+ */
 static double
 fts_distance_score(FunctionCallInfo fcinfo, FtsDoc doc, FtsQuery q)
 {
-	FtsDistanceCache *c = (FtsDistanceCache *) fcinfo->flinfo->fn_extra;
-
-	if (PG_NARGS() >= 3 && c == NULL)
+	if (OidIsValid(fts_query_statistics(q)))
 	{
-		c = (FtsDistanceCache *) MemoryContextAllocZero(fcinfo->flinfo->fn_mcxt,
-														sizeof(FtsDistanceCache));
-		c->cxt = AllocSetContextCreate(fcinfo->flinfo->fn_mcxt,
-									   "pg_fts distance statistics",
-									   ALLOCSET_SMALL_SIZES);
-		fcinfo->flinfo->fn_extra = c;
-	}
-	if (c != NULL &&
-		(c->query == NULL || VARSIZE(c->query) != VARSIZE(q) ||
-		 memcmp(c->query, q, VARSIZE(q)) != 0))
-	{
-		MemoryContext old;
-		FtsQuery	copy;
+		const FtsRankStats *rs = fts_shared_rank_stats(fcinfo->flinfo->fn_mcxt, q);
 
-		c->query = NULL;		/* stays unset if loading fails */
-		MemoryContextReset(c->cxt);
-		old = MemoryContextSwitchTo(c->cxt);
-		copy = (FtsQuery) palloc(VARSIZE(q));
-		memcpy(copy, q, VARSIZE(q));
-		c->known = bm25_rank_stats_oid(PG_GETARG_OID(2), copy, &c->stats);
-		c->query = copy;
-		MemoryContextSwitchTo(old);
+		if (rs != NULL)
+			return bm25_rank_doc(rs, doc);
 	}
-	if (c != NULL && c->known)
-		return bm25_rank_doc(&c->stats, doc);
 	return fts_bm25_score(doc, q, 1.0, (double) doc->doclen, NULL, 0,
 						  BM25_DEFAULT_K1, BM25_DEFAULT_B, BM25_LUCENE);
 }

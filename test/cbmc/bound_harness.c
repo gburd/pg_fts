@@ -87,12 +87,35 @@ typedef struct WandCursor
 	double		idf_k1p1;
 	uint32		blk_max_tf;
 	uint32		blk_min_dl;
-	bool		has_doclen_col;
+	bool		has_doclen_col;	/* the segment stores exact lengths */
+	bool		rounded;		/* lengths are scored rounded */
 	/* wand_contrib_cur reads tf and dl through the block columns; the
 	 * harness supplies them directly */
 	uint32		cur_tf;
 	uint32		cur_dl;
 } WandCursor;
+
+#ifndef TEETH_INLINE_ROUNDED
+/* VERBATIM pg_fts_am_scan.c wand_bound_doclen */
+static inline double
+wand_bound_doclen(const WandCursor *c, uint32 min_doclen)
+{
+	if (!c->rounded)
+		return (double) min_doclen;
+	if (c->has_doclen_col)
+		return (double) ((uint64) min_doclen * 8 / 9);
+	return (double) fts_byte_to_doclen(fts_doclen_to_byte(min_doclen));
+}
+/* END VERBATIM */
+#else
+/* mutant: round the header's length for an inline segment too */
+static inline double
+wand_bound_doclen(const WandCursor *c, uint32 min_doclen)
+{
+	return c->rounded ? (double) fts_byte_to_doclen(fts_doclen_to_byte(min_doclen)) :
+		(double) min_doclen;
+}
+#endif
 
 #ifndef TEETH_BMW_ORDER
 /* VERBATIM pg_fts_am_scan.c wand_block_max_contrib */
@@ -100,10 +123,7 @@ static inline double
 wand_block_max_contrib(WandCursor *c)
 {
 	double		mtf = (double) c->blk_max_tf;
-	uint32		mindl_raw = c->blk_min_dl;
-	double		mindl = (double) (c->has_doclen_col
-									 ? mindl_raw			/* v3: exact inline doclen */
-									 : fts_byte_to_doclen(fts_doclen_to_byte(mindl_raw)));
+	double		mindl = wand_bound_doclen(c, c->blk_min_dl);
 
 	return c->idf_k1p1 * mtf / (mtf + c->k1_1mb + c->k1b_inv_avgdl * mindl);
 }
@@ -115,10 +135,7 @@ wand_block_max_contrib(WandCursor *c)
 {
 	double		k1 = 1.2;
 	double		mtf = (double) c->blk_max_tf;
-	uint32		mindl_raw = c->blk_min_dl;
-	double		mindl = (double) (c->has_doclen_col
-									 ? mindl_raw
-									 : fts_byte_to_doclen(fts_doclen_to_byte(mindl_raw)));
+	double		mindl = wand_bound_doclen(c, c->blk_min_dl);
 
 	return c->idf * mtf * (k1 + 1.0) / (mtf + c->k1_1mb + c->k1b_inv_avgdl * mindl);
 }
@@ -139,9 +156,7 @@ static inline double
 bf_bound(const WandCursor *c)
 {
 	double		mtf = (double) c->blk_max_tf;
-	double		mindl = (double) (c->has_doclen_col
-								  ? c->blk_min_dl
-								  : fts_byte_to_doclen(fts_doclen_to_byte(c->blk_min_dl)));
+	double		mindl = wand_bound_doclen(c, c->blk_min_dl);
 
 	return c->idf_k1p1 * mtf /
 		(mtf + c->k1_1mb + c->k1b_inv_avgdl * mindl);
@@ -177,6 +192,11 @@ harness_bound(void)
 	__CPROVER_assume(idf > 0.0 && idf <= 40.0);
 
 	c.has_doclen_col = nondet_bool();
+	c.rounded = nondet_bool();
+	__CPROVER_assume(c.has_doclen_col || c.rounded);	/* a sidecar holds rounded lengths only */
+#ifdef TEETH_INLINE_ROUNDED
+	__CPROVER_assume(c.has_doclen_col && c.rounded);
+#endif
 	c.idf = idf;
 	c.k1b_inv_avgdl = k1 * b / avgdl;
 	c.k1_1mb = k1 * (1.0 - b);
@@ -188,7 +208,7 @@ harness_bound(void)
 	/* the posting that sets the block's min dl/tf ratio */
 	__CPROVER_assume(rtf >= 1 && rtf <= mtf && rdl >= rtf && rdl <= DL_MAX);
 
-	/* the length the SCORER uses (bm25_write_postings: sdl) */
+	/* the length the WRITER bounds with (bm25_write_postings: sdl) */
 	sdl = c.has_doclen_col ? dl : fts_byte_to_doclen(fts_doclen_to_byte(dl));
 	rsdl = c.has_doclen_col ? rdl : fts_byte_to_doclen(fts_doclen_to_byte(rdl));
 	ratio = (double) rsdl / (double) rtf;
@@ -201,12 +221,15 @@ harness_bound(void)
 	c.blk_min_dl = x >= 4294967295.0 ? 4294967295u : (uint32) x;
 #ifdef TEETH_EXACT_MINDL
 	/* 1.9.x: the bound used the exact minimum length of a v4 block */
-	c.has_doclen_col = true;
+	c.rounded = false;
 	c.blk_min_dl = rdl;
 	__CPROVER_assume(rsdl != rdl);	/* a length the quantiser lowers */
 	__CPROVER_assume(tf == mtf && dl == rdl && tf == rtf);
 #endif
 
+	/* and the one the SCORER uses (wand_inline_dl, or the sidecar) */
+	if (c.rounded)
+		sdl = fts_byte_to_doclen(fts_doclen_to_byte(dl));
 	score = contrib(&c, (double) tf, (double) sdl);
 	__CPROVER_assert(score <= bf_bound(&c), "B1: score <= best-first block bound");
 	__CPROVER_assert(score <= wand_block_max_contrib(&c), "B2: score <= BMW block bound");
@@ -255,6 +278,7 @@ harness_bound_self(void)
 	__CPROVER_assume(idf > 0.0 && idf <= 40.0);
 	__CPROVER_assume(mtf >= 1 && mtf <= 1000000 && mindl <= 100000000);
 	c.has_doclen_col = true;	/* the length is used as stored */
+	c.rounded = false;
 	c.idf = idf;
 	c.k1b_inv_avgdl = k1 * b / avgdl;
 	c.k1_1mb = k1 * (1.0 - b);

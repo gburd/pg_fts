@@ -137,6 +137,11 @@ if want bound_harness.c; then
 	else
 		echo "BAD   bound_exhaustive TEETH not caught"; FAIL=1
 	fi
+	if cc -O2 -std=gnu99 -w -DTEETH_INLINE_ROUNDED bound_exhaustive.c -lm -o "$bx/br" && ! "$bx/br" 200 >/dev/null; then
+		echo "ok    bound_exhaustive TEETH (inline length rounded)  FAIL as expected"
+	else
+		echo "BAD   bound_exhaustive TEETH (inline length rounded) not caught"; FAIL=1
+	fi
 fi
 
 # 4. query-shape shortcuts never drop a match: every well-formed pure-boolean

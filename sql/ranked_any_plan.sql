@@ -208,6 +208,75 @@ DECLARE dc CURSOR FOR SELECT (d <=> 'alpha'::ftsquery) BETWEEN 0 AND 1 AS surviv
 DROP INDEX dom_fts;
 FETCH 1 FROM dc;
 ROLLBACK;
+
+-- MERGE keeps the rows its join condition matches
+CREATE TEMP TABLE kept AS SELECT count(*) AS n FROM ev WHERE (d <=> 'alpha | beta'::ftsquery) < 0.3;
+BEGIN;
+MERGE INTO ev USING (SELECT id FROM ev) o ON ev.id = o.id AND (ev.d <=> 'alpha | beta'::ftsquery) < 0.3
+  WHEN MATCHED THEN UPDATE SET score = 1 WHEN NOT MATCHED BY SOURCE THEN DELETE;
+SELECT count(*) = (SELECT n FROM kept) AND count(*) > 0 AS merge_keeps_matches FROM ev;
+ROLLBACK;
+-- a one-time filter, a check option, and a limit
+SELECT count(*) AS differ FROM ev WHERE ((d <=> 'alpha | beta'::ftsquery) < 0.3) IS DISTINCT FROM
+  coalesce((SELECT true WHERE (ev.d <=> 'alpha | beta'::ftsquery) < 0.3), false);
+CREATE VIEW near_v AS SELECT id, d, score FROM ev WHERE (d <=> 'alpha | beta'::ftsquery) < 0.3 WITH CHECK OPTION;
+BEGIN;
+UPDATE near_v SET score = 2;
+SELECT count(*) > 0 AS check_option_passes FROM ev WHERE score = 2;
+ROLLBACK;
+DROP VIEW near_v;
+-- a full page: the updated row gets a new index entry, which changes the statistics
+-- while the statement runs
+CREATE TABLE fullp AS SELECT id, d, 0::float8 AS score FROM ev WHERE id <= 300;
+CREATE INDEX ON fullp USING fts (d);
+VACUUM ANALYZE fullp;
+WITH u AS (UPDATE fullp SET score = d <=> 'alpha | beta'::ftsquery RETURNING score, d <=> 'alpha | beta'::ftsquery AS v)
+SELECT count(*) AS rows, count(*) FILTER (WHERE score IS DISTINCT FROM v) AS set_returning_differ FROM u;
+DROP TABLE fullp;
+
+-- partitions: one set of statistics for all, in every plan, and the values run-time
+-- pruning looks up
+CREATE TABLE pt (id int, tenant int, d ftsdoc) PARTITION BY RANGE (id);
+CREATE TABLE pt1 PARTITION OF pt FOR VALUES FROM (0) TO (10001);
+CREATE TABLE pt2 PARTITION OF pt FOR VALUES FROM (10001) TO (100000);
+INSERT INTO pt SELECT id, tenant, to_ftsdoc('simple', body) FROM ap;
+CREATE INDEX ON pt USING fts (d);
+VACUUM ANALYZE pt;
+SELECT best(array_agg(id)) AS partitions_scan FROM (SELECT id FROM pt WHERE d @@@ 'alpha | beta'::ftsquery
+  ORDER BY d <=> 'alpha | beta'::ftsquery LIMIT 10) s;
+SELECT count(*) AS rows, count(*) FILTER (WHERE abs(p.v - ref.dist) > 1e-12) AS partitions_differ FROM
+  (SELECT pt.id, d <=> 'alpha | beta'::ftsquery AS v FROM pt JOIN ap USING (id) WHERE d @@@ 'alpha | beta'::ftsquery) p JOIN ref USING (id);
+CREATE TABLE band (n int, label int) PARTITION BY RANGE (n);
+CREATE TABLE band1 PARTITION OF band FOR VALUES FROM (0) TO (150);
+CREATE TABLE band2 PARTITION OF band FOR VALUES FROM (150) TO (2000);
+INSERT INTO band SELECT g, g FROM generate_series(0, 1000) g;
+SELECT count(*) AS pruning_differs FROM ev WHERE id IN (SELECT id FROM pick) AND
+  (SELECT label FROM band WHERE n = round((ev.d <=> 'alpha | beta'::ftsquery) * 1000)::int)
+  IS DISTINCT FROM round((d <=> 'alpha | beta'::ftsquery) * 1000)::int;
+DROP TABLE pt, band;
+
+-- a domain whose check runs a ranked query does not disturb the outer order
+CREATE DOMAIN ranked_id AS int CHECK (other_rank(VALUE));
+SELECT best(array_agg(id::int)) AS domain_check FROM (SELECT id::ranked_id AS id FROM ap
+  WHERE to_ftsdoc('simple', body) @@@ to_ftsquery('simple', 'alpha | beta')
+  ORDER BY to_ftsdoc('simple', body) <=> to_ftsquery('simple', 'alpha | beta') LIMIT 10) s;
+DROP DOMAIN ranked_id;
+
+-- segments that store exact lengths beside one that stores them rounded
+CREATE TABLE mixed AS SELECT id, to_ftsdoc('simple', body) AS d FROM ap WHERE id <= 2000;
+CREATE INDEX mixed_fts ON mixed USING fts (d) WITH (doclen_sidecar = off);
+ALTER INDEX mixed_fts SET (doclen_sidecar = on);
+INSERT INTO mixed SELECT id, to_ftsdoc('simple', body) FROM ap WHERE id BETWEEN 2001 AND 4000;
+VACUUM mixed;
+SET enable_seqscan = off; SET enable_bitmapscan = off; SET enable_sort = off;
+CREATE TEMP TABLE mo AS SELECT id, d <=> 'alpha | beta'::ftsquery AS v FROM mixed
+  WHERE d @@@ 'alpha | beta'::ftsquery ORDER BY d <=> 'alpha | beta'::ftsquery;
+RESET enable_seqscan; RESET enable_bitmapscan; RESET enable_sort;
+SET enable_indexscan = off;
+SELECT count(*) AS rows, count(*) FILTER (WHERE mo.v IS DISTINCT FROM (mixed.d <=> 'alpha | beta'::ftsquery)) AS mixed_differ
+  FROM mixed JOIN mo USING (id);
+RESET enable_indexscan;
+DROP TABLE mixed, mo;
 DROP FUNCTION same(text, text);
 DROP TABLE ev, dom;
 DROP DOMAIN dom_doc;
