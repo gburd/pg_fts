@@ -35,16 +35,11 @@ INSERT INTO vp SELECT * FROM vp_rows WHERE id <= 100000;
 CREATE INDEX vp_fts ON vp USING fts (to_ftsdoc('english', body));
 CREATE INDEX vp_b ON vp (b);
 CREATE INDEX vp_ab ON vp (a, b);
--- a second segment, whatever number of workers the build got: fts_merge has
--- nothing to do on an index that is one segment
 INSERT INTO vp SELECT * FROM vp_rows WHERE id > 100000;
 VACUUM (PARALLEL 0) vp;
-SELECT fts_index_nsegments('vp_fts') > 1 AS several_segments;
- several_segments 
-------------------
- t
-(1 row)
-
+-- a pending document, so that fts_merge below has work to do even if the build and
+-- the VACUUM left a single segment
+INSERT INTO vp VALUES (0, 'pending', 0, '');
 -- free the tail of the fts file: delete the high docid range and merge, so the
 -- merged segment is rewritten and the trailing pages become a free tail that
 -- cleanup will try to truncate

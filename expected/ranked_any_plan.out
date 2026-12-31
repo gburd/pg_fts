@@ -463,6 +463,93 @@ SELECT count(*) AS rows, count(*) FILTER (WHERE mo.v IS DISTINCT FROM (mixed.d <
 
 RESET enable_indexscan;
 DROP TABLE mixed, mo;
+-- what the planner moves or turns into another form keeps its value: an EXISTS that
+-- it hashes, a filter that it pushes into the arms of a UNION ALL, and an outer join
+-- that a filter reduces to an inner one, over a partial index
+CREATE TABLE other AS SELECT id, d FROM ev WHERE id <= 2000 AND (d @@@ 'alpha | beta'::ftsquery OR id % 20 = 0);
+CREATE INDEX ON other USING fts (d);
+VACUUM ANALYZE other;
+SELECT (SELECT count(*) FILTER (WHERE e) FROM (SELECT EXISTS (SELECT 1 FROM other
+          WHERE other.id = ev.id AND (other.d <=> 'alpha | beta'::ftsquery) < 0.2) AS e FROM ev OFFSET 0) s)
+     = (SELECT count(*) FROM other WHERE (d <=> 'alpha | beta'::ftsquery) < 0.2) AS hashed_exists;
+ hashed_exists 
+---------------
+ t
+(1 row)
+
+SELECT count(*) AS rows, count(*) FILTER (WHERE x >= 0.8) AS filter_disagrees FROM
+  (SELECT id, d <=> 'alpha | beta'::ftsquery AS x FROM
+    (SELECT a.id, a.d FROM ev a JOIN pick USING (id) UNION ALL SELECT a.id, a.d FROM other a JOIN pick USING (id)) u
+    WHERE (d <=> 'alpha | beta'::ftsquery) < 0.8) s;
+ rows | filter_disagrees 
+------+------------------
+   42 |                0
+(1 row)
+
+CREATE TABLE part AS SELECT id, id % 10 = 0 AS deleted, d FROM ev;
+CREATE INDEX ON part USING fts (d) WHERE NOT deleted;
+VACUUM ANALYZE part;
+SELECT (SELECT count(*) FROM ev LEFT JOIN part USING (id) WHERE NOT part.deleted AND (part.d <=> 'alpha | beta'::ftsquery) < 0.3)
+     = (SELECT count(*) FROM ev JOIN part USING (id) WHERE NOT part.deleted AND (part.d <=> 'alpha | beta'::ftsquery) < 0.3) AS reduced_join;
+ reduced_join 
+--------------
+ t
+(1 row)
+
+DROP TABLE other, part;
+-- the row proposed for insertion
+WITH u AS (INSERT INTO ev SELECT id, d, 0 FROM ev WHERE id IN (SELECT id FROM pick)
+  ON CONFLICT (id) DO UPDATE SET score = excluded.d <=> 'alpha | beta'::ftsquery RETURNING id, score)
+SELECT bool_and(abs(u.score - pick.dist) < 0.001) AS excluded_row FROM u JOIN pick USING (id);
+ excluded_row 
+--------------
+ t
+(1 row)
+
+-- an index, a constraint or a conflict target that contains the distance is left alone
+CREATE TABLE stored AS SELECT id, d FROM ap JOIN dom USING (id) WHERE id <= 4000;
+CREATE INDEX ON stored USING fts (d);
+SELECT count(*) AS n INTO TEMP near_n FROM (SELECT d <=> 'alpha'::ftsquery AS x FROM stored OFFSET 0) s WHERE x < 0.3;
+CREATE INDEX stored_dist ON stored ((d <=> 'alpha'::ftsquery));
+VACUUM ANALYZE stored;
+SELECT count(*) = (SELECT n FROM near_n) AND count(*) > 0 AS distance_index FROM stored WHERE (d <=> 'alpha'::ftsquery) < 0.3;
+ distance_index 
+----------------
+ t
+(1 row)
+
+DROP INDEX stored_dist;
+ALTER TABLE stored ADD CHECK ((d <=> 'alpha'::ftsquery) > 0.5);
+SET constraint_exclusion = on;
+SELECT count(*) = (SELECT n FROM near_n) AS distance_check FROM stored WHERE (d <=> 'alpha'::ftsquery) < 0.3;
+ distance_check 
+----------------
+ t
+(1 row)
+
+RESET constraint_exclusion;
+CREATE UNIQUE INDEX ON stored (id, (d <=> 'alpha'::ftsquery));
+INSERT INTO stored SELECT * FROM stored WHERE id = 17 ON CONFLICT (id, (d <=> 'alpha'::ftsquery)) DO NOTHING;
+DROP TABLE stored, near_n;
+-- children of an inheritance parent are merged by the distances their scans return,
+-- also when the query is written first
+CREATE TABLE kin (id int, d ftsdoc);
+CREATE TABLE kin1 () INHERITS (kin);
+CREATE TABLE kin2 () INHERITS (kin);
+INSERT INTO kin1 SELECT id, d FROM ev WHERE id <= 2000;
+INSERT INTO kin2 SELECT id, d FROM ev WHERE id > 2000;
+CREATE INDEX ON kin USING fts (d); CREATE INDEX ON kin1 USING fts (d); CREATE INDEX ON kin2 USING fts (d);
+VACUUM ANALYZE kin1; VACUUM ANALYZE kin2;
+SET enable_seqscan = off; SET enable_bitmapscan = off; SET enable_sort = off;
+SELECT (SELECT array_agg(id) FROM (SELECT id FROM kin WHERE d @@@ 'alpha | beta'::ftsquery ORDER BY d <=> 'alpha | beta'::ftsquery LIMIT 8) a)
+     = (SELECT array_agg(id) FROM (SELECT id FROM kin WHERE d @@@ 'alpha | beta'::ftsquery ORDER BY 'alpha | beta'::ftsquery <=> d LIMIT 8) b) AS commuted_merge;
+ commuted_merge 
+----------------
+ t
+(1 row)
+
+RESET enable_seqscan; RESET enable_bitmapscan; RESET enable_sort;
+DROP TABLE kin CASCADE;
 DROP FUNCTION same(text, text);
 DROP TABLE ev, dom;
 DROP DOMAIN dom_doc;
@@ -501,6 +588,16 @@ DROP ROLE regress_fts_reader;
 \c -
 SET max_parallel_workers_per_gather = 0;
 SET enable_indexscan = off;
+SELECT id FROM ap
+ WHERE to_ftsdoc('simple', body) @@@ to_ftsquery('simple', 'alpha | beta') AND tenant = 33
+ ORDER BY to_ftsdoc('simple', body) <=> to_ftsquery('simple', 'alpha | beta'), id LIMIT 3;
+  id  
+------
+   83
+ 1283
+ 2483
+(3 rows)
+
 EXPLAIN (COSTS OFF) SELECT id FROM ap
  WHERE to_ftsdoc('simple', body) @@@ to_ftsquery('simple', 'alpha | beta') AND tenant = 33
  ORDER BY to_ftsdoc('simple', body) <=> to_ftsquery('simple', 'alpha | beta') LIMIT 3;

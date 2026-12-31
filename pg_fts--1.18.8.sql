@@ -336,8 +336,9 @@ LANGUAGE C STRICT PARALLEL SAFE;
 -- distance is descending relevance.  When used against a bm25 index it drives
 -- an index ordering scan (block-max WAND top-k) with no sort node.
 --
--- Internal: while a statement is planned this attaches the fts index that covers
--- the document to the query, so that every plan scores with its statistics.
+-- Internal: attaches the fts index that covers the document to the query, so that
+-- every plan scores with its statistics.  The planner hook does this; the support
+-- function covers a session's first query, whose planning loads the library.
 CREATE FUNCTION fts_distance_support(internal)
 RETURNS internal
 AS 'MODULE_PATHNAME', 'fts_distance_support'
@@ -349,6 +350,7 @@ CREATE FUNCTION fts_query_with_statistics(ftsquery, internal)
 RETURNS ftsquery
 AS 'MODULE_PATHNAME', 'fts_query_with_statistics'
 LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
+GRANT EXECUTE ON FUNCTION fts_query_with_statistics(ftsquery, internal) TO PUBLIC;
 
 CREATE FUNCTION fts_distance(ftsdoc, ftsquery)
 RETURNS float8

@@ -39,7 +39,7 @@ an earlier release computed wrongly.  README "Upgrading" lists which.
   made the query fail with `tuple offset out of range: 0`, and VACUUM never removed
   its index entry.  Existing indexes are read correctly without a REINDEX.
 - `ORDER BY d <=> q` ranked without corpus statistics in plans that sort: a filter with
-  its own index, a second sort key, `DESC`, a join, or the first query of a session.
+  its own index, a second sort key, `DESC`, or a join.
   Every plan now uses the statistics of the index that covers the document.
 - An index with segments of both length formats (`doclen_sidecar` switched on later, or
   built before 1.5.0) could change a document's score when a merge moved it.
@@ -129,6 +129,13 @@ another 400,000-row table.
 
 - A distance over a UNION ALL or an inheritance parent has no statistics when the plan
   sorts, and treats every word as equally rare.
+- The same holds for a session's first query if it has a subquery, a CTE or a set
+  operation and calls `to_ftsquery()`, because that call loads the library too late.  Put
+  `pg_fts` in `session_preload_libraries` or `shared_preload_libraries` to avoid it.
+- Ranking a partitioned table reads the statistics of every partition's index, even for a
+  query that needs one partition, and waits for a REINDEX of any of them.
+- A table with several partial fts indexes and no full one ranks without statistics when
+  the plan sorts.
 - A negation does not match documents without any words through the index (ROADMAP I32).
 - A prefix is matched as written: `covid-1*` does not find `covid-19`.
 

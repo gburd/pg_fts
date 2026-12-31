@@ -422,7 +422,9 @@ Query execution
     together.  If no fts index covers the expression, inside a function that only
     receives the document, or over a UNION ALL or an inheritance parent, it is a
     neutral score that treats every term as equally rare.  The value changes as the
-    table does, so do not index it or compare stored copies.
+    table does, so do not index it or compare stored copies.  A session's first query is
+    neutral too if it has a subquery or a CTE and calls to_ftsquery(), unless pg_fts is in
+    session_preload_libraries or shared_preload_libraries.
   * ORDER BY d <=> q LIMIT k plans as an index scan (no Sort) driven by
     document-at-a-time block-max WAND (short queries) or MaxScore (>= 4 terms),
     with lazy per-column posting decode so pruned blocks never decode tf/doclen.

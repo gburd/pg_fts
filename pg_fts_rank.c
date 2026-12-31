@@ -559,7 +559,8 @@ fts_shared_rank_stats(MemoryContext owner, FtsQuery q)
 	{
 		if (c->owner != owner)
 			continue;
-		if (VARSIZE(c->query) == VARSIZE(q) && memcmp(c->query, q, VARSIZE(q)) == 0)
+		if (fts_query_statistics(c->query) == fts_query_statistics(q) &&
+			fts_query_same(c->query, q))
 		{
 			if (c != shared_stats)
 			{
