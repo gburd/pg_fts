@@ -91,7 +91,7 @@ EXECUTE p10; EXECUTE p10; EXECUTE p10; EXECUTE p10; EXECUTE p10; EXECUTE p10; EX
 DEALLOCATE p;
 DEALLOCATE p10;
 
--- shapes the hook must leave correct (each runs a guard branch in fts_hint_walk)
+-- shapes the hook must leave correct (each runs a guard branch in fts_adjust_plan)
 -- 1. LIMIT with a non-constant OFFSET / LIMIT: no hint, still exact
 SELECT lh_check(10, 5, 'tie') AS const_off_ok;
 PREPARE lp(bigint, bigint) AS SELECT array_agg(id) FROM (SELECT id FROM lh WHERE d @@@ to_ftsquery('simple','tie')

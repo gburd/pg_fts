@@ -16,10 +16,8 @@
 -- the plan node and the resulting order against the forced-index-scan truth.
 SET client_min_messages = warning;
 CREATE EXTENSION IF NOT EXISTS pg_fts;
--- The planner-stage rewrite (and the older score-reuse / LIMIT-hint passes) live
--- in pg_fts's planner_hook, which installs when the library loads.  LOAD forces
--- that now so the first ranked query in this backend already sees the hook; a
--- normal session installs it on its first fts query, like those other passes.
+-- LOAD puts pg_fts's planner hooks in place before the first query is planned, so
+-- that the plans below do not depend on which statement loads the library.
 LOAD 'pg_fts';
 CREATE TABLE rpo (id int PRIMARY KEY, body text);
 -- 4000 docs of filler words.  'alpha' appears in ~250 rows, 'beta' in ~50; the

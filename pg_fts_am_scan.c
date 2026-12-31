@@ -146,7 +146,7 @@ typedef struct BM25ScanOpaqueData
 typedef BM25ScanOpaqueData *BM25ScanOpaque;
 
 /* last <=> distance returned by an ordering scan in this backend (see
- * fts_reuse_distance in pg_fts_customscan.c) */
+ * fts_allow_reuse in pg_fts_customscan.c) */
 double		fts_current_distance_value = 0.0;
 bool		fts_current_distance_isnull = false;
 
