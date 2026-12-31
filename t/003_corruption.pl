@@ -270,7 +270,9 @@ is($common_after, 4000, 'REINDEX from heap restores correct answers after corrup
 # because the count comes back as if nothing had been deleted.
 # ---------------------------------------------------------------------------
 $node->safe_psql('postgres', q{
-	DELETE FROM docs WHERE id % 2 = 0;
+	-- 2000 of 4201 rows: with half of them dead, VACUUM would rewrite the segment
+	-- and leave no tombstones to corrupt
+	DELETE FROM docs WHERE id % 2 = 0 AND id <= 4000;
 	VACUUM docs;                 -- bulkdelete records 2000 tombstones into a livedocs blob
 });
 my $live_before = $node->safe_psql('postgres',
