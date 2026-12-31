@@ -158,11 +158,7 @@
        document, or over a <literal>UNION ALL</literal> or an inheritance
        parent, the operator has no statistics and returns a neutral score that
        treats every term as equally rare.  The value changes as the table does,
-       so do not build an index on it or compare stored copies.  A session's
-       first query is neutral too if it has a subquery or a CTE and calls
-       <function>to_ftsquery</function>, unless <literal>pg_fts</literal> is in
-       <varname>session_preload_libraries</varname> or
-       <varname>shared_preload_libraries</varname>.  The statistics are those of the whole table, also under row-level security, so distances
+       so do not build an index on it or compare stored copies.  The statistics are those of the whole table, also under row-level security, so distances
        can hint at how common a word is in rows a policy hides.
       </entry>
      </row>

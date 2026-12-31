@@ -38,7 +38,6 @@
 #include "nodes/plannodes.h"
 #include "nodes/supportnodes.h"
 #include "optimizer/clauses.h"
-#include "optimizer/cost.h"
 #include "optimizer/optimizer.h"
 #include "optimizer/pathnode.h"
 #include "optimizer/paths.h"
@@ -433,16 +432,6 @@ fts_statistics_index(List *levels, Node *doc)
 				npartial++;
 			}
 		}
-		/* fts_distance_support would change this index's expression as well */
-		else if (fts_planning == 0 &&
-				 (fts_has_distance_walker((Node *) RelationGetIndexExpressions(irel), NULL) ||
-				  fts_has_distance_walker((Node *) RelationGetIndexPredicate(irel), NULL)))
-		{
-			index_close(irel, NoLock);
-			full = InvalidOid;
-			npartial = 0;
-			break;
-		}
 		index_close(irel, NoLock);
 	}
 	list_free(indexes);
@@ -522,12 +511,35 @@ fts_bind_walker(Node *node, List *levels)
 	return expression_tree_walker(node, fts_bind_walker, levels);
 }
 
+/* The planner run that fts_distance_support() has bound, for comparison only. */
+static PlannerGlobal *fts_late_run = NULL;
+
+/*
+ * Bind a statement whose planning is under way.  No `<=>` in it has been
+ * simplified yet, but parts of it have been copied to be planned, so walk the
+ * query of each level as well as the whole.  Returns those queries, innermost
+ * first.
+ */
+static List *
+fts_bind_late(PlannerInfo *root)
+{
+	List	   *levels;
+
+	if (root == NULL)
+		return NIL;
+	levels = fts_bind_late(root->parent_root);
+	(void) fts_bind_walker((Node *) root->parse, levels);
+	levels = lcons(root->parse, levels);
+	(void) fts_bind_walker((Node *) root->append_rel_list, levels);
+	return levels;
+}
+
 /*
  * The planner support function of fts_distance() and its commutator.  It serves
  * one case: the library was loaded while the session's first fts query was being
- * planned, too late for fts_planner() to see that query.  Expressions are bound
- * here one by one as they are simplified, so only in a query of one level, where
- * nothing can move to a place that would be decided differently.
+ * planned, too late for fts_planner() to see that query.  The first `<=>` to be
+ * simplified then binds the whole statement.  That one is already a copy, so
+ * return it bound.
  */
 PG_FUNCTION_INFO_V1(fts_distance_support);
 Datum
@@ -535,8 +547,8 @@ fts_distance_support(PG_FUNCTION_ARGS)
 {
 	SupportRequestSimplify *req = (SupportRequestSimplify *) PG_GETARG_POINTER(0);
 	FuncExpr   *call;
-	Query	   *parse;
-	ListCell   *lc;
+	OnConflictExpr *oc;
+	List	   *levels;
 	bool		doc_first;
 	Node	   *doc;
 	Node	   *query;
@@ -547,25 +559,22 @@ fts_distance_support(PG_FUNCTION_ARGS)
 	OpExpr	   *op;
 
 	if (!IsA(req, SupportRequestSimplify) || fts_planning > 0 ||
-		req->root == NULL || req->root->parent_root != NULL)
+		req->root == NULL || req->root->glob == fts_late_run)
 		PG_RETURN_POINTER(NULL);
-	parse = req->root->parse;
-	if (parse->commandType != CMD_SELECT || parse->setOperations != NULL ||
-		parse->cteList != NIL || parse->hasSubLinks ||
-		constraint_exclusion == CONSTRAINT_EXCLUSION_ON)	/* simplifies CHECKs too */
+	fts_late_run = req->root->glob;
+	levels = fts_bind_late(req->root);
+
+	/* this may be the arbiter, which has to go on matching an index definition */
+	oc = req->root->parse->onConflict;
+	if (oc != NULL && (fts_has_distance_walker((Node *) oc->arbiterElems, NULL) ||
+					   fts_has_distance_walker(oc->arbiterWhere, NULL)))
 		PG_RETURN_POINTER(NULL);
-	foreach(lc, parse->rtable)
-		if (((RangeTblEntry *) lfirst(lc))->subquery != NULL)
-			PG_RETURN_POINTER(NULL);
 
 	call = req->fcall;
 	doc_first = fts_is_own_function(call->funcid, "fts_distance");
 	doc = doc_first ? linitial(call->args) : lsecond(call->args);
 	query = doc_first ? lsecond(call->args) : linitial(call->args);
-	if (IsA(query, Const) && !((Const *) query)->constisnull &&
-		OidIsValid(fts_query_statistics(DatumGetFtsQuery(((Const *) query)->constvalue))))
-		PG_RETURN_POINTER(NULL);	/* simplified before */
-	indexoid = fts_statistics_index(list_make1(parse), doc);
+	indexoid = fts_statistics_index(levels, doc);
 	if (!OidIsValid(indexoid))
 		PG_RETURN_POINTER(NULL);
 	query = fts_bind_query_expr(query, indexoid, call->funcid);

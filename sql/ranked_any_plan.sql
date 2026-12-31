@@ -366,6 +366,34 @@ SELECT id FROM ap
 EXPLAIN (COSTS OFF) SELECT id FROM ap
  WHERE to_ftsdoc('simple', body) @@@ to_ftsquery('simple', 'alpha | beta') AND tenant = 33
  ORDER BY to_ftsdoc('simple', body) <=> to_ftsquery('simple', 'alpha | beta') LIMIT 3;
+-- the first statement gives the distances that the same one gives later, whatever it
+-- is made of: each runs first in its own session
+CREATE TABLE firsts (what text, n int, dists numeric[]);
+\c -
+INSERT INTO firsts SELECT 'subquery', 1, array_agg(round(x::numeric, 12) ORDER BY id) FROM (SELECT id, to_ftsdoc('simple', body) <=> to_ftsquery('simple', 'alpha | beta') AS x
+  FROM (SELECT id, body FROM ap WHERE id < 100 ORDER BY id LIMIT 90) s) t;
+INSERT INTO firsts SELECT 'subquery', 2, array_agg(round(x::numeric, 12) ORDER BY id) FROM (SELECT id, to_ftsdoc('simple', body) <=> to_ftsquery('simple', 'alpha | beta') AS x
+  FROM (SELECT id, body FROM ap WHERE id < 100 ORDER BY id LIMIT 90) s) t;
+\c -
+INSERT INTO firsts SELECT 'inner level', 1, array_agg(x ORDER BY id) FROM (SELECT id, round((to_ftsdoc('simple', body) <=> to_ftsquery('simple', 'alpha | beta'))::numeric, 12) AS x
+  FROM ap WHERE id < 100 ORDER BY id LIMIT 90) s;
+INSERT INTO firsts SELECT 'inner level', 2, array_agg(x ORDER BY id) FROM (SELECT id, round((to_ftsdoc('simple', body) <=> to_ftsquery('simple', 'alpha | beta'))::numeric, 12) AS x
+  FROM ap WHERE id < 100 ORDER BY id LIMIT 90) s;
+\c -
+WITH c AS MATERIALIZED (SELECT id, to_ftsdoc('simple', body) AS d FROM ap WHERE id < 100)
+INSERT INTO firsts SELECT 'cte, sublink', 1, array_agg(round((d <=> to_ftsquery('simple', 'alpha | beta'))::numeric, 12) ORDER BY id) ||
+  (SELECT min(round((x.d <=> to_ftsquery('simple', 'alpha | beta'))::numeric, 12)) FROM c x WHERE x.id = 83) FROM c;
+WITH c AS MATERIALIZED (SELECT id, to_ftsdoc('simple', body) AS d FROM ap WHERE id < 100)
+INSERT INTO firsts SELECT 'cte, sublink', 2, array_agg(round((d <=> to_ftsquery('simple', 'alpha | beta'))::numeric, 12) ORDER BY id) ||
+  (SELECT min(round((x.d <=> to_ftsquery('simple', 'alpha | beta'))::numeric, 12)) FROM c x WHERE x.id = 83) FROM c;
+\c -
+INSERT INTO firsts SELECT 'union all', 1, array_agg(round(x::numeric, 12) ORDER BY id) FROM (SELECT id, to_ftsdoc('simple', body) <=> to_ftsquery('simple', 'alpha | beta') AS x FROM ap WHERE id < 50
+  UNION ALL SELECT id, to_ftsdoc('simple', body) <=> to_ftsquery('simple', 'alpha | beta') FROM ap WHERE id BETWEEN 50 AND 99) s;
+INSERT INTO firsts SELECT 'union all', 2, array_agg(round(x::numeric, 12) ORDER BY id) FROM (SELECT id, to_ftsdoc('simple', body) <=> to_ftsquery('simple', 'alpha | beta') AS x FROM ap WHERE id < 50
+  UNION ALL SELECT id, to_ftsdoc('simple', body) <=> to_ftsquery('simple', 'alpha | beta') FROM ap WHERE id BETWEEN 50 AND 99) s;
+SELECT a.what, a.dists = b.dists AS first_is_like_second, a.dists[83] < 0.4 AS with_statistics
+  FROM firsts a JOIN firsts b USING (what) WHERE a.n = 1 AND b.n = 2 ORDER BY what;
+DROP TABLE firsts;
 SET search_path = '';
 EXPLAIN (COSTS OFF) SELECT count(*) FROM public.ap
  WHERE public.to_ftsdoc('simple', body) OPERATOR(public.@@@) public.to_ftsquery('simple', 'alpha');

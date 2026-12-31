@@ -183,7 +183,9 @@ for my $round (1 .. 15)
 		# REPEATABLE READ: both arms of same_now see one snapshot
 		my $v = $r->query_safe("BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT same_now('w7'); COMMIT;");
 		$reads++;
-		$wrong++ unless $v =~ /\bt\b/;
+		next if $v =~ /\bt\b/;
+		$wrong++;
+		diag("round $round: a reader got '$v'");
 	}
 }
 is($wrong, 0, "churn: every concurrent ranked read exact ($reads reads, 15 rounds x 6 readers)");
