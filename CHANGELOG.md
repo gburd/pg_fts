@@ -128,8 +128,15 @@ another 400,000-row table.
 
 ### Known issues
 
-- A distance over a UNION ALL or an inheritance parent has no statistics when the plan
-  sorts, and treats every word as equally rare.
+- A distance has no statistics when the plan sorts, and treats every word as equally
+  rare, over a UNION ALL or an inheritance parent, inside an SQL function, and over a view
+  that computes the text.
+- The same holds for a session's first query if it is a MERGE, has a JOIN, calls an SQL
+  function you defined, or has a distance inside an EXISTS.  The library is loaded too late
+  for it.  Put `pg_fts` in `session_preload_libraries` or `shared_preload_libraries` to
+  avoid this.
+- With a full index that stores exact lengths (`doclen_sidecar = off`, or built before
+  1.5.0) and a partial index that does not, distances from the two differ slightly.
 - Ranking a partitioned table reads the statistics of every partition's index, even for a
   query that needs one partition, and waits for a REINDEX of any of them.
 - A table with several partial fts indexes and no full one ranks without statistics when

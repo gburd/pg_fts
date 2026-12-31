@@ -52,6 +52,7 @@
 #include "utils/datum.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
+#include "utils/plancache.h"
 #include "utils/rel.h"
 #include "utils/syscache.h"
 #include "catalog/pg_proc.h"
@@ -316,10 +317,10 @@ fts_follow_var(List **levels, Node *node)
 			default:
 				break;
 		}
-		if (sub == NULL || !IsA(sub, Query) || sub->commandType != CMD_SELECT ||
-			sub->setOperations != NULL)
+		if (sub == NULL || !IsA(sub, Query) || sub->setOperations != NULL)
 			return NULL;
-		tle = get_tle_by_resno(sub->targetList, var->varattno);
+		tle = get_tle_by_resno(sub->commandType == CMD_SELECT ?
+							   sub->targetList : sub->returningList, var->varattno);
 		if (tle == NULL)
 			return NULL;
 		node = (Node *) tle->expr;
@@ -367,6 +368,7 @@ fts_base_expr_mutator(Node *node, FtsBaseContext *ctx)
 	return expression_tree_mutator(node, fts_base_expr_mutator, ctx);
 }
 
+/* Is there a `<=>` in this, subqueries included? */
 static bool
 fts_has_distance_walker(Node *node, void *context)
 {
@@ -374,6 +376,8 @@ fts_has_distance_walker(Node *node, void *context)
 
 	if (node == NULL)
 		return false;
+	if (IsA(node, Query))
+		return query_tree_walker((Query *) node, fts_has_distance_walker, context, 0);
 	return fts_is_distance_op(node, &doc_first) ||
 		expression_tree_walker(node, fts_has_distance_walker, context);
 }
@@ -411,13 +415,17 @@ fts_statistics_index(List *levels, Node *doc)
 	relkind = rel->rd_rel->relkind;
 	if (relkind == RELKIND_PARTITIONED_TABLE ||
 		((relkind == RELKIND_RELATION || relkind == RELKIND_MATVIEW) &&
-		 !(rte->inh && has_subclass(rte->relid))))
+		 !(rte->inh && has_subclass(rte->relid) &&
+		   find_inheritance_children(rte->relid, NoLock) != NIL)))
 		indexes = RelationGetIndexList(rel);
 	foreach(lc, indexes)
 	{
 		Relation	irel = index_open(lfirst_oid(lc), AccessShareLock);
 
-		if (irel->rd_indam->amgettuple == bm25_gettuple && irel->rd_index->indisvalid)
+		/* a partitioned index is invalid until each partition has one, and becoming
+		 * valid does not invalidate cached plans */
+		if (irel->rd_indam->amgettuple == bm25_gettuple &&
+			(irel->rd_index->indisvalid || relkind == RELKIND_PARTITIONED_TABLE))
 		{
 			AttrNumber	att = irel->rd_index->indkey.values[0];
 			bool		covers = att != 0
@@ -511,14 +519,79 @@ fts_bind_walker(Node *node, List *levels)
 	return expression_tree_walker(node, fts_bind_walker, levels);
 }
 
-/* The planner run that fts_distance_support() has bound, for comparison only. */
+/* The planner run that fts_distance_support() has seen, for comparison only. */
 static PlannerGlobal *fts_late_run = NULL;
+
+/* That run left its distances neutral: do not keep its plan. */
+static bool fts_late_neutral = false;
+
+/* Is this an SQL function, and if `context` is set, one that is not built in? */
+static bool
+fts_is_sql_function(Oid funcid, void *context)
+{
+	HeapTuple	tup;
+	bool		result;
+
+	if (context != NULL && funcid < FirstNormalObjectId)
+		return false;
+	tup = SearchSysCache1(PROCOID, ObjectIdGetDatum(funcid));
+	if (!HeapTupleIsValid(tup))
+		return false;
+	result = ((Form_pg_proc) GETSTRUCT(tup))->prolang == SQLlanguageId;
+	ReleaseSysCache(tup);
+	return result;
+}
+
+/* Is there a subquery with a `<=>` in this? */
+static bool
+fts_has_distance_query_walker(Node *node, void *context)
+{
+	if (node == NULL)
+		return false;
+	if (IsA(node, Query))
+		return fts_has_distance_walker(node, NULL);
+	return expression_tree_walker(node, fts_has_distance_query_walker, context);
+}
+
+/*
+ * Can the planner be working on a `<=>` that is not part of the statement as it
+ * stands?  It copies the expressions of a query with a JOIN, subqueries in the
+ * arguments of an SQL function that it inlines (text || integer is one), and an
+ * EXISTS subquery that it plans in two ways; and an SQL function can contain a
+ * `<=>` of its own.
+ */
+static bool
+fts_has_copies_walker(Node *node, void *context)
+{
+	static bool user_defined = true;
+	ListCell   *lc;
+
+	if (node == NULL)
+		return false;
+	if (IsA(node, Query))
+	{
+		if (((Query *) node)->commandType == CMD_MERGE)
+			return true;		/* planned as a join */
+		foreach(lc, ((Query *) node)->rtable)
+			if (((RangeTblEntry *) lfirst(lc))->rtekind == RTE_JOIN)
+				return true;
+		return query_tree_walker((Query *) node, fts_has_copies_walker, context, 0);
+	}
+	if (IsA(node, SubLink) && ((SubLink *) node)->subLinkType == EXISTS_SUBLINK &&
+		fts_has_distance_walker(node, NULL))
+		return true;
+	if (check_functions_in_node(node, fts_is_sql_function, &user_defined) ||
+		(check_functions_in_node(node, fts_is_sql_function, NULL) &&
+		 fts_has_distance_query_walker(node, NULL)))
+		return true;
+	return expression_tree_walker(node, fts_has_copies_walker, context);
+}
 
 /*
  * Bind a statement whose planning is under way.  No `<=>` in it has been
- * simplified yet, but parts of it have been copied to be planned, so walk the
- * query of each level as well as the whole.  Returns those queries, innermost
- * first.
+ * simplified yet, but queries of inner levels can be copies made to be planned,
+ * so walk the query of each level as well as the whole.  Returns those queries,
+ * innermost first.
  */
 static List *
 fts_bind_late(PlannerInfo *root)
@@ -538,8 +611,9 @@ fts_bind_late(PlannerInfo *root)
  * The planner support function of fts_distance() and its commutator.  It serves
  * one case: the library was loaded while the session's first fts query was being
  * planned, too late for fts_planner() to see that query.  The first `<=>` to be
- * simplified then binds the whole statement.  That one is already a copy, so
- * return it bound.
+ * simplified then binds the whole statement.  That one may be a copy, so return
+ * it bound.  Where there can be other copies all of them stay neutral, since the
+ * distances of one statement must agree.
  */
 PG_FUNCTION_INFO_V1(fts_distance_support);
 Datum
@@ -548,6 +622,7 @@ fts_distance_support(PG_FUNCTION_ARGS)
 	SupportRequestSimplify *req = (SupportRequestSimplify *) PG_GETARG_POINTER(0);
 	FuncExpr   *call;
 	OnConflictExpr *oc;
+	PlannerInfo *root;
 	List	   *levels;
 	bool		doc_first;
 	Node	   *doc;
@@ -562,6 +637,12 @@ fts_distance_support(PG_FUNCTION_ARGS)
 		req->root == NULL || req->root->glob == fts_late_run)
 		PG_RETURN_POINTER(NULL);
 	fts_late_run = req->root->glob;
+	for (root = req->root; root != NULL; root = root->parent_root)
+		if (fts_has_copies_walker((Node *) root->parse, NULL))
+		{
+			fts_late_neutral = true;
+			PG_RETURN_POINTER(NULL);
+		}
 	levels = fts_bind_late(req->root);
 
 	/* this may be the arbiter, which has to go on matching an index definition */
@@ -739,8 +820,9 @@ fts_replace_scanned(Node *node, FtsReuseContext *ctx)
  * query, and not when a row lock can re-evaluate the row without the scan.
  *
  * Where the distance is not bound to an index, the operator would give a neutral
- * value that a MergeAppend above cannot merge by.  The scan's own index is bound
- * then, if the distance cannot be reused.
+ * value: a MergeAppend above cannot merge by it, and a filter on it contradicts
+ * the distances returned.  The scan's own index is bound then, if the distance
+ * cannot be reused.
  */
 static void
 fts_reuse_distance(IndexScan *scan, PlannedStmt *stmt)
@@ -765,7 +847,8 @@ fts_reuse_distance(IndexScan *scan, PlannedStmt *stmt)
 	CommuteOpExpr(other);
 	ctx.scanned = (Node *) orig;
 	ctx.commuted = (Node *) other;
-	if (!fts_has_scanned((Node *) scan->scan.plan.targetlist, &ctx))
+	if (!fts_has_scanned((Node *) scan->scan.plan.targetlist, &ctx) &&
+		!fts_has_scanned((Node *) scan->scan.plan.qual, &ctx))
 		return;
 	query = doc_first ? lsecond(orig->args) : linitial(orig->args);
 	ctx.distancefn = OidIsValid(orig->opfuncid) ? orig->opfuncid : get_opcode(orig->opno);
@@ -808,6 +891,8 @@ fts_reuse_distance(IndexScan *scan, PlannedStmt *stmt)
 	old = MemoryContextSwitchTo(GetMemoryChunkContext(stmt));
 	scan->scan.plan.targetlist = (List *)
 		fts_replace_scanned((Node *) scan->scan.plan.targetlist, &ctx);
+	scan->scan.plan.qual = (List *)
+		fts_replace_scanned((Node *) scan->scan.plan.qual, &ctx);
 	MemoryContextSwitchTo(old);
 }
 
@@ -932,6 +1017,12 @@ fts_planner(Query *parse, const char *query_string, int cursorOptions,
 static void
 fts_executor_start(QueryDesc *queryDesc, int eflags)
 {
+	/* a prepared statement or a function may have kept the plan */
+	if (fts_late_neutral)
+	{
+		fts_late_neutral = false;
+		ResetPlanCache();
+	}
 	fts_adjust_statement(queryDesc->plannedstmt);
 	if (prev_executor_start_hook)
 		prev_executor_start_hook(queryDesc, eflags);

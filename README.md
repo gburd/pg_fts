@@ -427,8 +427,10 @@ Query execution
     `d`, whatever plan computes it, so a selected `d <=> q` is the value the rows are
     ordered by.  A partitioned table uses the statistics of all its partitions
     together.  If no fts index covers the expression, inside a function that only
-    receives the document, or over a UNION ALL or an inheritance parent, it is a
-    neutral score that treats every term as equally rare.  The value changes as the
+    receives the document, over a view that computes the text, or over a UNION ALL or
+    an inheritance parent, it is a neutral score that treats every term as equally
+    rare.  So is a session's first query if it has a JOIN, unless pg_fts is in
+    session_preload_libraries or shared_preload_libraries.  The value changes as the
     table does, so do not index it or compare stored copies.
   * ORDER BY d <=> q LIMIT k plans as an index scan (no Sort) driven by
     document-at-a-time block-max WAND (short queries) or MaxScore (>= 4 terms),

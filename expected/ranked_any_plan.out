@@ -550,6 +550,50 @@ SELECT (SELECT array_agg(id) FROM (SELECT id FROM kin WHERE d @@@ 'alpha | beta'
 
 RESET enable_seqscan; RESET enable_bitmapscan; RESET enable_sort;
 DROP TABLE kin CASCADE;
+-- where no index can be attached, an ordering scan's filter still agrees with the
+-- distances it returns
+CREATE TABLE halves AS SELECT id, id % 2 AS odd, d FROM ev;
+CREATE INDEX ON halves USING fts (d) WHERE odd = 0;
+CREATE INDEX ON halves USING fts (d) WHERE odd = 1;
+VACUUM ANALYZE halves;
+CREATE FUNCTION found(q ftsquery) RETURNS TABLE (id int, x float8) LANGUAGE sql STABLE AS
+  $$ SELECT ev.id, ev.d <=> q FROM ev WHERE ev.d @@@ q $$;
+SET enable_seqscan = off; SET enable_bitmapscan = off; SET enable_sort = off;
+SELECT count(*) AS rows, count(*) FILTER (WHERE x >= 0.3) AS contradict FROM (SELECT d <=> 'alpha | beta'::ftsquery AS x FROM halves
+  WHERE odd = 1 AND d @@@ 'alpha | beta'::ftsquery AND (d <=> 'alpha | beta'::ftsquery) < 0.3 ORDER BY d <=> 'alpha | beta'::ftsquery LIMIT 20) s;
+ rows | contradict 
+------+------------
+   20 |          0
+(1 row)
+
+SELECT count(*) AS rows, count(*) FILTER (WHERE x >= 0.3) AS contradict FROM
+  (SELECT * FROM found('alpha | beta') WHERE x < 0.3 ORDER BY x LIMIT 20) s;
+ rows | contradict 
+------+------------
+   20 |          0
+(1 row)
+
+RESET enable_seqscan; RESET enable_bitmapscan; RESET enable_sort;
+DROP FUNCTION found(ftsquery);
+DROP TABLE halves;
+-- a row returned by UPDATE in a CTE, and a table whose last child is gone
+BEGIN;
+WITH u AS (UPDATE ev SET score = 1 WHERE id = 17 RETURNING d, d <=> 'alpha | beta'::ftsquery AS x)
+SELECT x = (d <=> 'alpha | beta'::ftsquery) AS returned_row FROM u;
+ returned_row 
+--------------
+ t
+(1 row)
+
+ROLLBACK;
+CREATE TABLE ev_child () INHERITS (ev);
+DROP TABLE ev_child;
+SELECT same('after the last child', 'SELECT id, d <=> ''alpha | beta''::ftsquery FROM ev WHERE id IN (SELECT id FROM pick) ORDER BY id');
+            same            
+----------------------------
+ after the last child: same
+(1 row)
+
 DROP FUNCTION same(text, text);
 DROP TABLE ev, dom;
 DROP DOMAIN dom_doc;
@@ -640,6 +684,25 @@ INSERT INTO firsts SELECT 'union all', 1, array_agg(round(x::numeric, 12) ORDER 
   UNION ALL SELECT id, to_ftsdoc('simple', body) <=> to_ftsquery('simple', 'alpha | beta') FROM ap WHERE id BETWEEN 50 AND 99) s;
 INSERT INTO firsts SELECT 'union all', 2, array_agg(round(x::numeric, 12) ORDER BY id) FROM (SELECT id, to_ftsdoc('simple', body) <=> to_ftsquery('simple', 'alpha | beta') AS x FROM ap WHERE id < 50
   UNION ALL SELECT id, to_ftsdoc('simple', body) <=> to_ftsquery('simple', 'alpha | beta') FROM ap WHERE id BETWEEN 50 AND 99) s;
+-- a join as the first statement has no statistics, in any of its distances; a plan kept
+-- from it is made again
+\c -
+PREPARE pj AS SELECT count(*) FILTER (WHERE x < 0.5) AS near, count(*) FILTER (WHERE x IS DISTINCT FROM y) AS differ FROM
+  (SELECT to_ftsdoc('simple', ap.body) <=> to_ftsquery('simple', 'alpha | beta') AS x, to_ftsdoc('simple', b.body) <=> to_ftsquery('simple', 'alpha | beta') AS y
+     FROM ap JOIN ap b USING (id) WHERE id < 100) s;
+EXECUTE pj;
+ near | differ 
+------+--------
+    0 |      0
+(1 row)
+
+EXECUTE pj;
+ near | differ 
+------+--------
+   10 |      0
+(1 row)
+
+DEALLOCATE pj;
 SELECT a.what, a.dists = b.dists AS first_is_like_second, a.dists[83] < 0.4 AS with_statistics
   FROM firsts a JOIN firsts b USING (what) WHERE a.n = 1 AND b.n = 2 ORDER BY what;
      what     | first_is_like_second | with_statistics 
