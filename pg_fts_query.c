@@ -1101,9 +1101,11 @@ lexemes_cover(const FtsLexemes *parts, const FtsLexemes *whole, bool positions)
  * Join a and b, the last two runs in out, with a binary operator.  Neither is
  * empty.
  *
- * Where one distance has to serve two needs, the larger is used, so that no match
- * is lost: for a w/N, whose operands come in either order, and for the arms of an
- * OR that could not be kept apart.
+ * Where one distance has to serve two needs, p/N and w/N use the larger, so that no
+ * match is lost: for a w/N, whose operands come in either order, and for the arms
+ * of an OR that could not be kept apart.  An exact step has no larger distance to
+ * use.  Next to such arms it ignores the stopwords at the ends of their words, and
+ * can miss a match.
  */
 static void
 join_operands(ParseState *out, const ParsedItem *op, Operand *a, const Operand *b)
