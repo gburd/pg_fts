@@ -141,6 +141,33 @@ DROP FUNCTION sd_big_buffers(int);
 DROP FUNCTION sd_big_copy();
 DROP TABLE sd_big;
 
+-- a statement in parallel mode cannot publish a copy.  That must not be recorded
+-- as a failure, which would keep every session from publishing one.
+REINDEX INDEX sd_fts;
+BEGIN;
+SET LOCAL enable_seqscan = on;
+SET LOCAL enable_indexonlyscan = off;
+SET LOCAL parallel_setup_cost = 0;
+SET LOCAL parallel_tuple_cost = 0;
+SET LOCAL min_parallel_table_scan_size = 0;
+SET LOCAL max_parallel_workers_per_gather = 2;
+CREATE FUNCTION sd_parallel(q text) RETURNS bool LANGUAGE plpgsql AS $$
+DECLARE l text; r bool := false;
+BEGIN
+  FOR l IN EXECUTE 'EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) ' || q LOOP
+    r := r OR l ~ 'Workers Planned';
+  END LOOP;
+  RETURN r;
+END $$;
+SELECT sd_parallel($$SELECT (SELECT count(*) FROM sd),
+  ARRAY(SELECT id FROM sd WHERE d @@@ 'alpha'::ftsquery ORDER BY d <=> 'alpha'::ftsquery LIMIT 10)$$) AS parallel;
+DROP FUNCTION sd_parallel(text);
+COMMIT;
+SELECT count(*) AS left_behind FROM fts_shared_doclen_stats()
+WHERE relfilenumber = pg_relation_filenode('sd_fts');
+SELECT sd_same('alpha') AS after_parallel;
+SELECT ready, held FROM sd_copies();
+
 DROP FUNCTION sd_scores(text, bool, int);
 DROP FUNCTION sd_same(text);
 DROP FUNCTION sd_copies();

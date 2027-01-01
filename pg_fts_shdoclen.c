@@ -747,6 +747,12 @@ shdl_get(Relation index, const BM25SegMeta *seg, Size limit,
 		c->slots[i].refcnt++;
 		c->slots[i].last_used = ++c->clock;
 	}
+	else if (IsInParallelMode())
+	{
+		/* shdl_try cannot publish here, which says nothing about later scans */
+		LWLockRelease(&c->lock);
+		return SHDL_GET_NONE;
+	}
 	else
 	{
 		slot = shdl_claim_slot(c, &evicted);
