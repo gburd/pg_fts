@@ -376,7 +376,8 @@ harness_frontier_find(void)
 		return;
 	bh = (BM25BlockHdr *) p;
 	stream = (const unsigned char *) (bh + 1);
-	if (bh->count == 0 || bh->count > (uint32) BM25_BLOCK_SIZE ||
+	/* the shipped block size, not this file's: only such blocks have pairs */
+	if (bh->count == 0 || bh->count > 128 ||
 		(uint64) bh->bytelen + bh->posbytelen > (uint64) ((const unsigned char *) pend - stream))
 		return;
 	n = bm25_frontier_find(stream, bh->bytelen, (int) bh->count, &pairs);

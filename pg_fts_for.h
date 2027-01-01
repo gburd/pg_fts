@@ -443,33 +443,41 @@ static inline int
 bm25_frontier_pack(const uint64 *tfs, const uint64 *dls, int n, uint32 max_tf,
 				   unsigned char *buf)
 {
-	uint8		shortest[256];	/* by tf: the smallest length code */
+	uint32		shortest[256];	/* by tf: the smallest length */
 	uint64		tf[256];
 	uint64		len[256];
-	double		avg = 0.0;
+	uint64		total = 0;
+	double		avg;
 	int			np = 0;
 	int			i;
 	uint32		t;
 
 	if (max_tf == 0 || max_tf > 255)
 		return 0;
-	memset(shortest, 255, max_tf + 1);
+	memset(shortest, 255, (max_tf + 1) * sizeof(shortest[0]));
 	for (i = 0; i < n; i++)
 	{
-		uint8		code = fts_doclen_to_byte((uint32) dls[i]);
+		uint32		dl = (uint32) dls[i];
+		uint32		least = shortest[tfs[i]];
 
-		if (code < shortest[tfs[i]])
-			shortest[tfs[i]] = code;
-		avg += (double) dls[i] / n;
+		shortest[tfs[i]] = dl < least ? dl : least;
+		total += dl;
 	}
+	avg = (double) total / n;
 	/* a pair counts if no posting of the same or a higher tf is as short */
 	for (t = max_tf; t > 0; t--)
-		if (shortest[t] != 255 &&
-			(np == 0 || fts_byte_to_doclen(shortest[t]) < len[np - 1]))
+	{
+		uint32		rounded;
+
+		if (shortest[t] == UINT32_MAX)
+			continue;
+		rounded = fts_byte_to_doclen(fts_doclen_to_byte(shortest[t]));
+		if (np == 0 || rounded < len[np - 1])
 		{
 			tf[np] = t;
-			len[np++] = fts_byte_to_doclen(shortest[t]);
+			len[np++] = rounded;
 		}
+	}
 	if (np < 2)
 		return 0;
 
@@ -517,19 +525,28 @@ bm25_frontier_pack(const uint64 *tfs, const uint64 *dls, int n, uint32 max_tf,
 }
 
 /*
- * The number of pairs stored in a block whose columns start at buf, and where
- * they are; 0 if it has none.
+ * The number of pairs stored in a block of n postings whose columns start at
+ * buf, and where they are; 0 if it has none.  This runs for every block of a
+ * query's terms.  Only blocks of 128 have pairs, whose columns take
+ * 1 + 16 * width bytes each.
  */
 static inline int
 bm25_frontier_find(const unsigned char *buf, uint64 bytelen, int n,
 				   const unsigned char **pairs)
 {
-	uint64		used;
+	uint64		used = 0;
 	uint64		extra;
+	int			c;
 
-	if (!bm25_for_cols_fit(buf, bytelen, n, 3, &used))
+	if (n != 128)
 		return 0;
-	extra = bytelen - used;
+	for (c = 0; c < 3; c++)
+	{
+		if (used >= bytelen || buf[used] > 64)
+			return 0;
+		used += 1 + 16 * (uint64) buf[used];
+	}
+	extra = bytelen - used;		/* wraps if the columns do not fit */
 	if (extra < 3 || extra > BM25_FRONTIER_BYTES || extra % 2 == 0)
 		return 0;
 	*pairs = buf + used;
