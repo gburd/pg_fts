@@ -66,6 +66,7 @@
 #include "commands/defrem.h"
 #include "commands/vacuum.h"
 #include "postmaster/autovacuum.h"	/* autovacuum_work_mem (bulkdelete batch) */
+#include "postmaster/bgworker_internals.h"	/* MAX_PARALLEL_WORKER_LIMIT */
 #include "executor/tuptable.h"
 #include "executor/executor.h"
 #include "executor/instrument.h"
@@ -6951,21 +6952,29 @@ bm25_merge_segments(Relation index)
  * appended to the metapage under its exclusive lock), so unlike a btree build
  * there is no central sort or result hand-off -- the only shared state is the
  * parallel table scan and a done-counter.
+ *
+ * NB: a session that loaded the previous library before an upgrade leads workers
+ * that load the new one.  Do not move or resize what they share; a new field goes
+ * into the padding at the end, and a worker must do without its value.
  */
 typedef struct BM25Shared
 {
 	Oid			heaprelid;
 	Oid			indexrelid;
 	bool		isconcurrent;
-	int			nparticipants;	/* planned: workers can start before the leader
-								 * knows how many it got */
 	ConditionVariable workersdonecv;
 	slock_t		mutex;
 	int			nparticipantsdone;
 	double		reltuples;
 	bool		brokenhotchain; /* a worker met a broken HOT chain */
+	int			nparticipants;	/* planned: workers can start before the leader
+								 * knows how many it got */
 	/* ParallelTableScanDescData follows (alignment: allocated separately) */
 }			BM25Shared;
+
+StaticAssertDecl(offsetof(BM25Shared, workersdonecv) == 3 * sizeof(uint32) &&
+				 BUFFERALIGN(sizeof(BM25Shared)) == BUFFERALIGN(offsetof(BM25Shared, nparticipants)),
+				 "BM25Shared must keep the layout that 1.19 workers and leaders use");
 
 #define ParallelTableScanFromBM25Shared(shared) \
 	(ParallelTableScanDesc) ((char *) (shared) + BUFFERALIGN(sizeof(BM25Shared)))
@@ -7067,7 +7076,10 @@ bm25_parallel_build_main(dsm_segment *seg, shm_toc *toc)
 	bs.sumdoclen = 0;
 	bs.flush_budget = 0;
 	bs.nflushes = 0;
+	/* not set by a leader that runs 1.19 */
 	bs.nparticipants = bm25shared->nparticipants;
+	if (bs.nparticipants < 1 || bs.nparticipants > MAX_PARALLEL_WORKER_LIMIT + 1)
+		bs.nparticipants = 1;
 	bs.pscan = NULL;
 	bs.flushed = 0;
 	bm25_build_ht_init(&bs);
