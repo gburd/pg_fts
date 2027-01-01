@@ -60,7 +60,9 @@
 #include "optimizer/planmain.h"
 #include "optimizer/planner.h"
 #include "parser/parsetree.h"
+#include "rewrite/rewriteHandler.h"
 #include "rewrite/rewriteManip.h"
+#include "storage/proc.h"
 #include "optimizer/tlist.h"
 #include "miscadmin.h"
 #include "utils/builtins.h"
@@ -262,6 +264,9 @@ fts_hint_indexscan(IndexScan *scan, Limit *limit)
 /* fts_planner() calls in progress; 0 while the library loads during planning */
 static int	fts_planning = 0;
 
+/* Planning left a distance neutral that need not be: do not keep the plan. */
+static bool fts_late_replan = false;
+
 /*
  * Call fn(arg); false if it failed, and then that has no effect.
  *
@@ -269,26 +274,40 @@ static int	fts_planning = 0;
  * never reach: an arm of a CASE, a column that nobody reads.  What fails there
  * must not fail the statement, and if the planner does get there it reports the
  * error itself.  Only the abort of a subtransaction cleans up after any error.
+ *
+ * To parse a function locks the tables in it.  A statement that would not reach
+ * them must not wait for DDL there, or deadlock with it, so give up after 10 ms.
+ * The planner may reach them after all, so then do not keep its plan.
+ *
+ * In parallel mode a subtransaction cannot commit, since that starts a command.
+ * It is rolled back then, which also drops the locks that fn took.
  */
 static bool
 fts_try(void (*fn) (void *), void *arg)
 {
 	MemoryContext mcx = CurrentMemoryContext;
 	ResourceOwner owner = CurrentResourceOwner;
+	int			lock_timeout = LockTimeout;
 	volatile bool ok = false;
 
 	BeginInternalSubTransaction(NULL);
 	MemoryContextSwitchTo(mcx);
 	PG_TRY();
 	{
+		LockTimeout = (lock_timeout > 0) ? Min(lock_timeout, 10) : 10;
 		fn(arg);
-		ReleaseCurrentSubTransaction();
+		LockTimeout = lock_timeout;
+		if (IsInParallelMode())
+			RollbackAndReleaseCurrentSubTransaction();
+		else
+			ReleaseCurrentSubTransaction();
 		ok = true;
 	}
 	PG_CATCH();
 	{
 		ErrorData  *edata;
 
+		LockTimeout = lock_timeout;
 		MemoryContextSwitchTo(mcx);
 		edata = CopyErrorData();
 		FlushErrorState();
@@ -297,6 +316,8 @@ fts_try(void (*fn) (void *), void *arg)
 		CurrentResourceOwner = owner;
 		if (edata->sqlerrcode == ERRCODE_QUERY_CANCELED)
 			ReThrowError(edata);
+		if (edata->sqlerrcode == ERRCODE_LOCK_NOT_AVAILABLE)
+			fts_late_replan = true;
 		FreeErrorData(edata);
 	}
 	PG_END_TRY();
@@ -305,9 +326,19 @@ fts_try(void (*fn) (void *), void *arg)
 	return ok;
 }
 
+/* The indexes over one document expression of one table. */
+typedef struct FtsFound
+{
+	Oid			relid;
+	bool		inherited;		/* with those of its children */
+	Node	   *doc;
+	List	   *indexes;
+} FtsFound;
+
 /* What replacing calls of SQL functions needs; see "SQL functions" below. */
 typedef struct FtsExpandContext
 {
+	List	   *found;			/* FtsFound: looked up for this statement */
 	PlannerGlobal *glob;		/* collects what the plan depends on */
 	bool		serial;			/* a function not marked parallel safe is gone */
 	bool		fixed;			/* too late to replace any */
@@ -566,7 +597,8 @@ typedef struct FtsIndexSet
  * partition.  To lock it would make the statement wait for DDL there, and DDL
  * that holds it and goes on to a table of the statement would deadlock.  So this
  * reads the catalogs only.  If an index goes away before its statistics are read,
- * they are left out (bm25_open_for_stats).
+ * they are left out (bm25_open_for_stats).  If something goes away while this
+ * runs, it fails; see fts_lookup_indexes().
  */
 static void
 fts_add_table_indexes(Oid relid, Node *doc, FtsIndexSet *set)
@@ -590,13 +622,11 @@ fts_add_table_indexes(Oid relid, Node *doc, FtsIndexSet *set)
 		Relation	index;
 		AttrNumber	att;
 
-		if (get_rel_relam(indexoid) != set->am)
-			continue;
 		index = RelationIdGetRelation(indexoid);
 		if (!RelationIsValid(index))
 			continue;
 		att = index->rd_index->indkey.values[0];
-		if (index->rd_index->indisvalid &&
+		if (index->rd_rel->relam == set->am && index->rd_index->indisvalid &&
 			(att != 0 ? IsA(doc, Var) && ((Var *) doc)->varattno == att :
 			 equal(fts_strip_relabel(linitial(RelationGetIndexExpressions(index))), doc)))
 		{
@@ -695,6 +725,62 @@ fts_add_arm_indexes(Node *setop, Query *query, List *levels, Node *doc,
 	}
 }
 
+typedef struct FtsLookup
+{
+	FtsFound   *f;
+	FtsIndexSet set;
+} FtsLookup;
+
+static void
+fts_lookup(void *arg)
+{
+	FtsLookup  *l = (FtsLookup *) arg;
+	FtsFound   *f = l->f;
+	char		relkind = get_rel_relkind(f->relid);
+
+	l->set.stats = NIL;
+	if (relkind == RELKIND_RELATION && f->inherited && has_subclass(f->relid))
+		fts_add_inherited_indexes(f->relid, f->doc, &l->set);
+	else
+		fts_add_table_indexes(f->relid, f->doc, &l->set);
+	/* partitions can have indexes without there being a (complete) one above */
+	if (relkind == RELKIND_PARTITIONED_TABLE && l->set.stats == NIL)
+		fts_add_inherited_indexes(f->relid, f->doc, &l->set);
+}
+
+/*
+ * Add the indexes over `doc`, for a table with its children if `inherited`.  Most
+ * of these are not locked, and a catalog lookup fails for what is dropped at that
+ * moment.  So look again then; what is being dropped is soon gone.
+ */
+static void
+fts_lookup_indexes(Oid relid, bool inherited, Node *doc, FtsIndexSet *set)
+{
+	FtsLookup	l = {NULL, *set};
+	ListCell   *lc;
+	int			i;
+
+	foreach(lc, set->expand->found)
+	{
+		FtsFound   *f = (FtsFound *) lfirst(lc);
+
+		if (f->relid == relid && f->inherited == inherited && equal(f->doc, doc))
+			l.f = f;
+	}
+	if (l.f == NULL)
+	{
+		l.f = (FtsFound *) palloc0(sizeof(FtsFound));
+		l.f->relid = relid;
+		l.f->inherited = inherited;
+		l.f->doc = doc;
+		for (i = 0; i < 10 && !fts_try(fts_lookup, &l); i++)
+			l.set.stats = NIL;
+		l.f->indexes = l.set.stats;
+		set->expand->found = lappend(set->expand->found, l.f);
+	}
+	set->stats = list_concat_unique_oid(set->stats, l.f->indexes);
+}
+
 static void
 fts_simplify(void *arg)
 {
@@ -711,8 +797,6 @@ fts_add_doc_indexes(List *levels, Node *doc, List *arms, FtsIndexSet *set)
 	FtsBaseExprContext base;
 	RangeTblEntry *rte;
 	Node	   *expr;
-	char		relkind;
-	int			nstats;
 
 	if (++set->tries > FTS_DOC_MAX_TRIES)
 		return;
@@ -739,15 +823,7 @@ fts_add_doc_indexes(List *levels, Node *doc, List *arms, FtsIndexSet *set)
 	fix_opfuncids(expr);
 
 	rte = rt_fetch(ctx.rti, ctx.query->rtable);
-	relkind = get_rel_relkind(rte->relid);
-	nstats = list_length(set->stats);
-	if (relkind != RELKIND_RELATION || !rte->inh || !has_subclass(rte->relid))
-		fts_add_table_indexes(rte->relid, expr, set);
-	else
-		fts_add_inherited_indexes(rte->relid, expr, set);
-	/* partitions can have indexes without there being a (complete) one above */
-	if (relkind == RELKIND_PARTITIONED_TABLE && list_length(set->stats) == nstats)
-		fts_add_inherited_indexes(rte->relid, expr, set);
+	fts_lookup_indexes(rte->relid, rte->inh, expr, set);
 }
 
 /* The indexes to take the statistics of a distance to `doc` from, or NIL. */
@@ -820,7 +896,7 @@ fts_bind_query_expr(Node *query, List *indexes, Oid distancefn)
 	Oid		   *oids;
 	Datum	   *elems;
 	Oid			bindfn;
-	ArrayType  *arr;
+	Const	   *which;
 	int			i;
 
 	if (n == 0 || fts_is_bound_expr(query) ||
@@ -848,12 +924,14 @@ fts_bind_query_expr(Node *query, List *indexes, Oid distancefn)
 							 ObjectIdGetDatum(get_func_namespace(distancefn)));
 	if (!OidIsValid(bindfn))
 		return NULL;
-	arr = construct_array(elems, n, REGCLASSOID, sizeof(Oid), true, TYPALIGN_INT);
-	return (Node *) makeFuncExpr(bindfn, argtypes[0],
-								 list_make2(query,
-											makeConst(REGCLASSARRAYOID, -1, InvalidOid,
-													  -1, PointerGetDatum(arr),
-													  false, false)),
+	if (n == 1)					/* as 1.19.0 has it, see FTS_QUERY_BOUND */
+		which = makeConst(REGCLASSOID, -1, InvalidOid, sizeof(Oid), elems[0], false, true);
+	else
+		which = makeConst(REGCLASSARRAYOID, -1, InvalidOid, -1,
+						  PointerGetDatum(construct_array(elems, n, REGCLASSOID, sizeof(Oid),
+														  true, TYPALIGN_INT)),
+						  false, false);
+	return (Node *) makeFuncExpr(bindfn, argtypes[0], list_make2(query, which),
 								 InvalidOid, InvalidOid, COERCE_EXPLICIT_CALL);
 }
 
@@ -1328,6 +1406,8 @@ fts_expand_from_function(RangeTblEntry *rte, FtsExpandContext *ctx, List *around
 	body = (Query *) in.result;
 	if (body == NULL)
 		return;
+	if (IsInParallelMode())
+		AcquireRewriteLocks(body, true, false); /* fts_try() dropped them */
 	ctx->active = lappend_oid(ctx->active, call->funcid);
 	body = (Query *) fts_expand_mutator((Node *) body, ctx);
 	ctx->active = list_delete_last(ctx->active);
@@ -1413,9 +1493,6 @@ fts_bind_statement(Query *parse, FtsExpandContext *expand)
 /* The planner run that this has seen, for comparison only, and if it is bound. */
 static PlannerGlobal *fts_late_run = NULL;
 static bool fts_late_bound = false;
-
-/* A run left its distances neutral: do not keep its plan. */
-static bool fts_late_replan = false;
 
 /*
  * Would a `<=>` be simplified where its columns cannot be followed?  That happens

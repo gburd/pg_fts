@@ -168,7 +168,8 @@
        (partitions, a <literal>UNION ALL</literal>, inheritance) or is covered
        only by partial indexes, their statistics are added up.  An index that
        DDL has locked at that moment, on a table that the query does not read,
-       is left out.  SQL functions that the planner inlines are looked into; a
+       is left out; the processes of a parallel query can differ in that, and
+       then in their distances.  SQL functions that the planner inlines are looked into; a
        <application>PL/pgSQL</application> function that only receives the
        document is not.  Without a covering index the operator returns a neutral
        score that treats every term as equally rare.  So it does throughout a

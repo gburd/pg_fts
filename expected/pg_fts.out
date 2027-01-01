@@ -6981,8 +6981,8 @@ SELECT * FROM pg_temp.explain_initplan($q$
 WITH q AS (SELECT to_ftsquery('simple', 'apple & cherry') AS query)
 SELECT id FROM wrq WHERE d @@@ (SELECT query FROM q)
 ORDER BY d <=> (SELECT query FROM q) LIMIT 20 $q$);
-                                            explain_initplan                                            
---------------------------------------------------------------------------------------------------------
+                                          explain_initplan                                          
+----------------------------------------------------------------------------------------------------
  Limit
    CTE q
      ->  Result
@@ -6992,7 +6992,7 @@ ORDER BY d <=> (SELECT query FROM q) LIMIT 20 $q$);
      ->  CTE Scan on q q_1
    ->  Index Scan using wrq_fts on wrq
          Index Cond: (d @@@ (InitPlan N).col1)
-         Order By: (d <=> public.fts_query_with_statistics((InitPlan N).col1, '{wrq_fts}'::regclass[]))
+         Order By: (d <=> public.fts_query_with_statistics((InitPlan N).col1, 'wrq_fts'::regclass))
 (10 rows)
 
 WITH q AS (SELECT to_ftsquery('simple', 'apple & cherry') AS query)

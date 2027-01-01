@@ -2209,7 +2209,7 @@ cmp_scored_dist(const void *a, const void *b)
  * partition.  To wait there could deadlock: DDL holds that table and may go on to
  * one that the statement holds.  So give a short lock, such as that of a VACUUM
  * which truncates, a moment to go away, and then do without this index.  *waits
- * counts the milliseconds waited, for all the indexes of one query together.
+ * counts the milliseconds waited, by one execution of a statement together.
  */
 #define BM25_STATS_MAX_WAITS	10
 
@@ -2262,8 +2262,7 @@ bm25_table_rounds(Oid heapid, Oid am, AttrNumber att, List *exprs, int *waits)
 	{
 		Form_pg_index form = (Form_pg_index) GETSTRUCT(tup);
 
-		if (form->indisvalid && form->indkey.values[0] == att &&
-			get_rel_relam(form->indexrelid) == am)
+		if (form->indisvalid && form->indkey.values[0] == att)
 			indexes = lappend_oid(indexes, form->indexrelid);
 	}
 	systable_endscan(scan);
@@ -2276,7 +2275,8 @@ bm25_table_rounds(Oid heapid, Oid am, AttrNumber att, List *exprs, int *waits)
 
 		if (index == NULL)
 			continue;			/* dropped meanwhile, or not needed any more */
-		if (equal(RelationGetIndexExpressions(index), exprs))
+		if (index->rd_rel->relam == am &&
+			equal(RelationGetIndexExpressions(index), exprs))
 		{
 			bm25_read_meta(index, &meta);
 			result = bm25_scores_rounded(&meta);
@@ -2294,7 +2294,7 @@ bm25_table_rounds(Oid heapid, Oid am, AttrNumber att, List *exprs, int *waits)
  * the result points into q.  False if none of the indexes is left.
  */
 static bool
-bm25_rank_stats(List *indexes, FtsQuery q, FtsRankStats *rs)
+bm25_rank_stats(List *indexes, FtsQuery q, FtsRankStats *rs, int *waits)
 {
 	List	   *leaves = NIL;
 	double		ndocs = 0.0;
@@ -2302,7 +2302,6 @@ bm25_rank_stats(List *indexes, FtsQuery q, FtsRankStats *rs)
 	uint64	   *df;
 	bool		found = false;
 	ListCell   *lc;
-	int			waits = 0;
 	int			t;
 
 	foreach(lc, indexes)
@@ -2328,7 +2327,7 @@ bm25_rank_stats(List *indexes, FtsQuery q, FtsRankStats *rs)
 		CHECK_FOR_INTERRUPTS();
 		if (get_rel_relkind(lfirst_oid(lc)) != RELKIND_INDEX)
 			continue;			/* a partitioned index, or dropped meanwhile */
-		leaf = bm25_open_for_stats(lfirst_oid(lc), &waits);
+		leaf = bm25_open_for_stats(lfirst_oid(lc), waits);
 		if (leaf == NULL)
 			continue;
 		/* again if a merge replaced the segments while they were read */
@@ -2357,7 +2356,7 @@ bm25_rank_stats(List *indexes, FtsQuery q, FtsRankStats *rs)
 		index_close(leaf, AccessShareLock);
 		/* not the default, or nothing flushed yet; an empty index scores nothing */
 		if (!rs->quantize && (meta.nsegments > 0 || meta.npending > 0))
-			rs->quantize = bm25_table_rounds(heapid, am, att, exprs, &waits);
+			rs->quantize = bm25_table_rounds(heapid, am, att, exprs, waits);
 	}
 	rs->idf = (double *) palloc0(Max(rs->nterms, 1) * sizeof(double));	/* alloc-ok: query terms */
 	/* a term the index does not have counts as being in one document: the
@@ -2374,9 +2373,9 @@ bm25_rank_stats(List *indexes, FtsQuery q, FtsRankStats *rs)
 
 /* The same for the indexes attached to q (fts_query_bind). */
 bool
-bm25_rank_stats_attached(FtsQuery q, FtsRankStats *rs)
+bm25_rank_stats_attached(FtsQuery q, FtsRankStats *rs, int *waits)
 {
-	return bm25_rank_stats(fts_query_attached(q), q, rs);
+	return bm25_rank_stats(fts_query_attached(q), q, rs, waits);
 }
 
 double
@@ -2503,7 +2502,8 @@ bm25_order_split(Relation index, FtsQuery where, const FtsRankStats *rs,
 
 /*
  * The statistics an ordering scan ranks with: those of the indexes the planner
- * attached to the query, which can be more than this one, else its own.  Asked for again for each batch, which finds them loaded.
+ * attached to the query, which can be more than this one, else its own.  Asked for
+ * again for each batch, which finds them loaded.
  */
 static const FtsRankStats *
 bm25_scan_stats(Relation index, BM25ScanOpaque so, FtsQuery q)
@@ -8279,6 +8279,7 @@ fts_search(PG_FUNCTION_ARGS)
 		MemoryContext oldctx;
 		Relation	index;
 		FtsRankStats rs;
+		int			waits = 0;
 		int			nvis;
 		TupleDesc	tupdesc;
 
@@ -8293,7 +8294,7 @@ fts_search(PG_FUNCTION_ARGS)
 		/* This native top-k bypasses the executor's index-scan machinery; count
 		 * the scan and the returned index entries ourselves. */
 		pgstat_count_index_scan(index);
-		(void) bm25_rank_stats(list_make1_oid(indexoid), q, &rs);
+		(void) bm25_rank_stats(list_make1_oid(indexoid), q, &rs, &waits);
 		nvis = bm25_topk_visible(index, q, &rs, k, false, &results);
 		pgstat_count_index_tuples(index, nvis);
 		index_close(index, AccessShareLock);

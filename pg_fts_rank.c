@@ -462,7 +462,7 @@ fts_bm25f(PG_FUNCTION_ARGS)
 /*
  * A copy of q that names the indexes whose statistics `<=>` scores with.  Only the
  * planner makes one, as an operand of `<=>`; it is never stored, sent or parsed.
- * The trailer is the OIDs and then their number, not aligned.
+ * See FTS_QUERY_BOUND for the trailer, which is not aligned.
  */
 FtsQuery
 fts_query_bind(FtsQuery q, const Oid *indexes, int n)
@@ -475,9 +475,20 @@ fts_query_bind(FtsQuery q, const Oid *indexes, int n)
 	memcpy(r, q, len);
 	memcpy((char *) r + len, indexes, oidlen);
 	memcpy((char *) r + len + oidlen, &count, sizeof(uint32));
-	SET_VARSIZE(r, len + oidlen + sizeof(uint32));
-	r->version |= FTS_QUERY_BOUND;
+	SET_VARSIZE(r, len + oidlen + (n == 1 ? 0 : sizeof(uint32)));
+	r->version |= n == 1 ? FTS_QUERY_BOUND : FTS_QUERY_BOUND_MANY;
 	return r;
+}
+
+/* The length of the trailer, and the number of OIDs in it. */
+static Size
+fts_query_trailer(FtsQuery q, uint32 *count)
+{
+	*count = (q->version & FTS_QUERY_BOUND) ? 1 : 0;
+	if (!(q->version & FTS_QUERY_BOUND_MANY))
+		return *count * sizeof(Oid);
+	memcpy(count, (char *) q + VARSIZE(q) - sizeof(uint32), sizeof(uint32));
+	return *count * sizeof(Oid) + sizeof(uint32);
 }
 
 static Size
@@ -485,21 +496,19 @@ fts_query_trailer_len(FtsQuery q)
 {
 	uint32		count;
 
-	if (!fts_query_is_bound(q))
-		return 0;
-	memcpy(&count, (char *) q + VARSIZE(q) - sizeof(uint32), sizeof(uint32));
-	return count * sizeof(Oid) + sizeof(uint32);
+	return fts_query_trailer(q, &count);
 }
 
 /* The OIDs given to fts_query_bind(), or NIL. */
 List *
 fts_query_attached(FtsQuery q)
 {
-	Size		len = fts_query_trailer_len(q);
+	uint32		count;
+	Size		len = fts_query_trailer(q, &count);
 	char	   *p = (char *) q + VARSIZE(q) - len;
 	List	   *result = NIL;
 
-	for (; len > sizeof(uint32); len -= sizeof(Oid), p += sizeof(Oid))
+	for (; count > 0; count--, p += sizeof(Oid))
 	{
 		Oid			oid;
 
@@ -517,7 +526,7 @@ fts_query_same(FtsQuery a, FtsQuery b)
 	Size		lb = VARSIZE(b) - fts_query_trailer_len(b);
 	Size		off = offsetof(FtsQueryData, nitems);
 
-	return la == lb && ((a->version ^ b->version) & ~FTS_QUERY_BOUND) == 0 &&
+	return la == lb && ((a->version ^ b->version) & ~(FTS_QUERY_BOUND | FTS_QUERY_BOUND_MANY)) == 0 &&
 		memcmp((char *) a + off, (char *) b + off, la - off) == 0;
 }
 
@@ -531,15 +540,23 @@ fts_same_statistics(FtsQuery a, FtsQuery b)
 }
 
 /* fts_query_bind() for a query that is not a constant.  Its second argument, a
- * regclass[], is declared "internal" so that only the planner can call it
- * (fts_bind_query_expr). */
+ * regclass or a regclass[], is declared "internal" so that only the planner can
+ * call it (fts_bind_query_expr). */
 PG_FUNCTION_INFO_V1(fts_query_with_statistics);
 Datum
 fts_query_with_statistics(PG_FUNCTION_ARGS)
 {
-	ArrayType  *arr = PG_GETARG_ARRAYTYPE_P(1);
+	FtsQuery	q = PG_GETARG_FTSQUERY(0);
+	ArrayType  *arr;
 
-	PG_RETURN_FTSQUERY(fts_query_bind(PG_GETARG_FTSQUERY(0), (Oid *) ARR_DATA_PTR(arr),
+	if (get_fn_expr_argtype(fcinfo->flinfo, 1) != REGCLASSARRAYOID)
+	{
+		Oid			indexoid = PG_GETARG_OID(1);
+
+		PG_RETURN_FTSQUERY(fts_query_bind(q, &indexoid, 1));
+	}
+	arr = PG_GETARG_ARRAYTYPE_P(1);
+	PG_RETURN_FTSQUERY(fts_query_bind(q, (Oid *) ARR_DATA_PTR(arr),
 									  ArrayGetNItems(ARR_NDIM(arr), ARR_DIMS(arr))));
 }
 
@@ -555,6 +572,7 @@ typedef struct FtsSharedStats
 	MemoryContext cxt;			/* holds this and the statistics */
 	FtsQuery	query;			/* what they were loaded for, indexes included */
 	bool		known;			/* false: the indexes are gone */
+	int			waits;			/* for locks, by this execution so far */
 	FtsRankStats stats;
 	MemoryContextCallback gone;
 } FtsSharedStats;
@@ -589,11 +607,13 @@ fts_shared_rank_stats(MemoryContext owner, FtsQuery q)
 	MemoryContext cxt,
 				old;
 	int			n = 0;
+	int			waits = 0;
 
 	for (c = shared_stats; c != NULL; c = c->next)
 	{
 		if (c->owner != owner)
 			continue;
+		waits = Max(waits, c->waits);
 		if (fts_same_statistics(c->query, q))
 		{
 			if (c != shared_stats)
@@ -618,7 +638,8 @@ fts_shared_rank_stats(MemoryContext owner, FtsQuery q)
 	c->cxt = cxt;
 	c->query = (FtsQuery) palloc(VARSIZE(q));
 	memcpy(c->query, q, VARSIZE(q));
-	c->known = bm25_rank_stats_attached(c->query, &c->stats);
+	c->known = bm25_rank_stats_attached(c->query, &c->stats, &waits);
+	c->waits = waits;
 	MemoryContextSwitchTo(old);
 	c->gone.func = fts_shared_stats_unlink;
 	c->gone.arg = c;

@@ -437,7 +437,8 @@ Query execution
     ordered by.  Where the document can come from several tables (partitions, a
     UNION ALL, inheritance) or is covered only by partial indexes, their statistics are
     added up.  An index that DDL has locked at that moment, on a table that the query does
-    not read, is left out.  SQL functions that the planner inlines are looked into; a
+    not read, is left out; the processes of a parallel query can differ in that, and then
+    in their distances.  SQL functions that the planner inlines are looked into; a
     PL/pgSQL function that only receives the document is not.  Without a covering index it
     is a neutral score that treats every term as equally rare.  So are the distances of a
     session's first query if one of them is in an EXISTS or in a function in FROM (its
