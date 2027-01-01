@@ -31,6 +31,17 @@ SELECT sum(rw_reads(q)) > 0 AS warm FROM unnest(ARRAY['a', 'a & b', 'a | b']) q;
 SELECT q, rw_reads(q) < 160 AS skips_most FROM unnest(ARRAY['a', 'a & b', 'a | b']) q;
 DROP TABLE rw;
 
+-- documents that all score the same: once k are found, a block with higher TIDs
+-- cannot have a better one
+CREATE TABLE rw AS SELECT g AS id, to_ftsdoc('simple', CASE WHEN g % 2 = 0 THEN 'a x' ELSE 'b x' END) AS d FROM generate_series(1, 40000) g;
+CREATE INDEX rw_i ON rw USING fts (d);
+VACUUM ANALYZE rw;
+SELECT fts_index_df('rw_i', 'a | x'::ftsquery) AS df;
+SELECT sum(rw_reads(q)) > 0 AS warm FROM unnest(ARRAY['a | x', 'a & x']) q;
+SELECT q, rw_reads(q) AS reads FROM unnest(ARRAY['a | x', 'a & x']) q;
+SELECT array_agg(id) AS lowest FROM (SELECT id FROM rw WHERE d @@@ 'a | x'::ftsquery ORDER BY d <=> 'a | x'::ftsquery LIMIT 10) s;
+DROP TABLE rw;
+
 -- The same rows and scores as from scoring everything, for a large segment with
 -- deleted rows, small ones, and pending rows; with lengths in a sidecar, inline,
 -- or both.

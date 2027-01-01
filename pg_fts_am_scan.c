@@ -7392,6 +7392,10 @@ fts_search_windows(WandCursor *cursors, int ncur, int k, const DocidFilter *filt
 
 		if (v->bound < 0.0 || topk_excludes(&ws.top, v->bound))
 			continue;
+		/* a tie goes to the lower TID, and no document here has one */
+		if (ws.top.n == ws.top.k && v->bound == ws.top.threshold &&
+			v->lo > tid_to_docid_s(&ws.top.h[0].tid))
+			continue;
 		CHECK_FOR_INTERRUPTS();
 		window_visit(&ws, v);
 		v->bound = -1.0;
