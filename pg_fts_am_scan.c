@@ -6237,9 +6237,9 @@ fts_search_dense1(WandCursor *c, int k, ScoredTid **out)
 typedef struct BestFirstBlock
 {
 	BlockNumber blk;
-	uint32		off;			/* byte offset of the block header on blk */
 	uint32		nbefore;		/* the term's postings in earlier blocks */
-	uint32		grp;			/* conjunctive path: segment group of the block */
+	uint16		off;			/* byte offset of the block header on blk */
+	uint16		grp;			/* fts_search_bestfirst_n: the block's cursor */
 	uint64		first;			/* first docid of the block */
 	float8		bound;
 } BestFirstBlock;
@@ -6353,7 +6353,7 @@ bestfirst_collect(WandCursor *c, bool tight, BestFirstBlock **out)
 			}
 			mindl = wand_bound_doclen(c, bh->min_doclen);
 			v[n].blk = blk;
-			v[n].off = (uint32) (p - (char *) page);
+			v[n].off = (uint16) (p - (char *) page);
 			v[n].nbefore = (uint32) nread;
 			v[n].grp = 0;
 			v[n].first = ((uint64) bh->first_docid_hi << 32) | bh->first_docid_lo;
@@ -6421,7 +6421,7 @@ fts_search_bestfirst_n(WandCursor *cs, int ncur, int k, ScoredTid **out)
 			for (j = 0; j < n1; j++)
 			{
 				v[nb + j] = one[j];
-				v[nb + j].grp = (uint32) ci;
+				v[nb + j].grp = (uint16) ci;
 			}
 			nb += n1;
 		}
@@ -6515,338 +6515,9 @@ fts_search_bestfirst1(WandCursor *c, int k, ScoredTid **out)
 	return fts_search_bestfirst_n(c, 1, k, out);
 }
 
-/* Position c on the block of hdr[0..n) covering docid lo (or the first block
- * after it), rewinding to the block start so later seeks see every posting. */
-static void
-conj_position(WandCursor *c, const BestFirstBlock *hdr, int n, uint64 lo)
-{
-	if (c->blkcount > 0 && c->docids[0] <= lo && lo <= c->docids[c->blkcount - 1])
-	{
-		c->cur = 0;				/* already decoded: rewind within the block */
-		c->docid = c->docids[0];
-		/* tombstone lookups resume forward only: re-seek at the block start */
-		if (c->tombs != NULL && c->tombs->hasany)
-			bm25_tomb_seek(c->tombs, c->segidx, c->docids[0], &c->tombcursor);
-		return;
-	}
-	{
-		int			a = 0,
-					b = n - 1,
-					j = 0;
-
-		while (a <= b)
-		{
-			int			m = (a + b) / 2;
-
-			if (hdr[m].first <= lo)
-			{
-				j = m;
-				a = m + 1;
-			}
-			else
-				b = m - 1;
-		}
-		c->curblk = hdr[j].blk;
-		c->curoff = hdr[j].off;
-		c->nread = (int) hdr[j].nbefore;
-		wand_load_block(c);
-	}
-	if (c->tombs != NULL && c->tombs->hasany && c->blkcount > 0)
-		bm25_tomb_seek(c->tombs, c->segidx, c->docids[0], &c->tombcursor);
-}
-
-/*
- * fts_search_and_bestfirst (1.11.0): exact top-k for a CONJUNCTIVE query -- a
- * pure AND of plain terms, or a pure phrase chain whose admission the phrase
- * gate decides.  Every match contains every term, and all of a document's
- * postings live in its own segment, so within a segment the blocks of the
- * rarest term (the driver) enumerate every candidate.  A driver block's bound
- * is its own block bound plus, for each other term, the largest bound among
- * that term's blocks overlapping the driver block's docid range [first, next
- * block's first): no document in the range can score more.  The driver blocks
- * of every segment go in one max-heap, visited best-first; the scan stops when
- * the best remaining bound is below the k-th score (strict, as in
- * fts_search_bestfirst1).  In a visited block each driver docid is looked up in
- * the other terms with wand_seek, after each other cursor is positioned on the
- * block covering the range start.  Scores are summed in term order, so a
- * document's score does not depend on visit order.  Returns -1 (caller uses the
- * docid-order paths) if a chain looks inconsistent.  The disjunctive BMW walk
- * this replaces for AND/phrase ranks the bag of words and visits nearly every
- * block of both terms of `united & states`.
- *
- * Kept out of line deliberately (pg_noinline): same code-layout reason as
- * fts_search_dense1 (1.9.1).
- */
-pg_noinline static int
-fts_search_and_bestfirst(WandCursor *cursors, int ncur, int k, BoolGate *gate,
-						 ScoredTid **out)
-{
-	int			nq = gate->nterms;	/* query term ordinals (incl. absent terms) */
-	BestFirstBlock **hdr;
-	int		   *nhdr;
-	int		   *grpstart;		/* group g = cursors grpidx[grpstart[g] ..) */
-	int		   *grpidx;
-	int		   *drv;			/* driver cursor of each group */
-	int			ngrp = 0,
-				ngi = 0,
-				nv = 0,
-				i;
-	uint32		maxseg = 0;
-	BestFirstBlock *v;
-	TopK		best;
-	bool		bad = false;
-
-	for (i = 0; i < ncur; i++)
-		maxseg = Max(maxseg, cursors[i].segidx);
-	hdr = (BestFirstBlock **) palloc0(ncur * sizeof(BestFirstBlock *));
-	nhdr = (int *) palloc0(ncur * sizeof(int));
-	grpstart = (int *) palloc((ncur + 1) * sizeof(int));
-	grpidx = (int *) palloc(Max(ncur, 1) * sizeof(int));
-	drv = (int *) palloc(Max(ncur, 1) * sizeof(int));
-
-	/* one group per segment holding a cursor for EVERY query term; a segment's
-	 * cursors come in term order */
-	{
-		uint32		s;
-
-		for (s = 0; s <= maxseg && !bad; s++)
-		{
-			int			g0 = ngi,
-						t = 0;
-
-			for (i = 0; i < ncur; i++)
-				if (cursors[i].segidx == s)
-				{
-					if (cursors[i].termidx != t)
-						break;	/* a term missing here: no match in s */
-					grpidx[ngi++] = i;
-					t++;
-				}
-			if (t != nq || (i < ncur && cursors[i].segidx == s))
-			{
-				ngi = g0;
-				continue;
-			}
-			grpstart[ngrp] = g0;
-			drv[ngrp] = grpidx[g0];
-			for (i = g0; i < ngi; i++)
-			{
-				int			c = grpidx[i];
-
-				if (cursors[c].df < cursors[drv[ngrp]].df)
-					drv[ngrp] = c;
-				nhdr[c] = bestfirst_collect(&cursors[c], true, &hdr[c]);
-				if (nhdr[c] < 0)
-					bad = true;
-			}
-			if (!bad)
-				nv += nhdr[drv[ngrp]];
-			ngrp++;
-		}
-		grpstart[ngrp] = ngi;
-	}
-	if (bad)
-	{
-		for (i = 0; i < ncur; i++)
-			if (hdr[i] != NULL && nhdr[i] >= 0)
-				pfree(hdr[i]);
-		pfree(hdr);
-		pfree(nhdr);
-		pfree(grpstart);
-		pfree(grpidx);
-		pfree(drv);
-		return -1;
-	}
-
-	/*
-	 * Driver-block bounds: per term, the largest bound among its blocks
-	 * overlapping the driver block's range (the driver's own block for the
-	 * driver), summed in term order -- the order the score below is summed in,
-	 * so the bound is never an ulp below a score it covers.  A term with no
-	 * overlapping block leaves nothing to match: the block is dead (-1).
-	 */
-	v = (BestFirstBlock *) palloc(Max(nv, 1) * sizeof(BestFirstBlock));	/* alloc-ok: one entry per 128 postings of the rarest term */
-	nv = 0;
-	{
-		int			g;
-
-		for (g = 0; g < ngrp; g++)
-		{
-			int			dc = drv[g];
-			BestFirstBlock *dh = hdr[dc];
-			int			nd = nhdr[dc],
-						b0 = nv,
-						gi;
-
-			for (i = 0; i < nd; i++)
-			{
-				v[nv] = dh[i];
-				v[nv].grp = (uint32) g;
-				v[nv].bound = 0.0;
-				nv++;
-			}
-			for (gi = grpstart[g]; gi < grpstart[g + 1]; gi++)
-			{
-				int			oc = grpidx[gi],
-							j = 0;
-				BestFirstBlock *oh = hdr[oc];
-				int			no = nhdr[oc];
-
-				for (i = 0; i < nd; i++)
-				{
-					uint64		lo = dh[i].first,
-								hi = (i + 1 < nd) ? dh[i + 1].first : UINT64_MAX;
-					double		mb = -1.0;
-					int			jj;
-
-					if (v[b0 + i].bound < 0.0)
-						continue;	/* already dead */
-					if (oc == dc)
-						mb = dh[i].bound;
-					else
-					{
-						/* block jj covers [oh[jj].first, oh[jj + 1].first) */
-						while (j + 1 < no && oh[j + 1].first <= lo)
-							j++;
-						for (jj = j; jj < no && oh[jj].first < hi; jj++)
-							mb = Max(mb, oh[jj].bound);
-					}
-					v[b0 + i].bound = (mb < 0.0) ? -1.0 : v[b0 + i].bound + mb;
-				}
-			}
-		}
-	}
-	for (i = nv / 2 - 1; i >= 0; i--)
-		bestfirst_siftdown(v, nv, i);
-	topk_init(&best, k);
-
-	while (nv > 0)
-	{
-		BestFirstBlock top = v[0];
-		int			g = (int) top.grp,
-					dc = drv[g],
-					gi;
-		WandCursor *c = &cursors[dc];
-
-		if (top.bound < 0.0 || top.bound < best.threshold)
-			break;
-		v[0] = v[--nv];
-		bestfirst_siftdown(v, nv, 0);
-		CHECK_FOR_INTERRUPTS();
-		if (nv > 0 && v[0].blk != top.blk)
-			PrefetchBuffer(c->index, MAIN_FORKNUM, v[0].blk);
-		c->curblk = top.blk;
-		c->curoff = top.off;
-		c->nread = (int) top.nbefore;
-		wand_load_block(c);
-		if (c->blkcount == 0)
-			break;				/* concurrent recycle: the generation re-check restarts */
-		if (c->tombs != NULL && c->tombs->hasany)
-			bm25_tomb_seek(c->tombs, c->segidx, c->docids[0], &c->tombcursor);
-		for (gi = grpstart[g]; gi < grpstart[g + 1]; gi++)
-			if (grpidx[gi] != dc)
-				conj_position(&cursors[grpidx[gi]], hdr[grpidx[gi]], nhdr[grpidx[gi]],
-							  c->docids[0]);
-		for (i = 0; i < c->blkcount; i++)
-		{
-			uint64		d = c->docids[i];
-			double		score = 0.0;
-			bool		all = true;
-			ItemPointerData tid;
-
-			if (d < c->docid_lo || d >= c->docid_hi)
-				continue;
-			c->cur = i;
-			c->docid = d;
-			if (wand_cur_own_tombstoned(c))
-				continue;
-			for (gi = grpstart[g]; gi < grpstart[g + 1] && all; gi++)
-			{
-				WandCursor *o = &cursors[grpidx[gi]];
-
-				if (o != c)
-				{
-					wand_seek(o, d);
-					all = (o->docid == d);
-				}
-			}
-			if (!all)
-				continue;
-			for (gi = grpstart[g]; gi < grpstart[g + 1]; gi++)
-				score += wand_contrib_cur(&cursors[grpidx[gi]]);
-			if (score < best.threshold)
-				continue;
-			/* a pure AND is satisfied by presence; a phrase also needs
-			 * adjacency, checked on THIS segment's cursors only (the group is
-			 * in term order, so term t's cursor is grpidx[grpstart[g] + t]) */
-			if (gate->phrase != NULL)
-			{
-				PhraseGate *pg = gate->phrase;
-				WandCursor *pc[FTS_QUERY_MAX_PHRASE_TERMS];
-				int			pt;
-
-				for (pt = 0; pt < pg->npt; pt++)
-					pc[pt] = &cursors[grpidx[grpstart[g] + pg->term[pt]]];
-				if (!phrase_gate_adjacent(pg, pc))
-				{
-					if (pg->unknown)
-						break;	/* the caller discards this and recomputes */
-					continue;
-				}
-			}
-			bm25_docid_to_tid(d, &tid);
-			topk_add(&best, &tid, score);
-		}
-		if (gate->phrase != NULL && gate->phrase->unknown)
-			break;
-	}
-
-	for (i = 0; i < ncur; i++)
-	{
-		if (hdr[i] != NULL)
-			pfree(hdr[i]);
-		if (cursors[i].blkbuf)
-			pfree(cursors[i].blkbuf);
-		if (cursors[i].posbuf)
-			pfree(cursors[i].posbuf);
-		if (cursors[i].posoff)
-			pfree(cursors[i].posoff);
-		cursors[i].blkbuf = NULL;
-		cursors[i].posbuf = NULL;
-		cursors[i].posoff = NULL;
-		bm25_doclen_cursor_free(&cursors[i].doclenc);
-	}
-	pfree(hdr);
-	pfree(nhdr);
-	pfree(grpstart);
-	pfree(grpidx);
-	pfree(drv);
-	pfree(v);
-	return topk_finish(&best, out);
-}
-
 /* GUC (1.11.0): single-term and conjunctive (AND, phrase) ranked queries visit
  * blocks best-first. */
 bool		pg_fts_bestfirst = true;
-
-/* Every document the gate admits contains every query term: a phrase chain,
- * or a pure-boolean query whose operators are all AND. */
-static bool
-bool_gate_conjunctive(const BoolGate *g)
-{
-	uint32		i;
-
-	if (g == NULL)
-		return false;
-	if (g->phrase != NULL)
-		return true;
-	if (g->q == NULL)
-		return false;
-	for (i = 0; i < g->q->nitems; i++)
-		if (g->q->items[i].type != FTS_QI_VAL && g->q->items[i].op != FTS_OP_AND)
-			return false;
-	return true;
-}
 
 /*
  * Can the segment walk admit any document (CHANGELOG 1.14.3, Codeberg #6)?
@@ -6944,61 +6615,798 @@ bool_gate_driver(const BoolGate *g, const WandCursor *cursors, int ncur, bool *d
 }
 
 /*
- * fts_search_driven (ROADMAP I19a, CHANGELOG 1.15.0): exact top-k for a
- * pure-boolean AND whose cheapest required operand (bool_gate_driver) is much
- * smaller than the rest -- `rare & (a | b)`.  The BoolGate walk visits every
- * posting of the OR group there: a gate-rejected pivot never raises the
- * threshold, and with few matches the threshold stays low, so nothing prunes.
- * Here candidates come from the driver's cursors only, in docid order; every
- * other cursor is sought to the candidate, the gate decides membership over
- * the same present[] the walk uses, and the score is summed in term order
- * (sum_term_order) -- so scores, admission and the heap's tie order are the
- * walk's: the same top-k.
+ * Top-k over several terms, a window of docids at a time.
+ *
+ * All the terms' block headers are read first.  They cut each segment's docids
+ * into windows, and no document in a window can score more than the sum of the
+ * terms' largest block bounds there.  The windows with the largest sums are
+ * visited first, which brings the k-th score close to its final value.  Then the
+ * others follow in docid order, without those that cannot beat the k-th score.
+ *
+ * A visit collects candidates and then looks up the other terms for them, one
+ * term at a time, dropping the candidates that cannot reach the k-th score any
+ * more.  The candidates are
+ *	 - the matches, where the caller has computed them (a DocidFilter);
+ *	 - the documents with a term of the operand of an AND that has the fewest
+ *	   postings (bool_gate_driver), or with the rarest word of a phrase; or
+ *	 - the documents with one of the terms that are left after setting aside as
+ *	   many of those with the lowest bounds in the window as cannot reach the
+ *	   k-th score together.  This is MaxScore, with the bounds of the window
+ *	   instead of the whole term's.
+ * A visit works on arrays because the document-at-a-time walks spend most of
+ * their time on finding the next document.
+ *
+ * A candidate's contributions are added up in the order the terms are looked at,
+ * so the sum can differ from its score in the last bits and is compared with a
+ * little slack.  The score itself is always summed in query-term order.
  */
-pg_noinline static int
-fts_search_driven(WandCursor *cursors, int nterms, int k, BoolGate *gate,
-				  const bool *drv, ScoredTid **out)
+#define FTS_WINDOW_BLOCKS	2	/* a window has at most this many blocks of a term */
+#define FTS_WINDOWS_FIRST	32	/* windows visited by bound, before the others */
+/* for the block headers of a query without drivers: half a byte per posting with
+ * the windows */
+#define FTS_WINDOW_MEMORY	(256.0 * 1024 * 1024)
+
+typedef struct WindowTerm
 {
+	WandCursor *c;
+	BestFirstBlock *hdr;		/* all the term's blocks in this segment */
+	int			nhdr;
+	int			from;			/* the block that covers the window's start */
+	int			nblk;			/* how many of the blocks are in the window */
+	int			loaded;			/* the block in c, or -1 */
+	bool		scored;			/* sc is filled for that block */
+	bool		required;		/* every match has this term */
+	bool		excluded;		/* no match has it */
+	bool		driver;			/* the drivers' documents include all matches */
+	double		bound;			/* largest bound in the window; 0 if excluded */
+	double		sc[BM25_BLOCK_SIZE];
+} WindowTerm;
+
+typedef struct WindowSeg
+{
+	WindowTerm *terms;			/* in query-term order, as their cursors */
+	int			n;
+} WindowSeg;
+
+typedef struct Window
+{
+	uint64		lo,
+				hi;				/* docids lo <= d < hi */
+	double		bound;			/* -1 once visited */
+	int			seg;			/* index into WindowScan.seg */
+} Window;
+
+typedef struct WindowScan
+{
+	WindowSeg  *seg;
+	int			nseg;
+	bool		driven;			/* the query has drivers */
+	const DocidFilter *filter;
+	bool		filtered;		/* take the candidates from the filter */
+	BoolGate   *gate;
+	double		slack;
+	bool		byscore;		/* this visit drops candidates mostly by score */
+	double		ntried;			/* candidates of the visits that did not, and */
+	double		nleft;			/* how many of them had all required terms */
+	WindowTerm **order;			/* the window's terms, as they are looked at */
+	double	   *rest;
+	int			maxcand;
+	uint64	   *docid[2];		/* candidates, and a spare pair to merge into */
+	double	   *score[2];
 	TopK		top;
-	int			nq = cursors_nq(cursors, nterms);
-	double	   *acc = (double *) palloc0(Max(nq, 1) * sizeof(double));	/* alloc-ok: nq = query term count */
+} WindowScan;
+
+/* Bring block j of the term into its cursor. */
+static inline void
+window_load(WindowTerm *w, int j)
+{
+	if (w->loaded == j)
+		return;
+	w->c->curblk = w->hdr[j].blk;
+	w->c->curoff = w->hdr[j].off;
+	w->c->nread = (int) w->hdr[j].nbefore;
+	wand_load_block(w->c);
+	w->loaded = j;
+	w->scored = false;
+}
+
+/* Score all postings of the block in the cursor. */
+static void
+window_score_block(WindowTerm *w)
+{
+	WandCursor *c = w->c;
+	uint64		tfs[BM25_BLOCK_SIZE];
 	int			i;
 
-	topk_init(&top, k);
-	for (i = 0; i < nterms; i++)
-		wand_prime(&cursors[i]);
+	if (w->scored || c->blkcount == 0)
+		return;
+	bm25_for_unpack(c->blkbuf + c->tfoff, c->blkcount, tfs);
+	for (i = 0; i < c->blkcount; i++)
+	{
+		double		tf = (double) tfs[i];
+		double		dl = c->has_doclen_col
+			? (double) wand_inline_dl(c, i)
+			: (double) bm25_doclen_cursor_lookup(&c->doclenc, c->docids[i]);
+
+		w->sc[i] = c->idf_k1p1 * tf / (tf + c->k1_1mb + c->k1b_inv_avgdl * dl);
+		Assert(w->sc[i] <= w->hdr[w->loaded].bound);
+	}
+	w->scored = true;
+}
+
+/* The index of the first of n ascending docids that is >= d, or n.  Without a
+ * branch on the docids, which no predictor can guess. */
+static inline int
+window_find(const uint64 *docids, int n, uint64 d)
+{
+	const uint64 *p = docids;
+
+	while (n > 1)
+	{
+		int			half = n / 2;
+
+		p += (p[half - 1] < d) ? half : 0;
+		n -= half;
+	}
+	return (int) (p - docids) + (n == 1 && *p < d);
+}
+
+/* The last block at or after j that starts at or before d, or else j. */
+static inline int
+window_block(const WindowTerm *w, int j, uint64 d)
+{
+	int			step = 1,
+				hi;
+
+	while (j + step < w->nhdr && w->hdr[j + step].first <= d)
+	{
+		j += step;
+		step *= 2;
+	}
+	hi = Min(j + step, w->nhdr);
+	while (hi - j > 1)
+	{
+		int			mid = j + (hi - j) / 2;
+
+		if (w->hdr[mid].first <= d)
+			j = mid;
+		else
+			hi = mid;
+	}
+	return j;
+}
+
+/*
+ * The term's contribution to document d, or 0 if it does not have the term.
+ * d must lie in block j.  The cursor is left on d if it has the term; and it is
+ * never on d if not, which the boolean and phrase gates rely on.
+ */
+static inline double
+window_lookup(WindowTerm *w, int j, uint64 d)
+{
+	WandCursor *c = w->c;
+	int			i;
+
+	window_load(w, j);
+	i = window_find(c->docids, c->blkcount, d);
+	if (i >= c->blkcount || c->docids[i] != d)
+		return 0.0;
+	c->cur = i;
+	c->docid = d;
+	return w->scored ? w->sc[i] : wand_contrib_cur(c);
+}
+
+/* Merge two lists in docid order, adding the scores of a document in both.  As
+ * in window_find, nothing branches on the docids. */
+static int
+window_merge(const uint64 *da, const double *sa, int na,
+			 const uint64 *db, const double *sb, int nb,
+			 uint64 *d, double *s)
+{
+	int			i = 0,
+				j = 0,
+				n = 0;
+
+	while (i < na && j < nb)
+	{
+		uint64		x = da[i],
+					y = db[j];
+		int			a = x <= y,
+					b = y <= x;
+
+		d[n] = Min(x, y);
+		s[n++] = sa[i] * a + sb[j] * b;
+		i += a;
+		j += b;
+	}
+	if (i < na)
+	{
+		memcpy(d + n, da + i, (na - i) * sizeof(uint64));
+		memcpy(s + n, sa + i, (na - i) * sizeof(double));
+		n += na - i;
+	}
+	else if (j < nb)
+	{
+		memcpy(d + n, db + j, (nb - j) * sizeof(uint64));
+		memcpy(s + n, sb + j, (nb - j) * sizeof(double));
+		n += nb - j;
+	}
+	return n;
+}
+
+/* Add the term's documents in the window to the n candidates, with their
+ * contributions or else 0; returns how many there are then. */
+static int
+window_add_term(WindowScan *ws, WindowTerm *w, const Window *win, int n, bool scored)
+{
+	static const double zero[BM25_BLOCK_SIZE] = {0.0};
+	int			j;
+
+	for (j = w->from; j < w->from + w->nblk; j++)
+	{
+		WandCursor *c = w->c;
+		uint64	   *d;
+		double	   *s;
+		int			a,
+					b;
+
+		window_load(w, j);
+		a = window_find(c->docids, c->blkcount, win->lo);
+		b = window_find(c->docids, c->blkcount, win->hi);
+		if (a >= b)
+			continue;
+		if (scored)
+			window_score_block(w);
+		Assert(n + b - a <= ws->maxcand);
+		n = window_merge(ws->docid[0], ws->score[0], n,
+						 c->docids + a, scored ? w->sc + a : zero, b - a,
+						 ws->docid[1], ws->score[1]);
+		d = ws->docid[0];
+		s = ws->score[0];
+		ws->docid[0] = ws->docid[1];
+		ws->score[0] = ws->score[1];
+		ws->docid[1] = d;
+		ws->score[1] = s;
+	}
+	return n;
+}
+
+/*
+ * Look the term up for the n candidates, when the terms to be looked up after it
+ * add up to at most `rest`.  First drops those that cannot reach the k-th score,
+ * and then, if every match has the term, those without it.  Returns how many are
+ * left.
+ */
+static int
+window_probe_term(WindowScan *ws, WindowTerm *w, int n, double rest)
+{
+	uint64	   *d = ws->docid[0];
+	double	   *s = ws->score[0];
+	double		cut = ws->top.threshold * ws->slack;
+	int			m = 0,
+				a = 0,
+				i,
+				j;
+
+	for (i = 0; i < n; i++)
+	{
+		d[m] = d[i];
+		s[m] = s[i];
+		m += (s[i] + w->bound + rest >= cut);
+	}
+	n = m;
+	m = 0;
+	for (j = w->from; j < w->from + w->nblk && a < n; j++)
+	{
+		WandCursor *c = w->c;
+		int			cand[BM25_BLOCK_SIZE],	/* candidates with the term, and */
+					post[BM25_BLOCK_SIZE];	/* their postings in the block */
+		int			nhit = 0,
+					b = n,
+					p = 0;
+
+		a += window_find(d + a, n - a, w->hdr[j].first);
+		if (j + 1 < w->nhdr)
+			b = a + window_find(d + a, n - a, w->hdr[j + 1].first);
+		if (a == b)
+			continue;
+		window_load(w, j);
+		if ((b - a) * 3 < c->blkcount)
+		{
+			/* few candidates: skip ahead in the block */
+			for (i = a; i < b; i++)
+			{
+				uint64		x = d[i];
+
+				while (p + 8 <= c->blkcount && c->docids[p + 7] < x)
+					p += 8;
+				while (p < c->blkcount && c->docids[p] < x)
+					p++;
+				if (p == c->blkcount)
+					break;
+				cand[nhit] = i;
+				post[nhit] = p;
+				nhit += (c->docids[p] == x);
+			}
+		}
+		else
+		{
+			/* step through both, like window_merge */
+			for (i = a; i < b && p < c->blkcount;)
+			{
+				uint64		x = d[i],
+							y = c->docids[p];
+
+				cand[nhit] = i;
+				post[nhit] = p;
+				nhit += (x == y);
+				i += (x <= y);
+				p += (y <= x);
+			}
+		}
+		for (i = 0; i < nhit; i++)
+		{
+			double		x;
+
+			c->cur = post[i];
+			c->docid = d[cand[i]];
+			x = s[cand[i]] + (w->scored ? w->sc[post[i]] : wand_contrib_cur(c));
+			if (!w->required)
+				s[cand[i]] = x;
+			else
+			{
+				d[m] = d[cand[i]];
+				s[m++] = x;
+			}
+		}
+		a = b;
+	}
+	return w->required ? m : n;
+}
+
+/* Is d deleted in the cursor's segment?  Needs no order among the docids. */
+static bool
+window_tombstoned(const WandCursor *c, uint64 d)
+{
+	sm_cursor_t at;
+
+	if (c->tombs == NULL || !c->tombs->hasany || !c->tombs->present[c->segidx])
+		return false;
+	bm25_tomb_seek(c->tombs, c->segidx, d, &at);
+	return sm_contains(&c->tombs->maps[c->segidx], d, &at);
+}
+
+/* Score a candidate exactly and offer it to the top k if it is a match. */
+static void
+window_offer(WindowScan *ws, const WindowSeg *seg, uint64 d)
+{
+	WandCursor *c = seg->terms[0].c;	/* the first of the segment's cursors */
+	double		score = 0.0;
+	ItemPointerData tid;
+	int			i;
+
+	if (d < c->docid_lo || d >= c->docid_hi)
+		return;
+	for (i = 0; i < seg->n; i++)
+	{
+		WindowTerm *w = &seg->terms[i];
+
+		if (w->nblk > 0)
+			score += window_lookup(w, window_block(w, w->from, d), d);
+	}
+	/* a match with none of the terms scores 0: bm25_topk_add_termless */
+	if (score == 0.0 || topk_excludes(&ws->top, score) ||
+		!(ws->filtered || docid_admitted(ws->filter, d)) ||
+		!bmw_gate_admits(ws->gate, c, seg->n, d) ||
+		window_tombstoned(c, d))
+		return;
+	bm25_docid_to_tid(d, &tid);
+	topk_add(&ws->top, &tid, score);
+}
+
+/* Look up order[0 .. todo) for the n candidates and offer what is left.  Returns
+ * how many that is. */
+static int
+window_finish(WindowScan *ws, const WindowSeg *seg, int todo, int n)
+{
+	double		rest = 0.0;
+	int			i;
+
+	for (i = todo - 1; i >= 0; i--)
+	{
+		ws->rest[i] = rest;
+		rest += ws->order[i]->bound;
+	}
+	for (i = 0; i < todo && n > 0; i++)
+		n = window_probe_term(ws, ws->order[i], n, ws->rest[i]);
+	for (i = 0; i < n; i++)
+		if (ws->score[0][i] >= ws->top.threshold * ws->slack)
+			window_offer(ws, seg, ws->docid[0][i]);
+	return n;
+}
+
+/*
+ * Should a be looked up before b?  The one with the higher bound drops more by
+ * score.  Else the required terms come first, rare ones before common ones and
+ * the drivers, which all candidates have, after them.
+ */
+static inline bool
+window_term_before(const WindowScan *ws, const WindowTerm *a, const WindowTerm *b)
+{
+	if (ws->byscore || !(a->required || b->required))
+		return a->bound > b->bound;
+	if (a->required != b->required)
+		return a->required;
+	if (a->driver != b->driver)
+		return b->driver;
+	return a->c->df < b->c->df;
+}
+
+/* Find the term's blocks in the window and their largest bound. */
+static inline void
+window_place(WindowTerm *w, uint64 lo, uint64 hi)
+{
+	int			j;
+
+	if (w->hdr[w->from].first > lo)
+		w->from = 0;
+	w->from = window_block(w, w->from, lo);
+	w->bound = 0.0;
+	for (j = w->from; j < w->nhdr && w->hdr[j].first < hi; j++)
+		if (!w->excluded)
+			w->bound = Max(w->bound, w->hdr[j].bound);
+	w->nblk = j - w->from;
+}
+
+static void
+window_visit(WindowScan *ws, const Window *win)
+{
+	const WindowSeg *seg = &ws->seg[win->seg];
+	bool		full = ws->top.n == ws->top.k;
+	bool		drive = ws->driven;
+	int			nord = 0,
+				ness,
+				n = 0,
+				i,
+				j;
+
+	/*
+	 * Scoring the drivers' postings before the other required terms are found
+	 * pays off when the scores drop candidates, which needs k documents, and
+	 * when many of them have those terms.
+	 */
+	ws->byscore = full && !(drive && ws->nleft * 4 < ws->ntried);
+	for (i = 0; i < seg->n; i++)
+	{
+		WindowTerm *w = &seg->terms[i];
+
+		window_place(w, win->lo, win->hi);
+		if (w->nblk == 0 || w->excluded)
+			continue;
+		for (j = nord++; j > 0 && window_term_before(ws, w, ws->order[j - 1]); j--)
+			ws->order[j] = ws->order[j - 1];
+		ws->order[j] = w;
+	}
+
+	if (ws->filtered)
+	{
+		const DocidFilter *f = ws->filter;
+
+		for (j = window_find(f->docids, f->n, win->lo);
+			 j < f->n && f->docids[j] < win->hi; j += n)
+		{
+			for (n = 0; n < ws->maxcand && j + n < f->n && f->docids[j + n] < win->hi; n++)
+			{
+				ws->docid[0][n] = f->docids[j + n];
+				ws->score[0][n] = 0.0;
+			}
+			CHECK_FOR_INTERRUPTS();
+			window_finish(ws, seg, nord, n);
+		}
+		return;
+	}
+
+	/*
+	 * With k documents found, a candidate must have one of order[0 .. ness).
+	 * Those can have fewer postings than the drivers.
+	 */
+	ness = nord;
+	if (ws->byscore)
+	{
+		double		sum = 0.0;
+		int			more = 0;
+
+		while (ness > 0 &&
+			   sum + ws->order[ness - 1]->bound < ws->top.threshold * ws->slack)
+			sum += ws->order[--ness]->bound;
+		for (i = 0; i < nord; i++)
+			more += (i < ness ? ws->order[i]->nblk : 0) -
+				(ws->order[i]->driver ? ws->order[i]->nblk : 0);
+		drive = drive && more >= 0;
+	}
+	for (i = 0, j = 0; i < nord; i++)
+	{
+		WindowTerm *w = ws->order[i];
+		bool		candidates = drive ? w->driver : i < ness;
+		bool		scored = ws->byscore || !drive;
+
+		if (candidates)
+			n = window_add_term(ws, w, win, n, scored);
+		if (!candidates || !scored)
+			ws->order[j++] = w;
+	}
+	if (drive && !ws->byscore)
+		ws->ntried += n;
+	n = window_finish(ws, seg, j, n);
+	if (drive && !ws->byscore)
+		ws->nleft += n;
+}
+
+/*
+ * Advance to the next window that can have a match, from the one in *win or,
+ * with win->seg = -1, from the start.  Returns false at the end.
+ */
+static bool
+window_next(WindowScan *ws, Window *win)
+{
 	for (;;)
 	{
-		uint64		cand = UINT64_MAX;
-		double		score;
+		WindowSeg  *seg;
+		int			i;
 
-		CHECK_FOR_INTERRUPTS();	/* per candidate; cursor blocks are palloc'd copies, no lock held */
-		for (i = 0; i < nterms; i++)
-			if (drv[cursors[i].termidx] && cursors[i].docid < cand)
-				cand = cursors[i].docid;
-		if (cand == UINT64_MAX)
-			break;
-		for (i = 0; i < nterms; i++)
+		CHECK_FOR_INTERRUPTS();
+		if (win->seg < 0 || win->hi == UINT64_MAX)
 		{
-			if (!drv[cursors[i].termidx])
-				wand_seek(&cursors[i], cand);
-			if (cursors[i].docid == cand)
-				acc[cursors[i].termidx] += wand_contrib_cur(&cursors[i]);
+			if (++win->seg >= ws->nseg)
+				return false;
+			win->hi = 0;
+			for (i = 0; i < ws->seg[win->seg].n; i++)
+				ws->seg[win->seg].terms[i].from = 0;
 		}
-		score = sum_term_order(acc, nq);
-		if ((top.n < top.k || score > top.threshold) &&
-			bmw_gate_admits(gate, cursors, nterms, cand))
+		seg = &ws->seg[win->seg];
+		win->lo = win->hi;
+		win->hi = UINT64_MAX;
+		for (i = 0; i < seg->n; i++)
 		{
-			ItemPointerData tid;
+			WindowTerm *w = &seg->terms[i];
+			int			next;
 
-			bm25_docid_to_tid(cand, &tid);
-			topk_add(&top, &tid, score);
+			if (w->excluded || (ws->driven && !w->driver))
+				continue;
+			w->from = window_block(w, w->from, win->lo);
+			next = w->from + (ws->driven ? 1 : FTS_WINDOW_BLOCKS);
+			if (next < w->nhdr)
+				win->hi = Min(win->hi, w->hdr[next].first);
 		}
-		for (i = 0; i < nterms; i++)
-			if (drv[cursors[i].termidx] && cursors[i].docid == cand)
-				wand_next(&cursors[i]);
+		/* summed in the order of the score, so it is not below one by rounding */
+		win->bound = 0.0;
+		for (i = 0; i < seg->n; i++)
+		{
+			WindowTerm *w = &seg->terms[i];
+
+			window_place(w, win->lo, win->hi);
+			if (w->nblk == 0 && w->required)
+				break;
+			win->bound += w->bound;
+		}
+		if (i < seg->n || win->bound == 0.0)
+			continue;
+		if (ws->filtered)
+		{
+			int			f = window_find(ws->filter->docids, ws->filter->n, win->lo);
+
+			if (f == ws->filter->n || ws->filter->docids[f] >= win->hi)
+				continue;
+		}
+		return true;
 	}
-	for (i = 0; i < nterms; i++)
+}
+
+/*
+ * What the query's structure says about its terms: which are in every match or in
+ * none, and which are the drivers.  Returns whether there are any.
+ */
+static bool
+window_plan(const BoolGate *gate, const WandCursor *cursors, int ncur,
+			bool *required, bool *excluded, bool *driver)
+{
+	FtsQuery	q;
+	int		   *ops,
+			   *start;
+	bool	   *pos;
+	bool		driven;
+	int			nops,
+				vi = 0,
+				i,
+				j;
+
+	if (gate == NULL)
+		return false;
+	if (gate->phrase != NULL)
+	{
+		double	   *df = (double *) palloc0(gate->nterms * sizeof(double));	/* alloc-ok: query term count */
+		int			rarest = 0;
+
+		for (i = 0; i < ncur; i++)
+			df[cursors[i].termidx] += cursors[i].df;
+		for (i = 0; i < gate->nterms; i++)
+		{
+			required[i] = true;
+			if (df[i] < df[rarest])
+				rarest = i;
+		}
+		driver[rarest] = true;
+		pfree(df);
+		return true;
+	}
+	q = gate->q;
+	driven = bool_gate_driver(gate, cursors, ncur, driver) >= 0;
+	ops = (int *) palloc(q->nitems * sizeof(int));	/* alloc-ok: query items */
+	start = (int *) palloc(q->nitems * sizeof(int));	/* alloc-ok: query items */
+	pos = (bool *) palloc(q->nitems * sizeof(bool));	/* alloc-ok: query items */
+	nops = query_and_operands(q, ops, start, pos);
+	for (i = 0; i < (int) q->nitems; i++)
+	{
+		if (q->items[i].type != FTS_QI_VAL)
+			continue;
+		for (j = 0; j < nops; j++)
+		{
+			FtsQueryItem *op = &q->items[ops[j]];
+			int			m;
+
+			if (i < start[ops[j]] || i > ops[j])
+				continue;
+			if (ops[j] == i)
+				required[vi] = true;
+			else if (op->type != FTS_QI_VAL && op->op == FTS_OP_NOT)
+			{
+				/* !(a | b): neither */
+				for (m = start[ops[j]]; m < ops[j]; m++)
+					if (q->items[m].type != FTS_QI_VAL && q->items[m].op != FTS_OP_OR)
+						break;
+				excluded[vi] = (m == ops[j]);
+			}
+		}
+		vi++;
+	}
+	pfree(ops);
+	pfree(start);
+	pfree(pos);
+	return driven;
+}
+
+/*
+ * Returns -1 if a posting chain looks inconsistent or the block headers would
+ * need more than FTS_WINDOW_MEMORY; the caller then walks the postings in docid
+ * order.  The cursors come segment by segment.
+ *
+ * Kept out of line for the reason given at fts_search_dense1.
+ */
+pg_noinline static int
+fts_search_windows(WandCursor *cursors, int ncur, int k, const DocidFilter *filter,
+				   BoolGate *gate, ScoredTid **out)
+{
+	int			nq = (gate != NULL) ? gate->nterms : cursors_nq(cursors, ncur);
+	WindowTerm *terms = (WindowTerm *) palloc(ncur * sizeof(WindowTerm));	/* alloc-ok: query terms x segments */
+	bool	   *required = (bool *) palloc0(nq * sizeof(bool));	/* alloc-ok: query term count */
+	bool	   *excluded = (bool *) palloc0(nq * sizeof(bool));	/* alloc-ok: query term count */
+	bool	   *driver = (bool *) palloc0(nq * sizeof(bool));	/* alloc-ok: query term count */
+	WindowScan	ws;
+	Window	   *win;
+	int			best[FTS_WINDOWS_FIRST];
+	int			nbest = 0,
+				nwin = 0,
+				nblocks = 0,
+				nreq = 0,
+				ngot = 0,
+				ret = -1,
+				i,
+				j;
+	double		total = 0;
+
+	ws.driven = window_plan(gate, cursors, ncur, required, excluded, driver);
+	ws.seg = (WindowSeg *) palloc(ncur * sizeof(WindowSeg));	/* alloc-ok: query terms x segments */
+	ws.nseg = 0;
+	for (i = 0; i < nq; i++)
+		nreq += required[i];
+	for (i = 0; i < ncur; i++)
+	{
+		WindowTerm *w = &terms[i];
+		WindowSeg  *seg;
+
+		w->c = &cursors[i];
+		w->hdr = NULL;
+		w->from = 0;
+		w->loaded = -1;
+		w->required = required[cursors[i].termidx];
+		w->excluded = excluded[cursors[i].termidx];
+		w->driver = driver[cursors[i].termidx];
+		cursors[i].docid = UINT64_MAX;
+		total += cursors[i].df;
+		if (i == 0 || cursors[i].segidx != cursors[i - 1].segidx)
+		{
+			ws.seg[ws.nseg].terms = w;
+			ws.seg[ws.nseg++].n = 0;
+			ngot = 0;
+		}
+		seg = &ws.seg[ws.nseg - 1];
+		seg->n++;
+		ngot += w->required;
+		/* a segment without one of the required terms has no match */
+		if ((i + 1 == ncur || cursors[i + 1].segidx != cursors[i].segidx) && ngot < nreq)
+			ws.nseg--;
+	}
+	if (!ws.driven && total / BM25_BLOCK_SIZE * (sizeof(BestFirstBlock) + sizeof(Window)) > FTS_WINDOW_MEMORY)
+		goto done;
+	for (i = 0; i < ws.nseg; i++)
+		for (j = 0; j < ws.seg[i].n; j++)
+		{
+			WindowTerm *w = &ws.seg[i].terms[j];
+
+			w->nhdr = bestfirst_collect(w->c, true, &w->hdr);
+			if (w->nhdr <= 0)
+			{
+				w->hdr = NULL;
+				goto done;
+			}
+			nblocks += w->nhdr;
+		}
+
+	ws.filter = filter;
+	ws.filtered = filter != NULL && filter->n < total;
+	ws.gate = gate;
+	ws.slack = 1.0 - 4.0 * (nq + 2) * DBL_EPSILON;
+	ws.order = (WindowTerm **) palloc(nq * sizeof(WindowTerm *));	/* alloc-ok: query term count */
+	ws.rest = (double *) palloc(nq * sizeof(double));	/* alloc-ok: query term count */
+	/* see window_next and, for the driven queries, window_visit */
+	ws.maxcand = FTS_WINDOW_BLOCKS * nq * BM25_BLOCK_SIZE;
+	for (i = 0; i < 2; i++)
+	{
+		ws.docid[i] = (uint64 *) palloc(ws.maxcand * sizeof(uint64));	/* alloc-ok: a few blocks per query term */
+		ws.score[i] = (double *) palloc(ws.maxcand * sizeof(double));	/* alloc-ok: a few blocks per query term */
+	}
+	ws.ntried = ws.nleft = 0;
+	topk_init(&ws.top, k);
+	ws.top.unordered = true;
+
+	/* every window starts where a block does, or at the start of a segment; one
+	 * more entry for the call that finds none */
+	win = (Window *) FTS_ALLOC_MAYBE_HUGE((Size) (nblocks + ws.nseg + 1) * sizeof(Window));
+	win[0].seg = -1;
+	while (window_next(&ws, &win[nwin]))
+	{
+		if (nbest < FTS_WINDOWS_FIRST || win[nwin].bound > win[best[nbest - 1]].bound)
+		{
+			for (i = (nbest < FTS_WINDOWS_FIRST) ? nbest++ : nbest - 1;
+				 i > 0 && win[best[i - 1]].bound < win[nwin].bound; i--)
+				best[i] = best[i - 1];
+			best[i] = nwin;
+		}
+		win[nwin + 1] = win[nwin];
+		nwin++;
+	}
+	for (i = 0; i < nbest + nwin; i++)
+	{
+		Window	   *v = (i < nbest) ? &win[best[i]] : &win[i - nbest];
+
+		if (v->bound < 0.0 || topk_excludes(&ws.top, v->bound))
+			continue;
+		CHECK_FOR_INTERRUPTS();
+		window_visit(&ws, v);
+		v->bound = -1.0;
+		if (gate != NULL && gate->phrase != NULL && gate->phrase->unknown)
+			break;				/* the caller discards this and recomputes */
+	}
+	pfree(win);
+
+	for (i = 0; i < 2; i++)
+	{
+		pfree(ws.docid[i]);
+		pfree(ws.score[i]);
+	}
+	pfree(ws.order);
+	pfree(ws.rest);
+	for (i = 0; i < ncur; i++)
 	{
 		if (cursors[i].blkbuf)
 			pfree(cursors[i].blkbuf);
@@ -7011,43 +7419,23 @@ fts_search_driven(WandCursor *cursors, int nterms, int k, BoolGate *gate,
 		cursors[i].posoff = NULL;
 		bm25_doclen_cursor_free(&cursors[i].doclenc);
 	}
-	pfree(acc);
-	return topk_finish(&top, out);
+	ret = topk_finish(&ws.top, out);
+done:
+	for (i = 0; i < ncur; i++)
+		if (terms[i].hdr != NULL)
+			pfree(terms[i].hdr);
+	pfree(terms);
+	pfree(ws.seg);
+	pfree(required);
+	pfree(excluded);
+	pfree(driver);
+	return ret;
 }
-
-/* drive from the AND's cheapest operand when it is at most 1/this of all postings */
-#define BM25_DRIVEN_MAX_FRACTION 8
 
 static int
 fts_search_wand(WandCursor *cursors, int nterms, int k,
 				const DocidFilter *filter, BoolGate *gate, ScoredTid **out)
 {
-	if (filter == NULL && pg_fts_bestfirst && gate != NULL && gate->q != NULL &&
-		gate->phrase == NULL && !bool_gate_conjunctive(gate))
-	{
-		bool	   *drv = (bool *) palloc(Max(gate->nterms, 1) * sizeof(bool));	/* alloc-ok: query term count */
-		double		dcost = bool_gate_driver(gate, cursors, nterms, drv);
-		double		total = 0;
-		int			i;
-
-		for (i = 0; i < nterms; i++)
-			total += cursors[i].df;
-		if (dcost >= 0 && dcost * BM25_DRIVEN_MAX_FRACTION <= total)
-		{
-			int			n = fts_search_driven(cursors, nterms, k, gate, drv, out);
-
-			pfree(drv);
-			return n;
-		}
-		pfree(drv);
-	}
-	if (filter == NULL && pg_fts_bestfirst && bool_gate_conjunctive(gate))
-	{
-		int			n = fts_search_and_bestfirst(cursors, nterms, k, gate, out);
-
-		if (n >= 0)
-			return n;
-	}
 	if (nterms == 1 && filter == NULL && gate == NULL && pg_fts_bestfirst)
 	{
 		int			n = fts_search_bestfirst1(&cursors[0], k, out);
@@ -7061,6 +7449,13 @@ fts_search_wand(WandCursor *cursors, int nterms, int k,
 	{
 		/* one term, a cursor per segment (I12) */
 		int			n = fts_search_bestfirst_n(cursors, nterms, k, out);
+
+		if (n >= 0)
+			return n;
+	}
+	else if (nterms > 0 && pg_fts_bestfirst)
+	{
+		int			n = fts_search_windows(cursors, nterms, k, filter, gate, out);
 
 		if (n >= 0)
 			return n;
@@ -7645,7 +8040,7 @@ bm25_topk_candidates_range(Relation index, FtsQuery q, const FtsRankStats *rs,
 		palloc0(sizeof(BM25DoclenResident) * Max((int) meta.nsegments, 1));
 
 	/* in segment order, a segment's cursors in term order: fts_search_wand and
-	 * fts_search_and_bestfirst take them in groups */
+	 * fts_search_windows take them in groups */
 	for (s = 0; s < meta.nsegments; s++)
 	{
 		const double b = 0.75;

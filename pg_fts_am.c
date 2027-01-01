@@ -40,6 +40,7 @@
 #include "pg_fts.h"
 #include "pg_fts_am.h"
 #include "pg_fts_sm.h"			/* namespaced sparsemap (tombstones, trigrams) */
+#include <float.h>
 #include <math.h>
 #ifdef __GLIBC__
 #include <malloc.h>			/* malloc_trim: return churned arena to the OS (I37) */
