@@ -183,6 +183,89 @@ SELECT sd_scores('gamma', false, 64) = sd_scores('gamma', false, 0) AS shared_of
 (1 row)
 
 RESET pg_fts.shared_doclen;
+-- the budget is for the memory of each backend, not for the shared copy: lengths
+-- larger than it are shared all the same.  Here they take a byte for every row,
+-- 1.1 MB, which is 5 per document.
+CREATE TABLE sd_big (id int, d ftsdoc) WITH (autovacuum_enabled = off);
+INSERT INTO sd_big SELECT g, CASE WHEN g % 154000 = 0 THEN 'rare common'::ftsdoc
+                                  WHEN g % 7 = 0 OR g % 20 = 0 THEN 'common'::ftsdoc END
+FROM generate_series(1, 1100000) g;
+CREATE INDEX sd_big_fts ON sd_big USING fts (d);
+CREATE FUNCTION sd_big_buffers(mb int) RETURNS int LANGUAGE plpgsql AS $$
+DECLARE l text;
+BEGIN
+  PERFORM set_config('pg_fts.doclen_cache_mb', mb::text, false);
+  FOR l IN EXECUTE 'EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, TIMING OFF, SUMMARY OFF)
+    SELECT id FROM sd_big WHERE d @@@ ''rare''::ftsquery AND id % 20 = 0
+    ORDER BY d <=> ''rare''::ftsquery LIMIT 5' LOOP
+    IF l ~ 'Buffers: shared hit=' THEN
+      RETURN substring(l from 'hit=([0-9]+)')::int;
+    END IF;
+  END LOOP;
+END $$;
+CREATE FUNCTION sd_big_copy(OUT state text, OUT over_budget bool) LANGUAGE sql AS $$
+  SELECT state, bytes > 1024 * 1024 FROM fts_shared_doclen_stats()
+  WHERE relfilenumber IN (pg_relation_filenode(to_regclass('sd_big_fts')),
+                          pg_relation_filenode(to_regclass('sd_gaps_fts'))) $$;
+SELECT sd_big_buffers(1) > 0 AS first_scan;
+ first_scan 
+------------
+ t
+(1 row)
+
+SELECT * FROM sd_big_copy();
+ state | over_budget 
+-------+-------------
+ ready | t
+(1 row)
+
+-- a later scan reads what it reads when the budget is no limit
+SELECT sd_big_buffers(1) AS small_budget \gset
+SELECT sd_big_buffers(64) > 0 AS first_scan;
+ first_scan 
+------------
+ t
+(1 row)
+
+SELECT sd_big_buffers(64) = :small_budget AS same_buffers;
+ same_buffers 
+--------------
+ t
+(1 row)
+
+DROP INDEX sd_big_fts;
+-- 20 bytes per document is too much.  The first scan finds that out, later ones
+-- do not look again, and a larger budget does.
+CREATE INDEX sd_gaps_fts ON sd_big USING fts (d) WHERE id % 20 = 0;
+SELECT sd_big_buffers(1) AS first_scan \gset
+SELECT * FROM sd_big_copy();
+ state  | over_budget 
+--------+-------------
+ failed | f
+(1 row)
+
+SELECT sd_big_buffers(1) BETWEEN 1 AND :first_scan - 1 AS fewer_buffers;
+ fewer_buffers 
+---------------
+ t
+(1 row)
+
+SELECT sd_big_buffers(64) > 0 AS larger_budget;
+ larger_budget 
+---------------
+ t
+(1 row)
+
+SELECT * FROM sd_big_copy();
+ state | over_budget 
+-------+-------------
+ ready | t
+(1 row)
+
+RESET pg_fts.doclen_cache_mb;
+DROP FUNCTION sd_big_buffers(int);
+DROP FUNCTION sd_big_copy();
+DROP TABLE sd_big;
 DROP FUNCTION sd_scores(text, bool, int);
 DROP FUNCTION sd_same(text);
 DROP FUNCTION sd_copies();

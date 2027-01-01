@@ -493,11 +493,13 @@ SELECT id FROM docs
     <term><function>fts_shared_doclen_stats()</function></term>
     <listitem>
      <para>
-      One row per document-length array currently published in shared memory
+      One row per document-length array in shared memory
       (see <varname>pg_fts.shared_doclen</varname>): the database and index
       relfilenode it belongs to, the segment's first sidecar block and document
-      count, <literal>state</literal> (<literal>ready</literal> or
-      <literal>building</literal>), <literal>refcnt</literal> (scans currently
+      count, <literal>state</literal> (<literal>ready</literal>,
+      <literal>building</literal>, or <literal>failed</literal>: too large, or no
+      room in shared memory, which is tried again after ten minutes),
+      <literal>refcnt</literal> (scans currently
       reading it), <literal>retired</literal> (its segment has been merged away;
       freed once no scan reads it) and its size in bytes.  For monitoring.
      </para>
@@ -1102,14 +1104,16 @@ SELECT count(*) FROM (
     <term><varname>pg_fts.doclen_cache_mb</varname> (<type>integer</type>, default 64)</term>
     <listitem>
      <para>
-      Per-backend memory, in megabytes, for a resident copy of each index's
-      document lengths (about 2.6 bytes per document), built on the first
-      ranked query after the index's segments change.  With it a document's
-      length is read with two array lookups instead of a page decode.  A
-      segment that does not fit keeps the page-based lookup.  <literal>0</literal>
-      disables it.  The arrays are shared by all backends (see
-      <varname>pg_fts.shared_doclen</varname>), so this budget is per index
-      segment, not per backend.
+      Per-backend memory, in megabytes, for what ranked queries keep about each
+      index.  <literal>0</literal> disables all of it, the shared copies below
+      included.  The largest part is the document lengths (1 byte per document
+      and 4 per heap page): with them in memory a length is read with two array
+      lookups instead of a page decode.  They are normally shared by all
+      backends (see <varname>pg_fts.shared_doclen</varname>), and the shared
+      copy may exceed this budget as long as it takes at most 8 bytes per
+      document.  The budget applies when a backend needs
+      a copy of its own, because sharing is off or shared memory has no room; a
+      segment that does not fit then keeps the page-based lookup.
      </para>
      <para>
       Since 1.12.0 the same budget also holds a per-backend copy of each
@@ -1138,7 +1142,11 @@ SELECT count(*) FROM (
       those copies competed for CPU cache: rare-term ranked throughput fell
       by about a third between 16 and 64 clients.  If shared memory is
       unavailable (for example <filename>/dev/shm</filename> is full) a query
-      silently uses a private copy instead.  Only superusers can change it.
+      silently uses a private copy instead, within
+      <varname>pg_fts.doclen_cache_mb</varname>.  The copies of 100 million
+      documents take about 150 MB, so a container needs more than the usual
+      64 MB of <filename>/dev/shm</filename> for such an index.  Only superusers
+      can change this setting.
      </para>
      <para>
       It is a trade, not a strict improvement.  With as many clients as cores,

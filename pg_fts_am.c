@@ -3491,21 +3491,6 @@ bm25_dictdir_seek(const BM25DoclenDirCache *dc, const BM25DictDir *dd,
 /* the shared-memory copies of the slot arrays (1.10.0) */
 #include "pg_fts_shdoclen.c"
 
-/* shdl_build_fn adapter: build one segment's arrays under the C1 budget */
-static bool
-bm25_doclen_build_slots_shared(Relation index, BlockNumber doclenstart,
-							   uint32 **base, uint8 **byte, BlockNumber *minblk,
-							   uint32 *nblk, Size *nslot)
-{
-	Size		budget = (Size) pg_fts_doclen_cache_mb * 1024 * 1024;
-
-	if (budget > MaxAllocSize)
-		budget = MaxAllocSize;
-	return budget > 0 &&
-		bm25_doclen_build_slots(index, doclenstart, budget, base, byte, minblk,
-								nblk, nslot);
-}
-
 static void
 bm25_doclen_cursor_init(BM25DoclenCursor *c, Relation index, const BM25SegMeta *seg,
 						BM25DoclenDirCache *dc, BM25DoclenResident *res)
@@ -3551,33 +3536,47 @@ bm25_doclen_cursor_init(BM25DoclenCursor *c, Relation index, const BM25SegMeta *
 	 * reference is per call, released with the scan's resource owner, so a
 	 * second cursor of the same segment just bumps the count.  If it cannot be
 	 * had, fall back to a private copy owned by this scan (res->pslot_*), built
-	 * once per scan and segment -- never worse than 1.9's per-backend copy,
-	 * which was built once per backend and generation.
+	 * once per scan and segment.
+	 *
+	 * pg_fts.doclen_cache_mb is for the memory of each backend, so the one copy
+	 * for all of them may be larger, in proportion to the documents it serves.
+	 * More than 8 bytes for each means few documents in a large heap, where
+	 * the arrays are mostly gaps.
 	 */
-	if (c->slot_nblk == 0 && pg_fts_doclen_cache_mb > 0)
+	if (c->slot_nblk == 0 && pg_fts_doclen_cache_mb > 0 && c->dir_n > 0)
 	{
 		const uint32 *sb;
 		const uint8 *sy;
 		BlockNumber smin;
 		uint32		snblk;
+		Size		budget = (Size) pg_fts_doclen_cache_mb * 1024 * 1024;
+		Size		limit = Max(budget, (Size) (8 * seg->ndocs));
+		/* what the arrays take at least, known without decoding the sidecar */
+		Size		least = (Size) seg->ndocs + sizeof(uint32) *
+			(Size) (BM25_DOCID_BLOCK(c->dir_docid[c->dir_n - 1]) -
+					BM25_DOCID_BLOCK(c->dir_docid[0]));
+		BM25ShDoclenGet got = SHDL_GET_TOO_LARGE;
 
-		if (shdl_get(index, seg, bm25_doclen_build_slots_shared, &sb, &sy, &smin, &snblk))
+		if (least <= limit)
+			got = shdl_get(index, seg, limit, &sb, &sy, &smin, &snblk);
+		if (got == SHDL_GET_COPY)
 		{
 			c->slot_base = sb;
 			c->slot_byte = sy;
 			c->slot_minblk = smin;
 			c->slot_nblk = snblk;
 		}
-		else if (res != NULL && pg_fts_shared_doclen)
+		else if (got == SHDL_GET_NONE && least <= budget && res != NULL &&
+				 pg_fts_shared_doclen)
 		{
 			if (!res->pslot_tried)
 			{
 				Size		nslot;
 
 				res->pslot_tried = true;
-				if (!bm25_doclen_build_slots_shared(index, start, &res->pslot_base,
-													&res->pslot_byte, &res->pslot_minblk,
-													&res->pslot_nblk, &nslot))
+				if (!bm25_doclen_build_slots(index, start, budget, &res->pslot_base,
+											 &res->pslot_byte, &res->pslot_minblk,
+											 &res->pslot_nblk, &nslot))
 					res->pslot_nblk = 0;
 			}
 			if (res->pslot_nblk > 0)

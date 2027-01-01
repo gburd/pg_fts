@@ -47,7 +47,7 @@
  *
  * Shape
  * -----
- * One fixed-size control struct in a DSM registry segment ("pg_fts_shdoclen";
+ * One fixed-size control struct in a DSM registry segment (BM25_SHDOCLEN_NAME;
  * no shared_preload_libraries needed): an LWLock and BM25_SHDOCLEN_SLOTS
  * entries.  Each published array is its own pinned DSM segment.  The private
  * per-backend path is always the fallback: no free slot, dsm_create refusing
@@ -65,7 +65,11 @@
 #include "funcapi.h"
 #include "utils/tuplestore.h"
 #include "utils/builtins.h"
+#include "utils/timestamp.h"
 
+/* Change the name with BM25ShDoclenControl: sessions that loaded an older library
+ * before an upgrade keep using theirs until the server is restarted. */
+#define BM25_SHDOCLEN_NAME "pg_fts_shdoclen_2"
 #define BM25_SHDOCLEN_SLOTS 256
 #define BM25_SHDOCLEN_MAGIC 0x46534443	/* "FSDC" */
 
@@ -83,8 +87,20 @@ typedef enum
 {
 	SHDL_FREE = 0,
 	SHDL_BUILDING,
-	SHDL_READY
+	SHDL_READY,
+	SHDL_FAILED					/* no copy could be made: do not try again yet */
 } BM25ShDoclenState;
+
+/* After no room in shared memory, try again this much later. */
+#define BM25_SHDOCLEN_RETRY_MS (10 * 60 * 1000)
+
+/* What shdl_get found. */
+typedef enum
+{
+	SHDL_GET_COPY,
+	SHDL_GET_NONE,				/* no shared copy; one of its own may do */
+	SHDL_GET_TOO_LARGE			/* the arrays exceed the limit */
+} BM25ShDoclenGet;
 
 typedef struct BM25ShDoclenSlot
 {
@@ -96,6 +112,8 @@ typedef struct BM25ShDoclenSlot
 	int			refcnt;			/* scans currently holding this copy */
 	uint64		last_used;		/* control->clock at last acquire (LRU) */
 	bool		retired;		/* its segment was freed: unpin at refcnt 0 */
+	Size		too_large_for;	/* SHDL_FAILED: the limit exceeded, 0 = no room */
+	TimestampTz failed_at;		/* SHDL_FAILED */
 } BM25ShDoclenSlot;
 
 typedef struct BM25ShDoclenControl
@@ -220,10 +238,10 @@ shdl_attach_control(void *arg)
 	BM25ShDoclenControl **out = (BM25ShDoclenControl **) arg;
 
 #if PG_VERSION_NUM >= 190000
-	*out = GetNamedDSMSegment("pg_fts_shdoclen", sizeof(BM25ShDoclenControl),
+	*out = GetNamedDSMSegment(BM25_SHDOCLEN_NAME, sizeof(BM25ShDoclenControl),
 							  shdl_init_control, &found, NULL);
 #else
-	*out = GetNamedDSMSegment("pg_fts_shdoclen", sizeof(BM25ShDoclenControl),
+	*out = GetNamedDSMSegment(BM25_SHDOCLEN_NAME, sizeof(BM25ShDoclenControl),
 							  shdl_init_control, &found);
 	LWLockRegisterTranche((*out)->lock.tranche, "pg_fts_shdoclen");
 #endif
@@ -269,11 +287,12 @@ shdl_key_equal(const BM25ShDoclenKey *a, const BM25ShDoclenKey *b)
 }
 
 /*
- * Free a READY slot (control lock held EXCLUSIVE, refcnt == 0) and return its
- * payload handle, to be passed to dsm_unpin_segment AFTER the control lock is
- * released.  Unpinning takes DynamicSharedMemoryControlLock and can ERROR; doing
- * it outside our lock keeps the lock order one-way (ours is never taken while
- * holding PG's) and means no ERROR can leave our lock held.
+ * Free a READY or FAILED slot (control lock held EXCLUSIVE, refcnt == 0) and
+ * return its payload handle (invalid if FAILED), to be passed to
+ * dsm_unpin_segment AFTER the control lock is released.  Unpinning takes
+ * DynamicSharedMemoryControlLock and can ERROR; doing it outside our lock keeps
+ * the lock order one-way (ours is never taken while holding PG's) and means no
+ * ERROR can leave our lock held.
  */
 static dsm_handle
 shdl_free_slot(BM25ShDoclenSlot *s)
@@ -379,7 +398,7 @@ shdl_retire_segment(Relation index, const BM25SegMeta *seg)
 			s->key.doclenstart != seg->doclenstart || s->key.ndocs != seg->ndocs ||
 			s->key.sumdoclen != seg->sumdoclen)
 			continue;
-		if (s->state == SHDL_READY && s->refcnt == 0)
+		if (s->state != SHDL_BUILDING && s->refcnt == 0)
 			freed[nfreed++] = shdl_free_slot(s);
 		else
 			s->retired = true;	/* BUILDING, or READY with readers */
@@ -546,7 +565,7 @@ shdl_builder_gone(int pid)
 
 /*
  * Pick a slot for a new copy (control lock held EXCLUSIVE): a free one, an
- * abandoned BUILDING one, or the least-recently-used READY copy nobody holds
+ * abandoned BUILDING one, or the least-recently-used other one nobody holds
  * (its payload is unpinned by the caller; backends still mapping it keep their
  * own mapping until their next shdl_get, and none of them holds a reference).  -1 if
  * every slot is in use.
@@ -564,7 +583,7 @@ shdl_claim_slot(BM25ShDoclenControl *c, dsm_handle *evicted)
 		if (s->state == SHDL_FREE ||
 			(s->state == SHDL_BUILDING && shdl_builder_gone(s->builder_pid)))
 			return i;
-		if (s->state == SHDL_READY && s->refcnt == 0 &&
+		if (s->state != SHDL_BUILDING && s->refcnt == 0 &&
 			(victim < 0 || (s->retired && !c->slots[victim].retired) ||
 			 (s->retired == c->slots[victim].retired &&
 			  s->last_used < c->slots[victim].last_used)))
@@ -640,19 +659,15 @@ shdl_do_publish(void *arg)
 }
 
 /*
- * Return the shared copy of one segment's slot arrays, building and
- * publishing it if no backend has yet, or NULL (use the private path).  On
- * success *base / *byte / *minblk / *nblk describe the arrays and the caller's
- * resource owner holds a reference until it is released.
+ * Get the shared copy of one segment's slot arrays, building and publishing it if
+ * no backend has yet.  If that gives SHDL_GET_COPY, *base / *byte / *minblk /
+ * *nblk describe the arrays and the caller's resource owner holds a reference
+ * until it is released; otherwise the caller uses one of the private paths.
  *
- * build_private is the existing per-backend builder for ONE segment; it
- * returns palloc'd arrays (or false: empty or over budget).
- */
-typedef bool (*shdl_build_fn) (Relation index, BlockNumber doclenstart,
-							   uint32 **base, uint8 **byte, BlockNumber *minblk,
-							   uint32 *nblk, Size *nslot);
-
-/*
+ * Arrays larger than `limit` bytes are not built.  That, and a lack of room in
+ * shared memory, is known only after the whole sidecar was decoded, which takes
+ * longer than most scans, so the slot remembers it for every backend.
+ *
  * Kept out of line deliberately (pg_noinline).  shdl_get is the cold half of
  * cursor setup: it runs once per (scan, segment), takes an LWLock, may attach
  * DSM, and on a miss builds and publishes a multi-MB array under a
@@ -665,8 +680,8 @@ typedef bool (*shdl_build_fn) (Relation index, BlockNumber doclenstart,
  * loop whose own code had not changed (see fts_search_dense1), so the cold
  * path is kept out of the hot function's layout on purpose.
  */
-pg_noinline static bool
-shdl_get(Relation index, const BM25SegMeta *seg, shdl_build_fn build,
+pg_noinline static BM25ShDoclenGet
+shdl_get(Relation index, const BM25SegMeta *seg, Size limit,
 		 const uint32 **base, const uint8 **byte, BlockNumber *minblk, uint32 *nblk)
 {
 	BM25ShDoclenControl *c;
@@ -680,7 +695,7 @@ shdl_get(Relation index, const BM25SegMeta *seg, shdl_build_fn build,
 
 	if (!pg_fts_shared_doclen || seg->doclenstart == InvalidBlockNumber ||
 		(c = shdl_control()) == NULL)
-		return false;
+		return SHDL_GET_NONE;
 
 	/* room for the reference BEFORE taking it: nothing between taking the
 	 * refcnt and recording it may fail, or the count would leak */
@@ -699,6 +714,22 @@ shdl_get(Relation index, const BM25SegMeta *seg, shdl_build_fn build,
 		if (c->slots[i].state != SHDL_FREE && !c->slots[i].retired &&
 			shdl_key_equal(&c->slots[i].key, &key))
 			break;
+	if (i < BM25_SHDOCLEN_SLOTS && c->slots[i].state == SHDL_FAILED)
+	{
+		BM25ShDoclenSlot *s = &c->slots[i];
+		bool		too_large = s->too_large_for > 0;
+
+		if (too_large ? limit <= s->too_large_for :
+			!TimestampDifferenceExceeds(s->failed_at, GetCurrentTimestamp(),
+										BM25_SHDOCLEN_RETRY_MS))
+		{
+			s->last_used = ++c->clock;
+			LWLockRelease(&c->lock);
+			return too_large ? SHDL_GET_TOO_LARGE : SHDL_GET_NONE;
+		}
+		(void) shdl_free_slot(s);
+		i = BM25_SHDOCLEN_SLOTS;
+	}
 	if (i < BM25_SHDOCLEN_SLOTS)
 	{
 		if (c->slots[i].state != SHDL_READY)
@@ -709,7 +740,7 @@ shdl_get(Relation index, const BM25SegMeta *seg, shdl_build_fn build,
 			if (gone)
 				c->slots[i].state = SHDL_FREE;
 			LWLockRelease(&c->lock);
-			return false;
+			return SHDL_GET_NONE;
 		}
 		slot = i;
 		handle = c->slots[i].handle;
@@ -732,7 +763,7 @@ shdl_get(Relation index, const BM25SegMeta *seg, shdl_build_fn build,
 	LWLockRelease(&c->lock);
 	shdl_unpin(evicted);
 	if (slot < 0)
-		return false;			/* every slot in use: private path */
+		return SHDL_GET_NONE;	/* every slot in use: private path */
 
 	if (!mine)
 	{
@@ -740,7 +771,7 @@ shdl_get(Relation index, const BM25SegMeta *seg, shdl_build_fn build,
 		if (p == NULL)
 		{
 			shdl_unref_slot(slot, handle);
-			return false;
+			return SHDL_GET_NONE;
 		}
 		shdl_remember(slot, handle);
 	}
@@ -759,8 +790,9 @@ shdl_get(Relation index, const BM25SegMeta *seg, shdl_build_fn build,
 		pub.key = key;
 		PG_TRY();
 		{
-			pub.built = build(index, seg->doclenstart, &pub.base, &pub.byte,
-							  &pub.minblk, &pub.nblk, &pub.nslot);
+			pub.built = bm25_doclen_build_slots(index, seg->doclenstart, limit,
+												&pub.base, &pub.byte, &pub.minblk,
+												&pub.nblk, &pub.nslot);
 		}
 		PG_CATCH();
 		{
@@ -789,11 +821,18 @@ shdl_get(Relation index, const BM25SegMeta *seg, shdl_build_fn build,
 			c->slots[slot].refcnt = 1;
 			c->slots[slot].last_used = ++c->clock;
 		}
+		else if (c->slots[slot].retired)
+			c->slots[slot].state = SHDL_FREE;
 		else
-			c->slots[slot].state = SHDL_FREE;	/* empty, over budget, or no DSM */
+		{
+			c->slots[slot].state = SHDL_FAILED;
+			c->slots[slot].too_large_for = pub.built ? 0 : limit;
+			c->slots[slot].failed_at = GetCurrentTimestamp();
+			c->slots[slot].last_used = ++c->clock;
+		}
 		LWLockRelease(&c->lock);
 		if (p == NULL)
-			return false;
+			return pub.built ? SHDL_GET_NONE : SHDL_GET_TOO_LARGE;
 		shdl_remember(slot, handle);
 		shdl_remember_map(slot, handle);
 	}
@@ -802,7 +841,7 @@ shdl_get(Relation index, const BM25SegMeta *seg, shdl_build_fn build,
 	*byte = (const uint8 *) ((const char *) p + p->byte_off);
 	*minblk = p->minblk;
 	*nblk = p->nblk;
-	return true;
+	return SHDL_GET_COPY;
 }
 
 /*
@@ -839,10 +878,11 @@ fts_shared_doclen_stats(PG_FUNCTION_ARGS)
 		v[1] = ObjectIdGetDatum((Oid) snap[i].key.relnumber);
 		v[2] = Int64GetDatum((int64) snap[i].key.doclenstart);
 		v[3] = Float8GetDatum(snap[i].key.ndocs);
-		v[4] = CStringGetTextDatum(snap[i].state == SHDL_READY ? "ready" : "building");
+		v[4] = CStringGetTextDatum(snap[i].state == SHDL_READY ? "ready" :
+								   snap[i].state == SHDL_FAILED ? "failed" : "building");
 		v[5] = Int32GetDatum(snap[i].refcnt);
 		v[6] = BoolGetDatum(snap[i].retired);
-		v[7] = Int64GetDatum((int64) snap[i].size);
+		v[7] = Int64GetDatum(snap[i].state == SHDL_READY ? (int64) snap[i].size : 0);
 		tuplestore_putvalues(rsinfo->setResult, rsinfo->setDesc, v, n);
 	}
 	PG_RETURN_VOID();
