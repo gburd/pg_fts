@@ -39,7 +39,10 @@
  *	(skipto <= pivot => pivot + 1) whose removal fixed the 1.3.0..1.15.1
  *	wrong top-k (ROADMAP I26, test bmw_block_end); -DTEETH_SUFFIX uses the
  *	1.10.0 suffix sum in MaxScore's essential split (the "film | music |
- *	album | band" wrong top-k, test ranked_exact).  Each must fail.
+ *	album | band" wrong top-k, test ranked_exact).  -DSEEDED starts from a
+ *	top-k that holds a document of another segment; -DTEETH_ORDERED then
+ *	leaves TopK.unordered false, which drops a document that ties with it and
+ *	has the lower TID.  Each TEETH build must fail.
  *
  * IDENTIFICATION
  *	  test/cbmc/traversal_harness.c
@@ -330,6 +333,7 @@ typedef struct TopK
 	int			n;
 	int			k;
 	int			cap;
+	bool		unordered;		/* documents are not offered in TID order */
 	double		threshold;		/* the worst score held once n == k; negative before */
 } TopK;
 
@@ -340,8 +344,18 @@ topk_init(TopK *t, int k)
 	t->k = Max(k, 1);
 	t->n = 0;
 	t->cap = Min(t->k, 256);
+	t->unordered = false;
 	t->h = (ScoredTid *) palloc((Size) t->cap * sizeof(ScoredTid));
 	t->threshold = -1.0;
+}
+/* END VERBATIM */
+
+/* VERBATIM pg_fts_am_scan.c topk_excludes */
+static inline bool
+topk_excludes(const TopK *t, double bound)
+{
+	return t->n == t->k &&
+		(t->unordered ? bound < t->threshold : bound <= t->threshold);
 }
 /* END VERBATIM */
 
@@ -421,16 +435,13 @@ topk_finish(TopK *t, ScoredTid **out)
 
 #ifndef TEETH_PIVOT_CLAMP
 /* VERBATIM pg_fts_am_scan.c fts_search_bmw */
-static int
-fts_search_bmw(WandCursor *cursors, int nterms, int k, const DocidFilter *filter,
-			   BoolGate *gate, ScoredTid **out)
+static void
+fts_search_bmw(WandCursor *cursors, int nterms, TopK *top, const DocidFilter *filter,
+			   BoolGate *gate)
 {
-	TopK		top;
 	int			t;
 	int			nq = cursors_nq(cursors, nterms);
 	double	   *acc = (double *) palloc0(Max(nq, 1) * sizeof(double));	/* alloc-ok: nq = query term count */
-
-	topk_init(&top, k);
 
 	/* prime each cursor with its first page */
 	for (t = 0; t < nterms; t++)
@@ -471,7 +482,7 @@ fts_search_bmw(WandCursor *cursors, int nterms, int k, const DocidFilter *filter
 			if (cursors[i].docid == UINT64_MAX)
 				break;
 			maxsum += cursors[i].max_contrib;
-			if (maxsum > top.threshold || top.n < top.k)
+			if (!topk_excludes(top, maxsum))
 			{
 				pivot_docid = cursors[i].docid;
 				break;
@@ -488,7 +499,7 @@ fts_search_bmw(WandCursor *cursors, int nterms, int k, const DocidFilter *filter
 		 * top-k, so skip the earliest cursor past its current 128-block instead
 		 * of scoring.  Sound because block max_tf >= every tf in the block.
 		 */
-		if (top.n == top.k)
+		if (top->n == top->k)
 		{
 			double		blocksum = 0.0;
 			int			nle = 0;		/* cursors with docid <= pivot */
@@ -505,7 +516,7 @@ fts_search_bmw(WandCursor *cursors, int nterms, int k, const DocidFilter *filter
 					lei = i;
 				}
 			}
-			if (blocksum <= top.threshold)
+			if (topk_excludes(top, blocksum))
 			{
 				/*
 				 * FAST PATH -- exactly one cursor is at/before the pivot AND
@@ -627,13 +638,12 @@ fts_search_bmw(WandCursor *cursors, int nterms, int k, const DocidFilter *filter
 			 * threshold; the traversal and its block-skip math are unchanged
 			 * (the threshold may just stay lower longer, costing pruning only,
 			 * never correctness). */
-			/* a doc that cannot enter a full heap (score <= threshold: the
-			 * later docid loses a tie) never needs the
-			 * gate -- for the lazy phrase gate that skips a positions decode */
-			if ((top.n < top.k || score > top.threshold) &&
+			/* a doc that cannot enter a full heap never needs the gate -- for
+			 * the lazy phrase gate that skips a positions decode */
+			if (!topk_excludes(top, score) &&
 				docid_admitted(filter, pivot_docid) &&
 				bmw_gate_admits(gate, cursors, nterms, pivot_docid))
-				topk_add(&top, &tid, score);
+				topk_add(top, &tid, score);
 
 			/* advance every cursor positioned at the pivot */
 			for (i = 0; i < nterms; i++)
@@ -671,20 +681,16 @@ fts_search_bmw(WandCursor *cursors, int nterms, int k, const DocidFilter *filter
 	}
 
 	pfree(acc);
-	return topk_finish(&top, out);
 }
 /* END VERBATIM */
 #else
-static int
-fts_search_bmw(WandCursor *cursors, int nterms, int k, const DocidFilter *filter,
-			   BoolGate *gate, ScoredTid **out)
+static void
+fts_search_bmw(WandCursor *cursors, int nterms, TopK *top, const DocidFilter *filter,
+			   BoolGate *gate)
 {
-	TopK		top;
 	int			t;
 	int			nq = cursors_nq(cursors, nterms);
 	double	   *acc = (double *) palloc0(Max(nq, 1) * sizeof(double));	/* alloc-ok: nq = query term count */
-
-	topk_init(&top, k);
 
 	/* prime each cursor with its first page */
 	for (t = 0; t < nterms; t++)
@@ -725,7 +731,7 @@ fts_search_bmw(WandCursor *cursors, int nterms, int k, const DocidFilter *filter
 			if (cursors[i].docid == UINT64_MAX)
 				break;
 			maxsum += cursors[i].max_contrib;
-			if (maxsum > top.threshold || top.n < top.k)
+			if (!topk_excludes(top, maxsum))
 			{
 				pivot_docid = cursors[i].docid;
 				break;
@@ -742,7 +748,7 @@ fts_search_bmw(WandCursor *cursors, int nterms, int k, const DocidFilter *filter
 		 * top-k, so skip the earliest cursor past its current 128-block instead
 		 * of scoring.  Sound because block max_tf >= every tf in the block.
 		 */
-		if (top.n == top.k)
+		if (top->n == top->k)
 		{
 			double		blocksum = 0.0;
 			int			nle = 0;		/* cursors with docid <= pivot */
@@ -759,7 +765,7 @@ fts_search_bmw(WandCursor *cursors, int nterms, int k, const DocidFilter *filter
 					lei = i;
 				}
 			}
-			if (blocksum <= top.threshold)
+			if (topk_excludes(top, blocksum))
 			{
 				/*
 				 * FAST PATH -- exactly one cursor is at/before the pivot AND
@@ -883,13 +889,12 @@ fts_search_bmw(WandCursor *cursors, int nterms, int k, const DocidFilter *filter
 			 * threshold; the traversal and its block-skip math are unchanged
 			 * (the threshold may just stay lower longer, costing pruning only,
 			 * never correctness). */
-			/* a doc that cannot enter a full heap (score <= threshold: the
-			 * later docid loses a tie) never needs the
-			 * gate -- for the lazy phrase gate that skips a positions decode */
-			if ((top.n < top.k || score > top.threshold) &&
+			/* a doc that cannot enter a full heap never needs the gate -- for
+			 * the lazy phrase gate that skips a positions decode */
+			if (!topk_excludes(top, score) &&
 				docid_admitted(filter, pivot_docid) &&
 				bmw_gate_admits(gate, cursors, nterms, pivot_docid))
-				topk_add(&top, &tid, score);
+				topk_add(top, &tid, score);
 
 			/* advance every cursor positioned at the pivot */
 			for (i = 0; i < nterms; i++)
@@ -927,17 +932,15 @@ fts_search_bmw(WandCursor *cursors, int nterms, int k, const DocidFilter *filter
 	}
 
 	pfree(acc);
-	return topk_finish(&top, out);
 }
 #endif
 
 #ifndef TEETH_SUFFIX
 /* VERBATIM pg_fts_am_scan.c fts_search_maxscore */
-static int
-fts_search_maxscore(WandCursor *cursors, int nterms, int k,
-					const DocidFilter *filter, BoolGate *gate, ScoredTid **out)
+static void
+fts_search_maxscore(WandCursor *cursors, int nterms, TopK *top,
+					const DocidFilter *filter, BoolGate *gate)
 {
-	TopK		top;
 	double	   *suffix;			/* suffix[i] = sum of max_contrib over [0, i) (a
 								 * prefix sum; name kept for the diff) */
 	int			t,
@@ -947,7 +950,6 @@ fts_search_maxscore(WandCursor *cursors, int nterms, int k,
 	int			nq = cursors_nq(cursors, nterms);
 	double	   *acc = (double *) palloc0(Max(nq, 1) * sizeof(double));	/* alloc-ok: nq = query term count */
 
-	topk_init(&top, k);
 	suffix = (double *) palloc((nterms + 1) * sizeof(double));	/* alloc-ok: nterms = query term count */
 
 	for (t = 0; t < nterms; t++)
@@ -986,16 +988,12 @@ fts_search_maxscore(WandCursor *cursors, int nterms, int k,
 		CHECK_FOR_INTERRUPTS();	/* per document-at-a-time step; cursor blocks are palloc'd copies, no lock held */
 
 		/* recompute the essential boundary from the current threshold: the
-		 * longest low-impact prefix whose max_contrib sum <= threshold is
-		 * non-essential */
-		if (top.n == top.k)
-		{
-			/* terms [0, first_essential] together cannot beat the threshold:
-			 * a document containing only those terms cannot enter the top-k */
-			while (first_essential < nterms &&
-				   suffix[first_essential + 1] <= top.threshold)
-				first_essential++;
-		}
+		 * longest low-impact prefix whose max_contrib sum cannot beat it is
+		 * non-essential, because a document containing only those terms cannot
+		 * enter the top-k */
+		while (first_essential < nterms &&
+			   topk_excludes(top, suffix[first_essential + 1]))
+			first_essential++;
 
 		/* smallest docid among essential cursors drives the iteration */
 		for (i = first_essential; i < nterms; i++)
@@ -1019,7 +1017,7 @@ fts_search_maxscore(WandCursor *cursors, int nterms, int k,
 		/* early-exit check: essential score + every non-essential term's max
 		 * (prefix sum over [0, first_essential)) <= threshold => cand cannot
 		 * make the top-k, skip the non-essential lookups */
-		if (top.n == top.k && score + suffix[first_essential] <= top.threshold)
+		if (topk_excludes(top, score + suffix[first_essential]))
 			(void) sum_term_order(acc, nq);	/* clears acc */
 		else
 		{
@@ -1038,14 +1036,14 @@ fts_search_maxscore(WandCursor *cursors, int nterms, int k,
 			 * and never raises the threshold.  The essential/non-essential
 			 * traversal (incl. the non-essential seeks above) is unchanged --
 			 * only heap insertion is gated. */
-			if ((top.n < top.k || score > top.threshold) &&
+			if (!topk_excludes(top, score) &&
 				docid_admitted(filter, cand) &&
 				bmw_gate_admits(gate, cursors, nterms, cand))
 			{
 				ItemPointerData tid;
 
 				bm25_docid_to_tid(cand, &tid);
-				topk_add(&top, &tid, score);
+				topk_add(top, &tid, score);
 			}
 		}
 
@@ -1070,15 +1068,13 @@ fts_search_maxscore(WandCursor *cursors, int nterms, int k,
 	}
 
 	pfree(acc);
-	return topk_finish(&top, out);
 }
 /* END VERBATIM */
 #else
-static int
-fts_search_maxscore(WandCursor *cursors, int nterms, int k,
-					const DocidFilter *filter, BoolGate *gate, ScoredTid **out)
+static void
+fts_search_maxscore(WandCursor *cursors, int nterms, TopK *top,
+					const DocidFilter *filter, BoolGate *gate)
 {
-	TopK		top;
 	double	   *suffix;			/* suffix[i] = sum of max_contrib over [0, i) (a
 								 * prefix sum; name kept for the diff) */
 	int			t,
@@ -1088,7 +1084,6 @@ fts_search_maxscore(WandCursor *cursors, int nterms, int k,
 	int			nq = cursors_nq(cursors, nterms);
 	double	   *acc = (double *) palloc0(Max(nq, 1) * sizeof(double));	/* alloc-ok: nq = query term count */
 
-	topk_init(&top, k);
 	suffix = (double *) palloc((nterms + 1) * sizeof(double));	/* alloc-ok: nterms = query term count */
 
 	for (t = 0; t < nterms; t++)
@@ -1127,16 +1122,12 @@ fts_search_maxscore(WandCursor *cursors, int nterms, int k,
 		CHECK_FOR_INTERRUPTS();	/* per document-at-a-time step; cursor blocks are palloc'd copies, no lock held */
 
 		/* recompute the essential boundary from the current threshold: the
-		 * longest low-impact prefix whose max_contrib sum <= threshold is
-		 * non-essential */
-		if (top.n == top.k)
-		{
-			/* terms [0, first_essential] together cannot beat the threshold:
-			 * a document containing only those terms cannot enter the top-k */
-			while (first_essential < nterms &&
-				   suffix[first_essential + 1] <= top.threshold)
-				first_essential++;
-		}
+		 * longest low-impact prefix whose max_contrib sum cannot beat it is
+		 * non-essential, because a document containing only those terms cannot
+		 * enter the top-k */
+		while (first_essential < nterms &&
+			   topk_excludes(top, suffix[first_essential + 1]))
+			first_essential++;
 
 		/* smallest docid among essential cursors drives the iteration */
 		for (i = first_essential; i < nterms; i++)
@@ -1160,7 +1151,7 @@ fts_search_maxscore(WandCursor *cursors, int nterms, int k,
 		/* early-exit check: essential score + every non-essential term's max
 		 * (prefix sum over [0, first_essential)) <= threshold => cand cannot
 		 * make the top-k, skip the non-essential lookups */
-		if (top.n == top.k && score + suffix[first_essential] <= top.threshold)
+		if (topk_excludes(top, score + suffix[first_essential]))
 			(void) sum_term_order(acc, nq);	/* clears acc */
 		else
 		{
@@ -1179,14 +1170,14 @@ fts_search_maxscore(WandCursor *cursors, int nterms, int k,
 			 * and never raises the threshold.  The essential/non-essential
 			 * traversal (incl. the non-essential seeks above) is unchanged --
 			 * only heap insertion is gated. */
-			if ((top.n < top.k || score > top.threshold) &&
+			if (!topk_excludes(top, score) &&
 				docid_admitted(filter, cand) &&
 				bmw_gate_admits(gate, cursors, nterms, cand))
 			{
 				ItemPointerData tid;
 
 				bm25_docid_to_tid(cand, &tid);
-				topk_add(&top, &tid, score);
+				topk_add(top, &tid, score);
 			}
 		}
 
@@ -1211,7 +1202,6 @@ fts_search_maxscore(WandCursor *cursors, int nterms, int k,
 	}
 
 	pfree(acc);
-	return topk_finish(&top, out);
 }
 #endif
 
@@ -1219,6 +1209,9 @@ fts_search_maxscore(WandCursor *cursors, int nterms, int k,
 
 static WandCursor cs[NT];
 static int	contrib[NT][ND + 1];	/* contrib[t][d] > 0 iff term t is in doc d */
+
+/* even, so that the document of the other segment (SEEDED) can lie anywhere */
+#define DOCID(d) ((uint64) (d) * 2)
 
 /* any posting configuration, any sound block and term bounds */
 static void
@@ -1246,7 +1239,7 @@ nondet_postings(void)
 
 				__CPROVER_assume(v >= 1 && v <= CMAX);
 				contrib[t][d] = v;
-				c->pdoc[c->np] = (uint64) d;
+				c->pdoc[c->np] = DOCID(d);
 				c->pcontrib[c->np] = v;
 				c->np++;
 			}
@@ -1276,12 +1269,15 @@ nondet_postings(void)
 /* brute force: every document, score = sum in term order, sorted by
  * cmp_scored_desc; the first min(k, n) */
 static int
-reference_topk(int k, ScoredTid *ref)
+reference_topk(int k, const ScoredTid *seed, ScoredTid *ref)
 {
-	ScoredTid	all[ND];
+	ScoredTid	all[ND + 1];
 	int			n = 0,
 				d,
 				t;
+
+	if (seed != NULL)
+		all[n++] = *seed;
 
 	for (d = 1; d <= ND; d++)
 	{
@@ -1296,7 +1292,7 @@ reference_topk(int k, ScoredTid *ref)
 			}
 		if (any)
 		{
-			all[n].tid.d = (uint64) d;
+			all[n].tid.d = DOCID(d);
 			all[n].score = s;
 			n++;
 		}
@@ -1315,19 +1311,44 @@ reference_topk(int k, ScoredTid *ref)
 #define K 1
 #endif
 
+/*
+ * With SEEDED the top-k already holds a document of an earlier segment, as in
+ * fts_search_wand's walk over several segments: any score, and a TID anywhere
+ * among this segment's, so TIDs do not arrive in order.
+ */
 static void
-check(int (*search) (WandCursor *, int, int, const DocidFilter *, BoolGate *, ScoredTid **))
+check(void (*search) (WandCursor *, int, TopK *, const DocidFilter *, BoolGate *))
 {
 	ScoredTid	ref[K];
 	ScoredTid  *got;
 	const int	k = K;
+	TopK		top;
+	ScoredTid  *seedp = NULL;
 	int			nref,
 				ngot,
 				i;
 
 	nondet_postings();
-	nref = reference_topk(k, ref);
-	ngot = search(cs, NT, k, NULL, NULL, &got);
+	topk_init(&top, k);
+#ifdef SEEDED
+	{
+		static ScoredTid seed;
+		int			at = nondet_u8();
+
+		__CPROVER_assume(at >= 0 && at <= ND);
+		seed.tid.d = DOCID(at) + 1;
+		seed.score = nondet_u8();
+		__CPROVER_assume(seed.score >= 1 && seed.score <= NT * CMAX);
+		topk_add(&top, &seed.tid, seed.score);
+#ifndef TEETH_ORDERED
+		top.unordered = true;
+#endif
+		seedp = &seed;
+	}
+#endif
+	nref = reference_topk(k, seedp, ref);
+	search(cs, NT, &top, NULL, NULL);
+	ngot = topk_finish(&top, &got);
 	__CPROVER_assert(ngot == nref, "top-k count == reference");
 	for (i = 0; i < nref && i < ngot; i++)
 	{
