@@ -1587,8 +1587,8 @@ _PG_init(void)
 							PGC_USERSET, 0, NULL, NULL, NULL);
 
 	DefineCustomIntVariable("pg_fts.build_mem_ceiling_mb",
-							"Per-participant build flush-budget growth ceiling (MB); 0 = 2*maintenance_work_mem.",
-							"Raise to trade RAM for fewer, larger segments on a very large build so its segment count stays under the cap. Peak build memory is about (max_parallel_maintenance_workers + 1) * this. 0 keeps the memory-safe default ceiling.",
+							"Memory (MB) each participant of an index build may fill before it writes a segment; 0 = twice its share of maintenance_work_mem.",
+							"Raise to trade memory for fewer, larger segments on a very large build. Peak build memory is then about (max_parallel_maintenance_workers + 1) * this.",
 							&pg_fts_build_mem_ceiling_mb,
 							0, 0, INT_MAX,
 							PGC_USERSET, GUC_UNIT_MB, NULL, NULL, NULL);

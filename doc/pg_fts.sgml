@@ -757,7 +757,10 @@ SELECT * FROM messages
 
   <para>
    <emphasis role="bold">Memory.</emphasis> Peak build memory is bounded by
-   roughly <literal>shared_buffers + (max_parallel_maintenance_workers + 1) x 2 x maintenance_work_mem</literal>.
+   roughly <literal>shared_buffers + 2 x maintenance_work_mem</literal>, which the
+   participants of a parallel build share.  Each may use at least 64&nbsp;MB, and
+   more if the table would otherwise need more than the 128 segments that an
+   index can have.
    Size <varname>maintenance_work_mem</varname> and
    <varname>max_parallel_maintenance_workers</varname> so that figure fits your
    host (and any cgroup <literal>MemoryMax</literal>).  A larger
@@ -1192,8 +1195,8 @@ SELECT count(*) FROM (
     <listitem>
      <para>
       How far, in megabytes, an index build may let each participant's buffer
-      grow before it writes a segment.  <literal>0</literal> means twice
-      <varname>maintenance_work_mem</varname>.  Raise it on a very large build to
+      grow before it writes a segment.  <literal>0</literal> means twice its
+      share of <varname>maintenance_work_mem</varname>.  Raise it on a very large build to
       get fewer, larger segments; peak build memory is about
       (<varname>max_parallel_maintenance_workers</varname> + 1) times this value.
      </para>

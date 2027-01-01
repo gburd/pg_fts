@@ -310,6 +310,10 @@ typedef struct BM25BuildState
 								 * so the flush count stays far under
 								 * BM25_MAX_SEGMENTS (0 = use the default) */
 	int			nflushes;		/* segments this participant has flushed so far */
+	int			nparticipants;	/* of a parallel build, which share
+								 * maintenance_work_mem; else 1 */
+	ParallelBlockTableScanDesc pscan;	/* of a parallel build, else NULL */
+	double		flushed;		/* memory that all flushes so far had filled */
 } BM25BuildState;
 
 /* Must order terms as merge_cmp_term() does. */
@@ -606,6 +610,7 @@ static bool bm25_meta_add_segment(Relation index, const BM25SegMeta *seg,
 								  BM25PendingClear *pc);
 static void bm25_add_segment_with_room(Relation index, const BM25SegMeta *seg,
 									   BM25PendingClear *pc);
+static void bm25_read_meta(Relation index, BM25MetaPageData *out);
 static void bm25_free_page(Relation index, BlockNumber blk);
 static bool bm25_page_recyclable(Relation index, Page page);
 static bool bm25_page_is_free(Page page);
@@ -614,72 +619,51 @@ static void bm25_free_chain(Relation index, BlockNumber blk);
 static void bm25_free_segment(Relation index, const BM25SegMeta *seg);
 
 /*
- * Memory budget for the in-memory build state before it is flushed to a
- * segment.  A very large CREATE INDEX would otherwise accumulate the whole
- * corpus's terms + postings in bs->ctx and exhaust memory; instead, once the
- * build context grows past this, we write the accumulated terms as a segment
- * and start fresh.  Derived from maintenance_work_mem (bounded so a small
- * setting still makes progress).  The later size-tiered merge compacts the
- * resulting segments.
+ * Memory that one participant of a build may fill before it writes a segment.
+ * The participants of a parallel build share maintenance_work_mem, as in core.
+ * The floor keeps a small setting from writing very many segments.
  */
 static Size
-bm25_build_mem_budget(void)
+bm25_build_mem_budget(const BM25BuildState *bs)
 {
-	Size		budget = (Size) maintenance_work_mem * (Size) 1024;
+	Size		budget = (Size) maintenance_work_mem * (Size) 1024 / Max(bs->nparticipants, 1);
 
-	if (budget < (Size) 32 * 1024 * 1024)
-		budget = (Size) 32 * 1024 * 1024;	/* floor: 32MB */
-	return budget;
+	return Max(budget, (Size) 32 * 1024 * 1024);
 }
 
 /*
- * Ceiling the per-participant flush budget may grow to.  Default (GUC == 0) is
- * 2 * maintenance_work_mem -- the memory-safe cap from 1.0.6 that prevents a
- * geometrically-doubling budget from driving a parallel build into swap death.
- * When pg_fts.build_mem_ceiling_mb > 0 the operator raises the ceiling to trade
- * RAM for fewer, larger segments (so a huge build stays under the segment cap);
- * peak build memory is ~(workers+1) * ceiling.  Never below 2*mwm so setting a
- * small value can't make the build flush more often than the default.
- */
-static Size
-bm25_build_mem_ceiling(void)
-{
-	Size		default_ceiling = (Size) 2 *bm25_build_mem_budget();
-	Size		guc_ceiling;
-
-	if (pg_fts_build_mem_ceiling_mb <= 0)
-		return default_ceiling;
-	guc_ceiling = (Size) pg_fts_build_mem_ceiling_mb * 1024 * 1024;
-	return guc_ceiling > default_ceiling ? guc_ceiling : default_ceiling;
-}
-
-/*
- * Bound a build participant's flush-segment count without merging mid-build.
+ * How far that budget may grow (see bm25_build_flush_segment): to twice its size,
+ * or to pg_fts.build_mem_ceiling_mb if that is more.
  *
- * Each participant (the serial builder, or the leader + each parallel worker)
- * flushes an in-memory segment every time its accumulator reaches the flush
- * budget, plus one residual at the end.  All participants append into the same
- * fixed BM25_MAX_SEGMENTS metapage directory, so a large build could otherwise
- * overflow it (bm25_meta_add_segment errors) even though the data is fine and
- * merges to a single segment at the end.  A parallel worker cannot merge
- * mid-build to reclaim slots -- it runs while IsInParallelMode() and the
- * metapage swap is single-writer only -- so instead each participant caps its
- * own flush count by DOUBLING its budget every BM25_BUILD_FLUSHES_PER_TIER
- * flushes, UP TO A CEILING of 2 * maintenance_work_mem.  The doubling keeps the
- * flush (segment) count low on a huge build; the ceiling keeps peak MEMORY
- * bounded -- memory is the hard limit (exhausting it degrades the host),
- * segment-count overflow is a clean error backstopped by BM25_MAX_SEGMENTS.
- * With the cap a participant of total in-memory volume V flushes about
- *   V / (2 * maintenance_work_mem) + O(BM25_BUILD_FLUSHES_PER_TIER) rampup
- * segments, which stays well under the cap for realistic corpora, while peak
- * memory is bounded to (max_parallel_maintenance_workers + 1) * 2 * mwm.  An
- * UNcapped budget (2GB->4->8->16->32GB ...) instead let a participant grow to
- * tens of GB before flushing, driving a real 1.8M-doc / 19GB build into swap
- * death several hours in.  This needs no up-front size estimate (the in-memory
- * arena / heap-bytes ratio varies with the data), touches only this
- * participant's own state (parallel-safe), and never falls below the operator's
- * maintenance_work_mem for the first tier.  BM25_MAX_SEGMENTS stays as the hard
- * backstop.
+ * All participants of a parallel build write into one directory of
+ * BM25_MAX_SEGMENTS entries, and cannot merge to make room: a full directory is
+ * an error that throws the build away.  So it is more if the rest of the table
+ * would not fit, going by what this participant has filled so far.  Each one
+ * needs a last entry when the scan ends, and a quarter of the others is spare.
+ */
+static Size
+bm25_build_mem_ceiling(const BM25BuildState *bs, uint32 nsegments)
+{
+	Size		ceiling = Max(2 * bm25_build_mem_budget(bs),
+							  (Size) Max(pg_fts_build_mem_ceiling_mb, 0) * 1024 * 1024);
+
+	if (bs->pscan != NULL)
+	{
+		double		total = Max((double) bs->pscan->phs_nblocks, 1);
+		double		done = Min((double) pg_atomic_read_u64(&bs->pscan->phs_nallocated), total);
+		double		left = bs->flushed * (total - done) / Max(done, 1);
+		double		entries = (BM25_MAX_SEGMENTS - (double) nsegments) / bs->nparticipants - 1;
+
+		ceiling = Max(ceiling, (Size) (left / Max(entries * 0.75, 1)));
+	}
+	return ceiling;
+}
+
+/*
+ * A participant doubles its budget after this many flushes, so that the number of
+ * segments of a very large build stays low.  The ceiling is what bounds memory:
+ * without one the budget once grew to tens of GB per participant and drove a
+ * build of 1.8M documents into swap.
  */
 #define BM25_BUILD_FLUSHES_PER_TIER 8
 
@@ -752,32 +736,21 @@ bm25_build_flush_segment(Relation index, BM25BuildState *bs)
 	elog(LOG, "pg_fts build: index \"%s\": flushed segment (%u terms, %.0f docs); %d segments so far",
 		 RelationGetRelationName(index), seg.nterms, bs->ndocs, bs->nflushes + 1);
 
-	/*
-	 * Grow the flush budget geometrically so this participant's flush count
-	 * stays far under BM25_MAX_SEGMENTS on a huge build, but CAP it at
-	 * 2 * maintenance_work_mem so peak build memory stays bounded.  The cap is
-	 * the hard limit: memory exhaustion crashes/degrades the host, whereas
-	 * exceeding the segment count is a clean error (bm25_meta_add_segment) with
-	 * the end-of-build merge collapsing to one segment.  Uncapped doubling
-	 * (2GB -> 4 -> 8 -> 16 -> 32GB ...) let bs->ctx grow to tens of GB before a
-	 * flush; with the leader + max_parallel_maintenance_workers each holding its
-	 * own budget, peak memory is (workers+1) * budget, so an uncapped budget
-	 * drove a real 1.8M-doc / 19GB build into swap death several hours in (once
-	 * participants crossed into the 16GB+ tier).  At the 2*mwm cap a
-	 * per-participant build of accumulated in-memory volume V flushes about
-	 * V/(2*mwm) + a few rampup segments; for realistic corpora that stays well
-	 * under BM25_MAX_SEGMENTS, and peak memory is bounded to
-	 * (workers+1) * 2 * maintenance_work_mem.
-	 *
-	 * Note: peak build memory is (max_parallel_maintenance_workers + 1) times
-	 * this budget -- size maintenance_work_mem with that multiplier in mind.
-	 */
-	if (bs->flush_budget == 0)
-		bs->flush_budget = bm25_build_mem_budget();
 	bs->nflushes++;
-	if (bs->nflushes % BM25_BUILD_FLUSHES_PER_TIER == 0 &&
-		bs->flush_budget < bm25_build_mem_ceiling())
-		bs->flush_budget *= 2;
+	bs->flushed += MemoryContextMemAllocated(bs->ctx, true);
+	{
+		BM25MetaPageData meta;
+		Size		ceiling;
+
+		bm25_read_meta(index, &meta);
+		ceiling = bm25_build_mem_ceiling(bs, meta.nsegments);
+		if (bs->flush_budget == 0)
+			bs->flush_budget = bm25_build_mem_budget(bs);
+		if (bs->flush_budget < ceiling &&
+			(bs->nflushes % BM25_BUILD_FLUSHES_PER_TIER == 0 ||
+			 ceiling > 2 * bm25_build_mem_budget(bs)))
+			bs->flush_budget = Min(bs->flush_budget * 2, ceiling);
+	}
 
 	/* reset: free everything in the build context and start a fresh segment */
 	MemoryContextReset(bs->ctx);
@@ -818,7 +791,7 @@ bm25_build_callback(Relation index, ItemPointer tid, Datum *values,
 	 */
 	if (bs->nterms > 0 &&
 		MemoryContextMemAllocated(bs->ctx, true) >=
-		(bs->flush_budget ? bs->flush_budget : bm25_build_mem_budget()))
+		(bs->flush_budget ? bs->flush_budget : bm25_build_mem_budget(bs)))
 		bm25_build_flush_segment(index, bs);
 
 	old = MemoryContextSwitchTo(bs->ctx);
@@ -1412,14 +1385,9 @@ typedef enum BM25AllocMode
  * Defined here, registered in _PG_init (pg_fts_customscan.c). */
 int			pg_fts_build_collapse_max_mb = 4096;
 
-/* GUC: per-participant flush-budget growth ceiling, in MB.  0 = keep the safe
- * default ceiling of 2 * maintenance_work_mem (unchanged behavior).  When set
- * larger, a build lets each participant's flush budget grow up to this, so a
- * large corpus flushes FEWER, LARGER segments and the live segment count stays
- * well under BM25_MAX_SEGMENTS (which would otherwise abort a very large
- * parallel build).  Peak build memory is about (max_parallel_maintenance_workers
- * + 1) * this ceiling -- size it against available RAM.  Defined here,
- * registered in _PG_init (pg_fts_customscan.c). */
+/* GUC: how far, in MB, one build participant's flush budget may grow if that is
+ * more than the default (bm25_build_mem_ceiling), to get fewer and larger
+ * segments.  Registered in _PG_init (pg_fts_customscan.c). */
 int			pg_fts_build_mem_ceiling_mb = 0;
 
 static int
@@ -1897,51 +1865,62 @@ typedef struct BM25PostingSort
 	ItemPointerData tid;
 }			BM25PostingSort;
 
-/* the most ascending runs bm25_write_postings merges instead of sorting */
-#define BM25_MERGE_MAX_RUNS 64
+/* the most ascending runs bm25_write_postings merges instead of sorting; more
+ * than one for each of BM25_MAX_SEGMENTS inputs of a merge */
+#define BM25_MERGE_MAX_RUNS 1024
 
 /*
- * Merge the nruns ascending docid runs of v[0..n) into a new array (pfree'ing
- * v).  A linear scan over the run heads picks the minimum: nruns is small
- * (<= BM25_MERGE_MAX_RUNS) and it beats a heap at the usual 2-8.  Equal docids
- * keep run order, as a stable sort would; qsort's order among equal docids is
- * unspecified, and a term has one posting per document, so there are none.
+ * Merge the nruns ascending docid runs of v[0..n), in pairs until one is left.
+ * Returns the sorted array, v or a new one, and frees the other.  Equal docids
+ * keep run order, as a stable sort would; a term has one posting per document,
+ * so there are none.
  */
 static BM25PostingSort *
 bm25_merge_runs(BM25PostingSort *v, int n, int nruns)
 {
-	int			head[BM25_MERGE_MAX_RUNS],
-				end[BM25_MERGE_MAX_RUNS];
+	int			start[BM25_MERGE_MAX_RUNS + 1];
 	int			r = 0,
-				i,
-				o;
+				i;
 	BM25PostingSort *out;
 
 	out = (BM25PostingSort *) ((Size) n * sizeof(BM25PostingSort) > MaxAllocSize
 							   ? MemoryContextAllocHuge(CurrentMemoryContext,
 														(Size) n * sizeof(BM25PostingSort))
 							   : palloc((Size) n * sizeof(BM25PostingSort)));	/* alloc-ok: huge branch of the > MaxAllocSize ternary */
-	head[0] = 0;
+	start[0] = 0;
 	for (i = 1; i < n; i++)
 		if (v[i - 1].docid > v[i].docid)
-		{
-			end[r] = i;
-			head[++r] = i;
-		}
-	end[r] = n;
+			start[++r] = i;
 	Assert(r + 1 == nruns);
-	for (o = 0; o < n; o++)
-	{
-		int			best = -1;
+	start[nruns] = n;
 
-		for (i = 0; i < nruns; i++)
-			if (head[i] < end[i] &&
-				(best < 0 || v[head[i]].docid < v[head[best]].docid))
-				best = i;
-		out[o] = v[head[best]++];
+	while (nruns > 1)
+	{
+		BM25PostingSort *swap = v;
+		int			merged = 0;
+
+		for (r = 0; r < nruns; r += 2)
+		{
+			int			a = start[r],
+						enda = start[r + 1],
+						b = enda,
+						endb = start[Min(r + 2, nruns)],
+						o = a;
+
+			while (a < enda && b < endb)
+				out[o++] = v[b].docid < v[a].docid ? v[b++] : v[a++];
+			memcpy(&out[o], &v[a], (Size) (enda - a) * sizeof(BM25PostingSort));
+			o += enda - a;
+			memcpy(&out[o], &v[b], (Size) (endb - b) * sizeof(BM25PostingSort));
+			start[merged++] = start[r];
+		}
+		start[merged] = n;
+		nruns = merged;
+		v = out;
+		out = swap;
 	}
-	pfree(v);
-	return out;
+	pfree(out);
+	return v;
 }
 
 static int
@@ -4312,7 +4291,7 @@ bm25_meta_add_segment(Relation index, const BM25SegMeta *seg, BM25PendingClear *
 
 /* forward decl: bounded merge that reduces the live segment count */
 static void bm25_merge_segments(Relation index);
-static bool bm25_merge_all(Relation index, bool try_parallel);
+static bool bm25_merge_all(Relation index, bool try_parallel, bool one_pass);
 /* maintenance serialization (defined in the vacuum/merge section below) */
 static inline void bm25_maintenance_lock(Relation index);
 static inline void bm25_assert_merge_serialized(Relation index);
@@ -4366,7 +4345,7 @@ bm25_add_segment_with_room(Relation index, const BM25SegMeta *seg, BM25PendingCl
 			if ((try & 1) == 0)
 				bm25_merge_segments(index);
 			else
-				bm25_merge_all(index, false);
+				bm25_merge_all(index, false, false);
 		}
 		PG_FINALLY();
 		{
@@ -6060,7 +6039,7 @@ bm25_drop_empty_segments(Relation index)
 }
 
 static bool
-bm25_merge_all(Relation index, bool try_parallel)
+bm25_merge_all(Relation index, bool try_parallel, bool one_pass)
 {
 	bool		didwork;
 	int			guard;
@@ -6124,7 +6103,7 @@ bm25_merge_all(Relation index, bool try_parallel)
 		/*
 		 * Collapse toward one segment in BOUNDED FAN-IN batches: sort populated
 		 * segments by live size and merge the smallest <= BM25_MERGE_FANOUT of
-		 * them each pass.  Merging all N at once (the old behavior) was a single
+		 * them each pass, or all if one_pass.  Merging all N at once (the old behavior) was a single
 		 * multi-GB single-backend pass over the whole index -- on a large,
 		 * high-vocabulary corpus that terminal merge is the field-reported
 		 * non-converging "one segment rewritten forever".  Smallest-first bounded
@@ -6143,7 +6122,7 @@ bm25_merge_all(Relation index, bool try_parallel)
 		if (ncand <= 1)
 			break;
 		qsort(cand, ncand, sizeof(MergeCand), cmp_mergecand);
-		for (i = 0; i < ncand && nsel < BM25_MERGE_FANOUT; i++)
+		for (i = 0; i < ncand && nsel < (one_pass ? BM25_MAX_SEGMENTS : BM25_MERGE_FANOUT); i++)
 			sel[nsel++] = cand[i].idx;
 
 		if (nsel < 2)
@@ -6161,6 +6140,15 @@ bm25_merge_all(Relation index, bool try_parallel)
 	return didwork;
 }
 
+static int
+bm25_nsegments(Relation index)
+{
+	BM25MetaPageData meta;
+
+	bm25_read_meta(index, &meta);
+	return (int) meta.nsegments;
+}
+
 /*
  * Finalize an index BUILD's segment layout.
  *
@@ -6172,16 +6160,13 @@ bm25_merge_all(Relation index, bool try_parallel)
  *
  * So finalize adaptively, LSM-style, and SERIALLY (no parallel merge context --
  * see the extension-lock hazard note in the body):
- *   1. Size-tiered merge (bm25_merge_segments) to a bounded, geometrically
- *      spread set -- always a bounded amount of work per merge, always
- *      converges.  The 1.1.1 O(N) trigram build made this tractable even on a
- *      huge, high-vocabulary corpus.
- *   2. Collapse to a single segment ONLY when the whole index is small enough
- *      (<= pg_fts.build_collapse_max_mb) that the single-backend collapse is
- *      quick.  Above that, stop at the bounded tiered set: the index is valid
- *      and queryable (ranked scans traverse a bounded handful of segments, a
- *      small fixed cost), and fts_merge() collapses to one on demand in a
+ *   1. If the index is larger than pg_fts.build_collapse_max_mb: size-tiered
+ *      merge (bm25_merge_segments) to a bounded, geometrically spread set.  Each
+ *      merge is a bounded amount of work, and it always converges.  The index is
+ *      then valid and queryable (ranked scans traverse a handful of segments, a
+ *      small fixed cost), and fts_merge() collapses it to one on demand in a
  *      maintenance window.
+ *   2. Else collapse to a single segment, which is quick enough.
  *
  * This makes a large build ALWAYS terminate in bounded, observable steps
  * (each bm25_merge_selected logs a DEBUG1 progress line) instead of a single
@@ -6195,7 +6180,6 @@ bm25_build_finalize(Relation index)
 	BlockNumber nblocks;
 	uint64		sizemb;
 	int			nseg;
-	BM25MetaPageData meta;
 
 	/*
 	 * Bounded size-tiered merge (LSM), serial.  We do NOT start a parallel
@@ -6221,8 +6205,6 @@ bm25_build_finalize(Relation index)
 	bm25_maintenance_lock(index);
 	PG_TRY();
 	{
-	bm25_merge_segments(index);
-
 	/*
 	 * Collapse to one only if the whole index is small enough that the
 	 * single-backend collapse is quick.  pg_fts.build_collapse_max_mb == 0 forces
@@ -6230,14 +6212,7 @@ bm25_build_finalize(Relation index)
 	 */
 	nblocks = RelationGetNumberOfBlocks(index);
 	sizemb = ((uint64) nblocks * BLCKSZ) / (1024 * 1024);
-	{
-		Buffer		mb = bm25_readbuf(index, BM25_METAPAGE_BLKNO);
-
-		LockBuffer(mb, BUFFER_LOCK_SHARE);
-		bm25_meta_from_page(BufferGetPage(mb), &meta);
-		UnlockReleaseBuffer(mb);
-	}
-	nseg = (int) meta.nsegments;
+	nseg = bm25_nsegments(index);
 
 	if (pg_fts_build_collapse_max_mb == 0 ||
 		sizemb <= (uint64) pg_fts_build_collapse_max_mb)
@@ -6246,7 +6221,12 @@ bm25_build_finalize(Relation index)
 			elog(DEBUG1, "pg_fts build: index \"%s\": collapsing %d segments to one (%lu MB <= collapse cap %d MB)",
 				 RelationGetRelationName(index), nseg, (unsigned long) sizemb,
 				 pg_fts_build_collapse_max_mb);
-		bm25_merge_all(index, false);	/* serial: no parallel re-entry inside ambuild */
+		/*
+		 * Serial: no parallel re-entry inside ambuild.  In one pass over all
+		 * segments: every further pass would write most of the index again, and
+		 * a cancelled build keeps nothing that smaller steps could save.
+		 */
+		bm25_merge_all(index, false, true);
 
 		/*
 		 * The collapse writes the merged segment extend-only ABOVE its inputs,
@@ -6262,9 +6242,13 @@ bm25_build_finalize(Relation index)
 			(void) bm25_vacuum_compact(index);
 	}
 	else
+	{
+		bm25_merge_segments(index);
+		nseg = bm25_nsegments(index);
 		elog(LOG, "pg_fts build: index \"%s\": leaving %d size-tiered segments (%lu MB > collapse cap %d MB); run fts_merge('%s') to collapse to one",
 			 RelationGetRelationName(index), nseg, (unsigned long) sizemb,
 			 pg_fts_build_collapse_max_mb, RelationGetRelationName(index));
+	}
 	}
 	PG_FINALLY();
 	{
@@ -7020,6 +7004,8 @@ typedef struct BM25Shared
 	Oid			heaprelid;
 	Oid			indexrelid;
 	bool		isconcurrent;
+	int			nparticipants;	/* planned: workers can start before the leader
+								 * knows how many it got */
 	ConditionVariable workersdonecv;
 	slock_t		mutex;
 	int			nparticipantsdone;
@@ -7059,6 +7045,10 @@ bm25_scan_and_build(Relation heap, Relation index, IndexInfo *indexInfo,
 #else
 		scan = table_beginscan_parallel(heap, pscan);
 #endif
+	/* another table access method may not scan by block */
+	if (pscan != NULL &&
+		heap->rd_tableam->parallelscan_initialize == table_block_parallelscan_initialize)
+		bs->pscan = (ParallelBlockTableScanDesc) pscan;
 	return table_index_build_scan(heap, index, indexInfo, true, true,
 								  bm25_build_callback, (void *) bs, scan);
 }
@@ -7124,6 +7114,9 @@ bm25_parallel_build_main(dsm_segment *seg, shm_toc *toc)
 	bs.sumdoclen = 0;
 	bs.flush_budget = 0;
 	bs.nflushes = 0;
+	bs.nparticipants = bm25shared->nparticipants;
+	bs.pscan = NULL;
+	bs.flushed = 0;
 	bm25_build_ht_init(&bs);
 	bm25_maint_io_begin();		/* this worker's segment writes through a ring */
 	reltuples = bm25_scan_and_build(heap, index, indexInfo, &bs, pscan);
@@ -7216,6 +7209,7 @@ bm25_begin_parallel(Relation heap, Relation index, bool isconcurrent,
 	bm25shared->heaprelid = RelationGetRelid(heap);
 	bm25shared->indexrelid = RelationGetRelid(index);
 	bm25shared->isconcurrent = isconcurrent;
+	bm25shared->nparticipants = pcxt->nworkers + 1;
 	bm25shared->nparticipantsdone = 0;
 	bm25shared->reltuples = 0.0;
 	bm25shared->brokenhotchain = false;
@@ -7335,6 +7329,9 @@ bm25_build(Relation heap, Relation index, IndexInfo *indexInfo)
 	bs.sumdoclen = 0;
 	bs.flush_budget = 0;
 	bs.nflushes = 0;
+	bs.nparticipants = bm25leader ? bm25leader->pcxt->nworkers_launched + 1 : 1;
+	bs.pscan = NULL;
+	bs.flushed = 0;
 	bm25_build_ht_init(&bs);
 
 	if (bm25leader != NULL)
@@ -7490,6 +7487,9 @@ bm25_insert_oversized_as_segment(Relation index, FtsDoc doc, ItemPointer tid)
 	bs.ndocs = 0;
 	bs.sumdoclen = 0;
 	bs.nflushes = 0;
+	bs.nparticipants = 1;
+	bs.pscan = NULL;
+	bs.flushed = 0;
 	bs.flush_budget = 0;
 	bm25_build_ht_init(&bs);
 
@@ -7945,6 +7945,9 @@ bm25_flush_pending(Relation index)
 	bs.ndocs = 0;
 	bs.sumdoclen = 0;
 	bs.nflushes = 0;
+	bs.nparticipants = 1;
+	bs.pscan = NULL;
+	bs.flushed = 0;
 	bs.flush_budget = 0;
 	{
 		HASHCTL		ctl;
@@ -9025,7 +9028,7 @@ fts_merge(PG_FUNCTION_ARGS)
 		 * yields a one-segment index.  The tiered auto-merge deliberately leaves
 		 * several same-size segments, so it is not enough on its own here.
 		 */
-		if (bm25_merge_all(index, true))
+		if (bm25_merge_all(index, true, false))
 			done = true;
 		bm25_reanchor_corpus(index);
 	}

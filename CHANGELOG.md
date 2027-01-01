@@ -2,6 +2,15 @@
 
 All notable changes to pg_fts are documented here.
 
+## Unreleased
+
+- A parallel index build shares `maintenance_work_mem` among its participants, as core
+  does.  Each one used up to twice the setting: 10 million documents with 1 GB and 7
+  workers took 7.8 GB of private memory, now 2.1 GB, and 101 s, now 84 s.
+- A parallel build with a small `maintenance_work_mem` could fail with "reached the maximum
+  of 128 segments" (the same table with 64 MB and 7 workers).  Each participant now uses
+  more memory if the rest of the table would not fit.
+
 ## 1.19.0 - 2026-12-31
 
 A negation now finds documents without words and covers a whole word, quoted phrases
