@@ -451,6 +451,12 @@ SELECT count(id) FROM two;
   8000
 (1 row)
 
+SELECT count(id) FROM (SELECT id, z FROM (SELECT * FROM two) a) b;
+ count 
+-------
+  8000
+(1 row)
+
 SELECT count(*) AS locks_on_lo FROM pg_locks WHERE relation = 'lo'::regclass;
  locks_on_lo 
 -------------

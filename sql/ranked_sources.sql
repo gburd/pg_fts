@@ -214,6 +214,7 @@ CREATE FUNCTION from_lo() RETURNS TABLE (id int, x float8) LANGUAGE sql STABLE A
 CREATE VIEW two AS SELECT id, d <=> 'alpha | beta'::ftsquery AS x, dist(d) AS y, (SELECT min(f.x) FROM from_lo() f WHERE f.id = src.id) AS z FROM src;
 BEGIN;
 SELECT count(id) FROM two;
+SELECT count(id) FROM (SELECT id, z FROM (SELECT * FROM two) a) b;
 SELECT count(*) AS locks_on_lo FROM pg_locks WHERE relation = 'lo'::regclass;
 COMMIT;
 SELECT count(*) FILTER (WHERE x < 0.3) = c AS x, count(*) FILTER (WHERE y < 0.3) = c AS y FROM two, counts GROUP BY c;

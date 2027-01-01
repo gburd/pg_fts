@@ -1474,10 +1474,11 @@ fts_used_walker(Node *node, FtsUsedContext *ctx)
 }
 
 /*
- * Replace columns with a `<=>` that a query does not use from its subqueries
- * (views, mostly) by NULL, under the conditions of remove_unused_subquery_outputs().
- * The planner does not look at them, so functions in them must not be parsed: that
- * would lock tables that the statement has nothing to do with.
+ * Replace the columns that a query does not use from its subqueries (views, mostly)
+ * by NULL, under the conditions of remove_unused_subquery_outputs().  The planner
+ * does not look at them, so functions in them must not be parsed: that would lock
+ * tables that the statement has nothing to do with.  A column without a `<=>` can
+ * refer to one that has it, in a view over a view.
  */
 static void
 fts_drop_unused_columns(Query *query)
@@ -1507,10 +1508,8 @@ fts_drop_unused_columns(Query *query)
 		{
 			TargetEntry *tle = (TargetEntry *) lfirst(lc2);
 			Node	   *expr = (Node *) tle->expr;
-			List	   *seen = NIL;
 
 			if (tle->resjunk || tle->ressortgroupref != 0 || bms_is_member(tle->resno, used) ||
-				!fts_mentions_distance_walker(expr, &seen) ||
 				expression_returns_set(expr) || contain_volatile_functions(expr))
 				continue;
 			tle->expr = (Expr *) makeNullConst(exprType(expr), exprTypmod(expr),
