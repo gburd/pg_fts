@@ -191,6 +191,10 @@ typedef struct BM25DictIndexEntry
 	char		term[FLEXIBLE_ARRAY_MEMBER];
 } BM25DictIndexEntry;
 
+/* upper bound on a dictionary-index page's entries */
+#define BM25_DICTINDEX_MAXENTRIES \
+	(BLCKSZ / MAXALIGN(offsetof(BM25DictIndexEntry, term) + 1) + 1)
+
 /* a posting: which heap tuple, its term frequency, and the document length.
  * When positions are decoded (want_positions), `pos` points at the posting's
  * `tf` ascending token positions (owned by the decoder's parallel array). */

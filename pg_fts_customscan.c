@@ -2636,8 +2636,8 @@ _PG_init(void)
 							 PGC_USERSET, 0, NULL, NULL, NULL);
 
 	DefineCustomIntVariable("pg_fts.doclen_cache_mb",
-							"Per-backend memory budget (MB) for the resident slot-indexed document-length arrays used by ranked scans; 0 disables.",
-							"Each backend decodes an index's doclen sidecar once per segment-directory generation into a dense array (about 2.6 bytes per document) so scoring reads a document's length with two array reads. A segment that does not fit keeps the page-directory lookup.",
+							"Per-backend memory budget (MB) for the document-length arrays and dictionary directories used by ranked scans; 0 disables.",
+							"A dense array of an index segment's document lengths (1 byte per document and 4 per heap page) lets scoring read a length with two array reads. The server-wide copy (pg_fts.shared_doclen) does not count. Where a backend needs its own, a segment that does not fit reads lengths from the index pages.",
 							&pg_fts_doclen_cache_mb,
 							64, 0, 1024,
 							PGC_USERSET, GUC_UNIT_MB, NULL, NULL, NULL);

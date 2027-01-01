@@ -22,10 +22,11 @@
  *	critical section under the control lock exactly as the source takes
  *	it: shdl_get's lookup/claim (taking a reference, or claiming a slot to
  *	build), the builder's publish (BUILDING -> READY with refcnt 1, or
- *	FREE if the build failed), shdl_unref_slot (drop a reference, never
- *	unpin), shdl_retire_segment (free an unreferenced copy, otherwise mark
- *	it retired) and shdl_claim_slot's eviction (free an unreferenced READY
- *	copy, retired first).  The payload is a pinned/unpinned flag per
+ *	FAILED if there is no copy), shdl_unref_slot (drop a reference, never
+ *	unpin), shdl_retire_segment and shdl_retire_dropped (both: free an
+ *	unreferenced copy, otherwise mark it retired) and shdl_claim_slot's
+ *	eviction (free an unreferenced READY or FAILED slot, retired first).
+ *	The payload is a pinned/unpinned flag per
  *	handle; dsm_unpin_segment is "set unpinned", called outside the lock
  *	as the source does (shdl_unpin after LWLockRelease).  The control lock
  *	is a CAS spinlock with a bounded spin (assume-away beyond it, as
@@ -62,6 +63,7 @@ bool		nondet_bool(void);
 #define SHDL_FREE 0
 #define SHDL_BUILDING 1
 #define SHDL_READY 2
+#define SHDL_FAILED 3
 #define NHANDLES 4				/* handles 1..3; 0 = DSM_HANDLE_INVALID */
 
 /* the slot (BM25ShDoclenSlot) */
@@ -145,9 +147,15 @@ scan(int me)
 	lock_acquire();
 	if (s_state != SHDL_FREE && !s_retired)
 	{
+		if (s_state == SHDL_FAILED && nondet_bool())
+		{
+			(void) free_slot();	/* time to try again: the private path for the */
+			lock_release();		/* model, as if the slot went to another segment */
+			return;
+		}
 		if (s_state != SHDL_READY)
 		{
-			lock_release();		/* another backend is building: go private */
+			lock_release();		/* being built, or failed: go private */
 			return;
 		}
 		h = s_handle;
@@ -158,7 +166,7 @@ scan(int me)
 		/* shdl_claim_slot: free, or an unreferenced READY (retired first) */
 		if (s_state == SHDL_FREE)
 			mine = true;
-		else if (s_state == SHDL_READY && s_refcnt == 0)
+		else if (s_state != SHDL_BUILDING && s_refcnt == 0)
 		{
 			evicted = free_slot();
 			mine = true;
@@ -198,7 +206,7 @@ scan(int me)
 			s_refcnt = 1;
 		}
 		else
-			s_state = SHDL_FREE;
+			s_state = s_retired ? SHDL_FREE : SHDL_FAILED;
 		lock_release();
 		if (!nh)
 			return;
@@ -241,7 +249,7 @@ retire(void)
 	else if (s_state != SHDL_FREE)
 	{
 #ifndef TEETH_RETIRE_REFD
-		if (s_state == SHDL_READY && s_refcnt == 0)
+		if (s_state != SHDL_BUILDING && s_refcnt == 0)
 			freed = free_slot();
 		else
 			s_retired = true;	/* BUILDING, or READY with readers */
@@ -263,7 +271,7 @@ evict(void)
 	int			evicted = 0;
 
 	lock_acquire();
-	if (s_state == SHDL_READY && s_refcnt == 0)
+	if ((s_state == SHDL_READY || s_state == SHDL_FAILED) && s_refcnt == 0)
 		evicted = free_slot();
 	lock_release();
 	unpin(evicted);
