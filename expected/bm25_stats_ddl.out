@@ -120,3 +120,27 @@ id|has_statistics
 17|t             
 (1 row)
 
+
+starting permutation: d_begin d_lockf qn d_sleep d_rollback qn
+step d_begin: BEGIN;
+step d_lockf: LOCK TABLE arch;
+step qn: SET lock_timeout = '200ms'; SELECT count(*) FROM plain WHERE id = top_or_zero(); RESET lock_timeout; <waiting ...>
+step d_sleep: SELECT pg_sleep(0.5);
+pg_sleep
+--------
+        
+(1 row)
+
+step d_rollback: ROLLBACK;
+step qn: <... completed>
+count
+-----
+    0
+(1 row)
+
+step qn: SET lock_timeout = '200ms'; SELECT count(*) FROM plain WHERE id = top_or_zero(); RESET lock_timeout;
+count
+-----
+    1
+(1 row)
+

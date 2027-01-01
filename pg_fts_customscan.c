@@ -1498,7 +1498,8 @@ fts_drop_unused_columns(Query *query)
 		Query	   *sub = ((RangeTblEntry *) lfirst(lc))->subquery;
 		Bitmapset  *used = ctx.used[foreach_current_index(lc) + 1];
 
-		if (((RangeTblEntry *) lfirst(lc))->rtekind != RTE_SUBQUERY ||
+		/* none if the planner has pulled it up */
+		if (((RangeTblEntry *) lfirst(lc))->rtekind != RTE_SUBQUERY || sub == NULL ||
 			sub->commandType != CMD_SELECT || sub->setOperations != NULL ||
 			sub->distinctClause != NIL || bms_is_member(0, used))
 			continue;
@@ -1672,6 +1673,10 @@ fts_distance_support(PG_FUNCTION_ARGS)
 	{
 		fts_late_run = req->root->glob;
 		fts_late_bound = true;
+		/* the planner works on an arm of a set operation without copying it, so leave
+		 * the nodes of those queries where they are */
+		for (root = req->root; root != NULL; root = root->parent_root)
+			expand.done = lappend(expand.done, root->parse);
 		for (root = req->root; root != NULL; root = root->parent_root)
 		{
 			/* the planner is done with the functions in FROM of this level */
@@ -2058,18 +2063,21 @@ replan:
 			: standard_planner(parse, query_string, cursorOptions, boundParams);
 #endif
 	}
-	PG_FINALLY();
+	PG_CATCH();
 	{
 		fts_planning--;
+		fts_late_replan = late; /* the error can be caught in a function */
+		PG_RE_THROW();
 	}
 	PG_END_TRY();
+	fts_planning--;
 
 	/*
 	 * fts_try() gave up on a lock.  If the planner needed that one, it has waited
 	 * for it and holds it now, so bind once more.  Else the statement does not need
 	 * it, and the second plan is as good as any.
 	 */
-	if (fts_late_replan && parse != again)
+	if (fts_late_replan && again != NULL && parse != again)
 	{
 		parse = again;
 		goto replan;
@@ -2094,8 +2102,9 @@ replan:
 static void
 fts_executor_start(QueryDesc *queryDesc, int eflags)
 {
-	/* a prepared statement or a function may have kept the plan */
-	if (fts_late_replan)
+	/* a prepared statement or a function may have kept the plan; if this runs in the
+	 * planning of another statement, fts_planner() is to see it there */
+	if (fts_late_replan && fts_planning == 0)
 	{
 		fts_late_replan = false;
 		ResetPlanCache();

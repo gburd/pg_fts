@@ -7681,8 +7681,7 @@ bm25_topk_candidates_range(Relation index, FtsQuery q, const FtsRankStats *rs,
 	 * that can move the relcache chunk the cursors then point into */
 	for (t = 0; t < nactive; t++)
 	{
-		uint32		s = cursors[t].segidx;
-
+		s = cursors[t].segidx;
 		if (!doclenres[s].opened)
 			doclendir = bm25_doclen_open(index, &meta.segs[s], doclendir, &doclenres[s]);
 	}

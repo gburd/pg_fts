@@ -21,14 +21,19 @@ setup
     CREATE INDEX ON arch USING fts (d);
     CREATE FUNCTION best() RETURNS TABLE (id int, x float8) LANGUAGE sql STABLE
       AS 'SELECT id, d <=> ''alpha''::ftsquery FROM arch';
+    CREATE TABLE plain AS SELECT generate_series(1, 9) AS id;
+    CREATE FUNCTION top_or_zero() RETURNS int LANGUAGE plpgsql STABLE AS $$
+      DECLARE r int;
+      BEGIN SELECT b.id INTO r FROM best() b ORDER BY x, id LIMIT 1; RETURN r;
+      EXCEPTION WHEN lock_not_available THEN RETURN 0; END $$;
     CREATE VIEW sv AS SELECT id, (SELECT min(x) FROM best() b WHERE b.id = se.id) AS archived FROM se;
 }
 
 teardown
 {
     DROP VIEW sv;
-    DROP FUNCTION best();
-    DROP TABLE sd, se, arch;
+    DROP FUNCTION best(), top_or_zero();
+    DROP TABLE sd, se, arch, plain;
 }
 
 session reader
@@ -54,6 +59,7 @@ setup           { LOAD 'pg_fts'; }
 step q          { SELECT (d <=> 'alpha'::ftsquery) < 2 AS ok FROM sd WHERE id = 17; }
 step qv         { SELECT count(id) FROM sv WHERE id < 50; }
 step qf         { SELECT id, x > 0.9 AS has_statistics FROM best() WHERE id = 17; }
+step qn         { SET lock_timeout = '200ms'; SELECT count(*) FROM plain WHERE id = top_or_zero(); RESET lock_timeout; }
 step qe         { SELECT (d <=> 'alpha'::ftsquery) < 2 AS ok FROM se WHERE id = 17; }
 
 # the DDL waits for the reader; the query does not wait for the DDL
@@ -70,3 +76,6 @@ permutation d_begin d_trunce2 qe d_trunce1 d_rollback
 permutation d_begin d_lockf qv d_rollback
 # the DDL has the table of a function that is read: wait for it, and use its statistics
 permutation d_begin d_lockf qf d_sleep d_rollback
+# a statement without a distance, whose planning calls a function that catches the
+# error of a ranked statement
+permutation d_begin d_lockf qn d_sleep d_rollback qn

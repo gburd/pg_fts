@@ -276,6 +276,20 @@ BEGIN;
 MERGE INTO lo USING ref ON lo.id = ref.id AND (lo.d <=> to_ftsquery('simple', 'alpha | beta')) < 0.3 WHEN MATCHED THEN DELETE;
 CREATE TEMP TABLE left_over ON COMMIT DROP AS SELECT count(*) AS n FROM lo;
 ROLLBACK;
+-- a first statement that is a set operation: the planner is working on its arms
+CREATE VIEW arm AS SELECT id, d <=> 'alpha | beta'::ftsquery AS x FROM src;
+\c -
+INSERT INTO firsts SELECT 'set operation', 1, (SELECT string_agg(id || ' ' || round(x::numeric, 9), ',' ORDER BY id, x) FROM (SELECT id, x FROM arm WHERE id < 20 UNION SELECT id, 0 FROM hi WHERE id < 4010) u);
+INSERT INTO firsts SELECT 'set operation', 2, (SELECT string_agg(id || ' ' || round(x::numeric, 9), ',' ORDER BY id, x) FROM (SELECT id, x FROM arm WHERE id < 20 UNION SELECT id, 0 FROM hi WHERE id < 4010) u);
+\c -
+SELECT id, x < 1 AS ok FROM arm WHERE id = 17 UNION SELECT id, true FROM hi WHERE id = 4001 ORDER BY id;
+\c -
+SELECT count(*) FROM (SELECT id, x FROM (SELECT id, x FROM (SELECT id, x FROM arm OFFSET 0) a UNION ALL SELECT id, x FROM (SELECT id, x FROM arm OFFSET 0) b) q WHERE id < 50 EXCEPT SELECT id, d <=> 'alpha | beta'::ftsquery FROM hi) u;
+DROP VIEW arm;
+-- and keeps all conditions of an arm
+\c -
+SELECT count(*) AS first FROM (SELECT id FROM src WHERE (d <=> to_ftsquery('simple', 'alpha | beta')) < 2 AND id < 120 UNION SELECT id FROM hi WHERE id < 4006) u;
+SELECT count(*) AS second FROM (SELECT id FROM src WHERE (d <=> to_ftsquery('simple', 'alpha | beta')) < 2 AND id < 120 UNION SELECT id FROM hi WHERE id < 4006) u;
 SELECT a.what, a.v = b.v AS first_is_like_second, a.v ~ '[1-9]' AS not_empty FROM firsts a JOIN firsts b USING (what) WHERE a.n = 1 AND b.n = 2 ORDER BY what;
 DROP TABLE firsts, src, lo, hi, kin, halves, txt, ref, comp, vc, lens, prt CASCADE;
 DROP TYPE pair;
