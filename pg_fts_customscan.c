@@ -65,6 +65,7 @@
 #include "storage/proc.h"
 #include "optimizer/tlist.h"
 #include "miscadmin.h"
+#include "catalog/pg_collation.h"
 #include "utils/builtins.h"
 #include "utils/fmgroids.h"
 #include "utils/datum.h"
@@ -275,28 +276,32 @@ static bool fts_late_replan = false;
  * must not fail the statement, and if the planner does get there it reports the
  * error itself.  Only the abort of a subtransaction cleans up after any error.
  *
- * To parse a function locks the tables in it.  A statement that would not reach
- * them must not wait for DDL there, or deadlock with it, so give up after 10 ms.
- * The planner may reach them after all, so then do not keep its plan.
+ * To parse a function locks the tables in it (may_lock).  A statement that would
+ * not reach them must not wait for DDL there, or deadlock with it, so give up
+ * after 10 ms, and after 1 ms once that has happened.  The planner may reach them
+ * after all; see fts_planner().
  *
  * In parallel mode a subtransaction cannot commit, since that starts a command.
  * It is rolled back then, which also drops the locks that fn took.
  */
 static bool
-fts_try(void (*fn) (void *), void *arg)
+fts_try(void (*fn) (void *), void *arg, bool may_lock)
 {
 	MemoryContext mcx = CurrentMemoryContext;
 	ResourceOwner owner = CurrentResourceOwner;
-	int			lock_timeout = LockTimeout;
+	int			limit = fts_late_replan ? 1 : 10;
 	volatile bool ok = false;
 
 	BeginInternalSubTransaction(NULL);
 	MemoryContextSwitchTo(mcx);
 	PG_TRY();
 	{
-		LockTimeout = (lock_timeout > 0) ? Min(lock_timeout, 10) : 10;
+		/* the end of the subtransaction restores it */
+		if (may_lock && (LockTimeout == 0 || LockTimeout > limit))
+			(void) set_config_option("lock_timeout", limit == 1 ? "1" : "10",
+									 PGC_USERSET, PGC_S_SESSION, GUC_ACTION_SAVE,
+									 true, 0, false);
 		fn(arg);
-		LockTimeout = lock_timeout;
 		if (IsInParallelMode())
 			RollbackAndReleaseCurrentSubTransaction();
 		else
@@ -307,7 +312,6 @@ fts_try(void (*fn) (void *), void *arg)
 	{
 		ErrorData  *edata;
 
-		LockTimeout = lock_timeout;
 		MemoryContextSwitchTo(mcx);
 		edata = CopyErrorData();
 		FlushErrorState();
@@ -316,7 +320,8 @@ fts_try(void (*fn) (void *), void *arg)
 		CurrentResourceOwner = owner;
 		if (edata->sqlerrcode == ERRCODE_QUERY_CANCELED)
 			ReThrowError(edata);
-		if (edata->sqlerrcode == ERRCODE_LOCK_NOT_AVAILABLE)
+		if (edata->sqlerrcode == ERRCODE_LOCK_NOT_AVAILABLE ||
+			ERRCODE_TO_CATEGORY(edata->sqlerrcode) == ERRCODE_INSUFFICIENT_RESOURCES)
 			fts_late_replan = true;
 		FreeErrorData(edata);
 	}
@@ -773,7 +778,7 @@ fts_lookup_indexes(Oid relid, bool inherited, Node *doc, FtsIndexSet *set)
 		l.f->relid = relid;
 		l.f->inherited = inherited;
 		l.f->doc = doc;
-		for (i = 0; i < 10 && !fts_try(fts_lookup, &l); i++)
+		for (i = 0; i < 10 && !fts_try(fts_lookup, &l, false); i++)
 			l.set.stats = NIL;
 		l.f->indexes = l.set.stats;
 		set->expand->found = lappend(set->expand->found, l.f);
@@ -818,7 +823,7 @@ fts_add_doc_indexes(List *levels, Node *doc, List *arms, FtsIndexSet *set)
 		return;
 	/* as RelationGetIndexExpressions() does */
 	if (!IsA(expr, Var))
-		(void) fts_try(fts_simplify, &expr);
+		(void) fts_try(fts_simplify, &expr, true);
 	expr = fts_strip_relabel(expr);
 	fix_opfuncids(expr);
 
@@ -931,8 +936,15 @@ fts_bind_query_expr(Node *query, List *indexes, Oid distancefn)
 						  PointerGetDatum(construct_array(elems, n, REGCLASSOID, sizeof(Oid),
 														  true, TYPALIGN_INT)),
 						  false, false);
-	return (Node *) makeFuncExpr(bindfn, argtypes[0], list_make2(query, which),
-								 InvalidOid, InvalidOid, COERCE_EXPLICIT_CALL);
+
+	/*
+	 * postgres_fdw must not send this to another server, where the indexes do not
+	 * exist.  It knows that of a regclass but not of a regclass[], so give the call
+	 * a collation that its arguments do not have.
+	 */
+	return (Node *) makeFuncExpr(bindfn, argtypes[0], list_make2(query, which), InvalidOid,
+								 n == 1 ? InvalidOid : DEFAULT_COLLATION_OID,
+								 COERCE_EXPLICIT_CALL);
 }
 
 typedef struct FtsBindContext
@@ -1309,7 +1321,7 @@ fts_expand_call(Node *node, FtsExpandContext *ctx)
 	strict = ((Form_pg_proc) GETSTRUCT(tup))->proisstrict;
 	in.tup = tup;
 	in.call = call;
-	if (!fts_has_case_test_walker((Node *) call->args, NULL) && !fts_try(fts_inline, &in))
+	if (!fts_has_case_test_walker((Node *) call->args, NULL) && !fts_try(fts_inline, &in, true))
 		in.result = NULL;
 	expr = in.result;
 	ReleaseSysCache(tup);
@@ -1401,7 +1413,7 @@ fts_expand_from_function(RangeTblEntry *rte, FtsExpandContext *ctx, List *around
 	ReleaseSysCache(tup);
 	in.root = fts_expand_root(ctx);
 	in.rte = rte;
-	if (!fts_try(fts_inline, &in))
+	if (!fts_try(fts_inline, &in, true))
 		return;
 	body = (Query *) in.result;
 	if (body == NULL)
@@ -1422,6 +1434,90 @@ fts_expand_from_function(RangeTblEntry *rte, FtsExpandContext *ctx, List *around
 	ctx->bodyfuncs = lappend_oid(ctx->bodyfuncs, call->funcid);
 }
 
+/* Which columns of its subqueries does a query use?  0 stands for the whole row. */
+typedef struct FtsUsedContext
+{
+	Query	   *query;
+	int			level;			/* of the node, below query */
+	Bitmapset **used;			/* by range table index */
+} FtsUsedContext;
+
+static bool
+fts_used_walker(Node *node, FtsUsedContext *ctx)
+{
+	if (node == NULL)
+		return false;
+	if (IsA(node, Var) && ((Var *) node)->varlevelsup == ctx->level)
+	{
+		Var		   *var = (Var *) node;
+		RangeTblEntry *rte = rt_fetch(var->varno, ctx->query->rtable);
+
+		if (rte->rtekind == RTE_SUBQUERY && var->varattno >= 0)
+			ctx->used[var->varno] = bms_add_member(ctx->used[var->varno], var->varattno);
+		else if (rte->rtekind == RTE_JOIN)
+		{
+			FtsUsedContext top = {ctx->query, 0, ctx->used};
+
+			return fts_used_walker(var->varattno > 0 ?
+								   (Node *) list_nth(rte->joinaliasvars, var->varattno - 1) :
+								   (Node *) rte->joinaliasvars, &top);
+		}
+		return false;
+	}
+	if (IsA(node, Query))
+	{
+		FtsUsedContext inner = {ctx->query, ctx->level + 1, ctx->used};
+
+		return query_tree_walker((Query *) node, fts_used_walker, &inner, 0);
+	}
+	return expression_tree_walker(node, fts_used_walker, ctx);
+}
+
+/*
+ * Replace columns with a `<=>` that a query does not use from its subqueries
+ * (views, mostly) by NULL, under the conditions of remove_unused_subquery_outputs().
+ * The planner does not look at them, so functions in them must not be parsed: that
+ * would lock tables that the statement has nothing to do with.
+ */
+static void
+fts_drop_unused_columns(Query *query)
+{
+	FtsUsedContext ctx = {query, 0, NULL};
+	ListCell   *lc,
+			   *lc2;
+
+	/* a row mark can need whole rows, and only the first arm of a set operation is
+	 * referred to by its columns */
+	if (query->commandType != CMD_SELECT || query->rowMarks != NIL ||
+		query->setOperations != NULL)
+		return;
+	ctx.used = (Bitmapset **) palloc0((list_length(query->rtable) + 1) * sizeof(Bitmapset *));
+	(void) query_tree_walker(query, fts_used_walker, &ctx, QTW_IGNORE_JOINALIASES);
+	foreach(lc, query->rtable)
+	{
+		Query	   *sub = ((RangeTblEntry *) lfirst(lc))->subquery;
+		Bitmapset  *used = ctx.used[foreach_current_index(lc) + 1];
+
+		if (((RangeTblEntry *) lfirst(lc))->rtekind != RTE_SUBQUERY ||
+			sub->commandType != CMD_SELECT || sub->setOperations != NULL ||
+			sub->distinctClause != NIL || bms_is_member(0, used))
+			continue;
+		foreach(lc2, sub->targetList)
+		{
+			TargetEntry *tle = (TargetEntry *) lfirst(lc2);
+			Node	   *expr = (Node *) tle->expr;
+			List	   *seen = NIL;
+
+			if (tle->resjunk || tle->ressortgroupref != 0 || bms_is_member(tle->resno, used) ||
+				!fts_mentions_distance_walker(expr, &seen) ||
+				expression_returns_set(expr) || contain_volatile_functions(expr))
+				continue;
+			tle->expr = (Expr *) makeNullConst(exprType(expr), exprTypmod(expr),
+											   exprCollation(expr));
+		}
+	}
+}
+
 /* Queries are changed in place. */
 static Node *
 fts_expand_mutator(Node *node, FtsExpandContext *ctx)
@@ -1439,6 +1535,7 @@ fts_expand_mutator(Node *node, FtsExpandContext *ctx)
 			return node;
 		check_stack_depth();
 		ctx->done = lappend(ctx->done, node);
+		fts_drop_unused_columns((Query *) node);
 		foreach(lc, ((Query *) node)->rtable)
 			if (((RangeTblEntry *) lfirst(lc))->rtekind == RTE_FUNCTION)
 				fts_expand_from_function((RangeTblEntry *) lfirst(lc), ctx, NIL);
@@ -1471,11 +1568,7 @@ static void
 fts_bind_statement(Query *parse, FtsExpandContext *expand)
 {
 	FtsBindContext bind = {NIL, expand};
-	List	   *seen = NIL;
 
-	/* most statements: leave them untouched */
-	if (!fts_mentions_distance_walker((Node *) parse, &seen))
-		return;
 	(void) fts_expand_mutator((Node *) parse, expand);
 	(void) fts_bind_walker((Node *) parse, &bind);
 }
@@ -1932,13 +2025,23 @@ fts_planner(Query *parse, const char *query_string, int cursorOptions,
 #endif
 {
 	PlannedStmt *stmt;
-	FtsExpandContext expand = {0};
+	FtsExpandContext expand;
+	Query	   *again = NULL;
+	bool		late = fts_late_replan;
+	List	   *seen = NIL;
 
+	/* most statements have no `<=>`, and most databases not the extension */
+	if (OidIsValid(get_index_am_oid("fts", true)) &&
+		fts_mentions_distance_walker((Node *) parse, &seen))
+		again = copyObject(parse);
+
+replan:
+	memset(&expand, 0, sizeof(expand));
+	fts_late_replan = false;
 	fts_planning++;
 	PG_TRY();
 	{
-		/* only in a database that has the extension */
-		if (OidIsValid(get_index_am_oid("fts", true)))
+		if (again != NULL)
 		{
 			expand.glob = makeNode(PlannerGlobal);
 			fts_bind_statement(parse, &expand);
@@ -1960,6 +2063,18 @@ fts_planner(Query *parse, const char *query_string, int cursorOptions,
 		fts_planning--;
 	}
 	PG_END_TRY();
+
+	/*
+	 * fts_try() gave up on a lock.  If the planner needed that one, it has waited
+	 * for it and holds it now, so bind once more.  Else the statement does not need
+	 * it, and the second plan is as good as any.
+	 */
+	if (fts_late_replan && parse != again)
+	{
+		parse = again;
+		goto replan;
+	}
+	fts_late_replan = late;
 	if (expand.glob != NULL)
 	{
 		stmt->invalItems = list_concat(stmt->invalItems, expand.glob->invalItems);

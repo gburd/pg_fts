@@ -92,21 +92,31 @@ t
 step d_trunce1: TRUNCATE se1;
 step d_rollback: ROLLBACK;
 
-starting permutation: d_begin d_lockf qv d_sleep d_truncse d_rollback
+starting permutation: d_begin d_lockf qv d_rollback
 step d_begin: BEGIN;
 step d_lockf: LOCK TABLE arch;
-step qv: SELECT count(id) FROM sv WHERE id < 50; <waiting ...>
+step qv: SELECT count(id) FROM sv WHERE id < 50;
+count
+-----
+   49
+(1 row)
+
+step d_rollback: ROLLBACK;
+
+starting permutation: d_begin d_lockf qf d_sleep d_rollback
+step d_begin: BEGIN;
+step d_lockf: LOCK TABLE arch;
+step qf: SELECT id, x > 0.9 AS has_statistics FROM best() WHERE id = 17; <waiting ...>
 step d_sleep: SELECT pg_sleep(0.5);
 pg_sleep
 --------
         
 (1 row)
 
-step qv: <... completed>
-count
------
-   49
+step d_rollback: ROLLBACK;
+step qf: <... completed>
+id|has_statistics
+--+--------------
+17|t             
 (1 row)
 
-step d_truncse: TRUNCATE se;
-step d_rollback: ROLLBACK;

@@ -18,6 +18,7 @@ setup
     CREATE INDEX ON se1 USING fts (d);
     CREATE INDEX ON se2 USING fts (d);
     CREATE TABLE arch AS SELECT * FROM sd;
+    CREATE INDEX ON arch USING fts (d);
     CREATE FUNCTION best() RETURNS TABLE (id int, x float8) LANGUAGE sql STABLE
       AS 'SELECT id, d <=> ''alpha''::ftsquery FROM arch';
     CREATE VIEW sv AS SELECT id, (SELECT min(x) FROM best() b WHERE b.id = se.id) AS archived FROM se;
@@ -45,7 +46,6 @@ step d_trunce2  { TRUNCATE se2; }
 step d_trunce1  { TRUNCATE se1; }
 step d_lockf    { LOCK TABLE arch; }
 step d_sleep    { SELECT pg_sleep(0.5); }
-step d_truncse  { TRUNCATE se; }
 step d_rollback { ROLLBACK; }
 step d_commit   { COMMIT; }
 
@@ -53,6 +53,7 @@ session query
 setup           { LOAD 'pg_fts'; }
 step q          { SELECT (d <=> 'alpha'::ftsquery) < 2 AS ok FROM sd WHERE id = 17; }
 step qv         { SELECT count(id) FROM sv WHERE id < 50; }
+step qf         { SELECT id, x > 0.9 AS has_statistics FROM best() WHERE id = 17; }
 step qe         { SELECT (d <=> 'alpha'::ftsquery) < 2 AS ok FROM se WHERE id = 17; }
 
 # the DDL waits for the reader; the query does not wait for the DDL
@@ -65,6 +66,7 @@ permutation d_begin d_lock2 q d_trunc2 d_commit
 permutation d_begin d_trunc2 q d_trunc1 d_rollback
 # the same where only the partitions have indexes
 permutation d_begin d_trunce2 qe d_trunce1 d_rollback
-# the DDL has a table that only a function reads, in a column that nobody reads, and
-# goes on to the table of the query, which by then has given up on the function
-permutation d_begin d_lockf qv(*) d_sleep d_truncse d_rollback
+# the DDL has a table that only a function reads, in a column that nobody reads
+permutation d_begin d_lockf qv d_rollback
+# the DDL has the table of a function that is read: wait for it, and use its statistics
+permutation d_begin d_lockf qf d_sleep d_rollback

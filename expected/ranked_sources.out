@@ -440,6 +440,71 @@ SELECT :one_count = c AS bound, :two_count = 0 AS replaced, :three_count = 0 AS 
  t     | t        | t             | t
 (1 row)
 
+-- a column that a query does not use is not looked at, but every arm of a set
+-- operation is, and so is a column that another one of the query refers to
+CREATE FUNCTION from_lo() RETURNS TABLE (id int, x float8) LANGUAGE sql STABLE AS $$ SELECT id, d <=> 'alpha | beta'::ftsquery FROM lo $$;
+CREATE VIEW two AS SELECT id, d <=> 'alpha | beta'::ftsquery AS x, dist(d) AS y, (SELECT min(f.x) FROM from_lo() f WHERE f.id = src.id) AS z FROM src;
+BEGIN;
+SELECT count(id) FROM two;
+ count 
+-------
+  8000
+(1 row)
+
+SELECT count(*) AS locks_on_lo FROM pg_locks WHERE relation = 'lo'::regclass;
+ locks_on_lo 
+-------------
+           0
+(1 row)
+
+COMMIT;
+SELECT count(*) FILTER (WHERE x < 0.3) = c AS x, count(*) FILTER (WHERE y < 0.3) = c AS y FROM two, counts GROUP BY c;
+ x | y 
+---+---
+ t | t
+(1 row)
+
+SELECT count(*) FILTER (WHERE x < 0.3) = 2 * c AS union_all FROM (SELECT x FROM two UNION ALL SELECT y FROM two) u, counts GROUP BY c;
+ union_all 
+-----------
+ t
+(1 row)
+
+SELECT count(*) FILTER (WHERE (t).x < 0.3) = c AS whole_row FROM (SELECT t FROM two t) s, counts GROUP BY c;
+ whole_row 
+-----------
+ t
+(1 row)
+
+SELECT count(*) FILTER (WHERE j.y < 0.3) = count(*) FILTER (WHERE r.x < 0.3) AS through_join, count(*) FILTER (WHERE r.x < 0.3) > 0 AS not_empty
+  FROM (two a JOIN hi b USING (id)) j JOIN ref r USING (id);
+ through_join | not_empty 
+--------------+-----------
+ t            | t
+(1 row)
+
+SELECT (SELECT count(*) FROM hi WHERE (SELECT min(x) FROM two WHERE two.id = hi.id) < 0.3) =
+  (SELECT count(*) FROM hi JOIN ref USING (id) WHERE x < 0.3) AS inner_level;
+ inner_level 
+-------------
+ t
+(1 row)
+
+DROP VIEW two;
+DROP FUNCTION from_lo();
+-- what is evaluated or parsed before planning leaves lock_timeout as it was
+CREATE FUNCTION norm(text) RETURNS text LANGUAGE plpgsql IMMUTABLE SET lock_timeout = '5s' AS
+  $$ BEGIN IF $1 = '' THEN RAISE EXCEPTION 'empty text'; END IF; RETURN lower($1); END $$;
+SELECT to_ftsdoc('simple', 'Alpha' || norm('')) <=> 'alpha'::ftsquery FROM src WHERE id = 1;
+ERROR:  empty text
+CONTEXT:  PL/pgSQL function norm(text) line 1 at RAISE
+SHOW lock_timeout;
+ lock_timeout 
+--------------
+ 0
+(1 row)
+
+DROP FUNCTION norm(text);
 -- a function is replaced by its body only for a role that may call it, and the
 -- body reads tables with the rights of that role
 CREATE ROLE regress_fts_caller;
