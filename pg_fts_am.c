@@ -7266,6 +7266,8 @@ bm25_build(Relation heap, Relation index, IndexInfo *indexInfo)
 		elog(ERROR, "index \"%s\" already contains data",
 			 RelationGetRelationName(index));
 
+	shdl_retire_dropped(index);
+
 	/* metapage must be block 0 -- write it before workers or the scan touch it */
 	bm25_init_metapage(index);
 

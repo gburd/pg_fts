@@ -23,9 +23,10 @@
  *	it: shdl_get's lookup/claim (taking a reference, or claiming a slot to
  *	build), the builder's publish (BUILDING -> READY with refcnt 1, or
  *	FAILED if there is no copy), shdl_unref_slot (drop a reference, never
- *	unpin), shdl_retire_segment (free an unreferenced copy, otherwise mark
- *	it retired) and shdl_claim_slot's eviction (free an unreferenced READY
- *	copy, retired first).  The payload is a pinned/unpinned flag per
+ *	unpin), shdl_retire_segment and shdl_retire_dropped (both: free an
+ *	unreferenced copy, otherwise mark it retired) and shdl_claim_slot's
+ *	eviction (free an unreferenced READY or FAILED slot, retired first).
+ *	The payload is a pinned/unpinned flag per
  *	handle; dsm_unpin_segment is "set unpinned", called outside the lock
  *	as the source does (shdl_unpin after LWLockRelease).  The control lock
  *	is a CAS spinlock with a bounded spin (assume-away beyond it, as

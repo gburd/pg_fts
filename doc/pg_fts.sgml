@@ -1117,9 +1117,10 @@ SELECT count(*) FROM (
      </para>
      <para>
       Since 1.12.0 the same budget also holds a per-backend copy of each
-      segment's dictionary index (one entry per dictionary page, about 1 MB
-      on a 2.2-million-document index), so a ranked query finds a term's
-      dictionary page without reading the index's page chain.  A segment that
+      segment's dictionary index (about 1 MB on a 10-million-document index,
+      of which a session fills only the pages its terms need), so a ranked
+      query finds a term's dictionary page without reading the index's page
+      chain.  A segment that
       does not fit keeps the page-chain lookup; results are identical either
       way.  Changing the setting in a session takes effect on that session's
       next ranked query.

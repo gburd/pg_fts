@@ -312,6 +312,112 @@ SELECT ready, held FROM sd_copies();
      1 |    0
 (1 row)
 
+-- a copy goes when its index does: the next build of any copy or index looks for
+-- those left behind by DROP INDEX, REINDEX and TRUNCATE
+CREATE TABLE sd_gone (relfilenumber oid);
+CREATE TABLE sd2 AS SELECT id, d FROM sd;
+CREATE INDEX sd2_fts ON sd2 USING fts (d);
+CREATE FUNCTION sd_top(t regclass) RETURNS text LANGUAGE plpgsql AS $$
+DECLARE r text;
+BEGIN
+  EXECUTE 'SELECT string_agg((id & 1)::text, '''') FROM (SELECT id FROM ' || t ||
+    ' WHERE d @@@ ''alpha''::ftsquery ORDER BY d <=> ''alpha''::ftsquery LIMIT 10) s' INTO r;
+  RETURN r;
+END $$;
+CREATE FUNCTION sd_left() RETURNS bigint LANGUAGE sql AS $$
+  SELECT count(*) FROM fts_shared_doclen_stats() JOIN sd_gone USING (relfilenumber)
+  WHERE dbid = (SELECT oid FROM pg_database WHERE datname = current_database()) $$;
+SELECT length(sd_top('sd')) AS top_sd, length(sd_top('sd2')) AS top_sd2;
+ top_sd | top_sd2 
+--------+---------
+     10 |      10
+(1 row)
+
+INSERT INTO sd_gone VALUES (pg_relation_filenode('sd_fts')), (pg_relation_filenode('sd2_fts'));
+SELECT sd_left() AS copies_before;
+ copies_before 
+---------------
+             2
+(1 row)
+
+DROP INDEX sd_fts;
+REINDEX INDEX sd2_fts;
+SELECT length(sd_top('sd2')) AS top_sd2, sd_left() AS copies_after;
+ top_sd2 | copies_after 
+---------+--------------
+      10 |            0
+(1 row)
+
+INSERT INTO sd_gone VALUES (pg_relation_filenode('sd2_fts'));
+TRUNCATE sd2;
+CREATE INDEX sd_fts ON sd USING fts (d);
+SELECT sd_left() AS copies_after_truncate;
+ copies_after_truncate 
+-----------------------
+                     0
+(1 row)
+
+-- TRUNCATE of a table created in the same transaction builds the index again in
+-- the same file: the lengths of the first rows must not rank the second ones
+BEGIN;
+CREATE TABLE sd3 (id int, d ftsdoc);
+CREATE INDEX sd3_fts ON sd3 USING fts (d);
+INSERT INTO sd3 SELECT g, to_ftsdoc('simple', 'alpha ' || repeat('x ', CASE g & 1 WHEN 0 THEN 3 ELSE 40 END))
+FROM generate_series(1, 200) g;
+SELECT fts_merge('sd3_fts') IS NOT NULL AS merged;
+ merged 
+--------
+ t
+(1 row)
+
+SELECT sd_top('sd3') AS even_ids;
+  even_ids  
+------------
+ 0000000000
+(1 row)
+
+SELECT pg_relation_filenode('sd3_fts') AS sd3_node \gset
+TRUNCATE sd3;
+SELECT pg_relation_filenode('sd3_fts') = :sd3_node AS same_file;
+ same_file 
+-----------
+ t
+(1 row)
+
+INSERT INTO sd3 SELECT g, to_ftsdoc('simple', 'alpha ' || repeat('x ', CASE g & 1 WHEN 1 THEN 3 ELSE 40 END))
+FROM generate_series(1, 200) g;
+SELECT fts_merge('sd3_fts') IS NOT NULL AS merged;
+ merged 
+--------
+ t
+(1 row)
+
+SELECT sd_top('sd3') AS odd_ids;
+  odd_ids   
+------------
+ 1111111111
+(1 row)
+
+COMMIT;
+-- a temporary index has one reader and gets no shared copy
+CREATE TEMP TABLE sd4 AS SELECT id, d FROM sd;
+CREATE INDEX sd4_fts ON sd4 USING fts (d);
+SELECT length(sd_top('sd4')) AS top_temp;
+ top_temp 
+----------
+       10
+(1 row)
+
+SELECT count(*) AS shared_copies FROM fts_shared_doclen_stats()
+WHERE relfilenumber = pg_relation_filenode('sd4_fts');
+ shared_copies 
+---------------
+             0
+(1 row)
+
+DROP FUNCTION sd_left();
+DROP FUNCTION sd_top(regclass);
+DROP TABLE sd_gone, sd2, sd3, sd4;
 DROP FUNCTION sd_scores(text, bool, int);
 DROP FUNCTION sd_same(text);
 DROP FUNCTION sd_copies();

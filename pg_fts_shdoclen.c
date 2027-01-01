@@ -34,8 +34,10 @@
  * reference on each copy it uses until the scan's resource owner is released.
  * A copy is freed only when no scan holds it.
  *
- * Identity: (database, index relfilenumber, doclenstart, ndocs, sumdoclen).
- * relfilenumber changes on REINDEX/TRUNCATE/VACUUM FULL.  A freed segment's
+ * Identity: (database, tablespace, index relfilenumber, doclenstart, ndocs,
+ * sumdoclen).  relfilenumber changes on REINDEX/TRUNCATE/VACUUM FULL, except for
+ * a TRUNCATE in the transaction that created the table (shdl_retire_dropped
+ * handles that, and the copies an index leaves behind).  A freed segment's
  * doclenstart cannot head a NEW segment while any scan that could hold the old
  * copy is alive: bm25_page_recyclable only reuses a freed page once the freeing
  * xid is behind every snapshot (or under AccessExclusiveLock, when no scan can
@@ -56,6 +58,9 @@
  * entry owned by another backend, when the query reads the sidecar's pages
  * (bm25_doclen_open).  A query never fails because of this cache.
  */
+#include <sys/stat.h>
+
+#include "common/relpath.h"
 #include "storage/dsm.h"
 #include "storage/dsm_registry.h"
 #include "storage/lwlock.h"
@@ -79,6 +84,7 @@ typedef struct BM25ShDoclenKey
 	Oid			dbid;
 	RelFileNumber relnumber;
 	BlockNumber doclenstart;
+	Oid			spcid;
 	double		ndocs;
 	double		sumdoclen;
 } BM25ShDoclenKey;
@@ -279,12 +285,27 @@ shdl_control(void)
 	return shdl_ctl;
 }
 
+static BM25ShDoclenKey
+shdl_make_key(Relation index, const BM25SegMeta *seg)
+{
+	BM25ShDoclenKey key;
+
+	memset(&key, 0, sizeof(key));
+	key.dbid = MyDatabaseId;
+	key.relnumber = index->rd_locator.relNumber;
+	key.doclenstart = seg->doclenstart;
+	key.spcid = index->rd_locator.spcOid;
+	key.ndocs = seg->ndocs;
+	key.sumdoclen = seg->sumdoclen;
+	return key;
+}
+
 static bool
 shdl_key_equal(const BM25ShDoclenKey *a, const BM25ShDoclenKey *b)
 {
 	return a->dbid == b->dbid && a->relnumber == b->relnumber &&
-		a->doclenstart == b->doclenstart && a->ndocs == b->ndocs &&
-		a->sumdoclen == b->sumdoclen;
+		a->doclenstart == b->doclenstart && a->spcid == b->spcid &&
+		a->ndocs == b->ndocs && a->sumdoclen == b->sumdoclen;
 }
 
 /*
@@ -362,6 +383,17 @@ shdl_unref_slot(int slot, dsm_handle handle)
 	 */
 }
 
+/* Retire a slot that is not FREE (control lock held EXCLUSIVE).  Returns the
+ * payload to unpin, invalid while the copy is being built or read. */
+static dsm_handle
+shdl_retire_slot(BM25ShDoclenSlot *s)
+{
+	if (s->state != SHDL_BUILDING && s->refcnt == 0)
+		return shdl_free_slot(s);
+	s->retired = true;
+	return DSM_HANDLE_INVALID;
+}
+
 /*
  * A segment is being freed (merge, vacuum rewrite): retire its shared copy.
  * Called before the segment's pages are released, so no NEW scan can find the
@@ -373,6 +405,7 @@ static void
 shdl_retire_segment(Relation index, const BM25SegMeta *seg)
 {
 	BM25ShDoclenControl *c = shdl_ctl;
+	BM25ShDoclenKey key = shdl_make_key(index, seg);
 	int			i,
 				nfreed = 0;
 	dsm_handle	freed[BM25_SHDOCLEN_SLOTS];
@@ -394,16 +427,79 @@ shdl_retire_segment(Relation index, const BM25SegMeta *seg)
 			freed[nfreed++] = shdl_free_slot(s);	/* left by its last reader */
 			continue;
 		}
-		if (s->state == SHDL_FREE || s->key.dbid != MyDatabaseId ||
-			s->key.relnumber != index->rd_locator.relNumber ||
-			s->key.doclenstart != seg->doclenstart || s->key.ndocs != seg->ndocs ||
-			s->key.sumdoclen != seg->sumdoclen)
-			continue;
-		if (s->state != SHDL_BUILDING && s->refcnt == 0)
-			freed[nfreed++] = shdl_free_slot(s);
-		else
-			s->retired = true;	/* BUILDING, or READY with readers */
+		if (s->state != SHDL_FREE && shdl_key_equal(&s->key, &key))
+			freed[nfreed++] = shdl_retire_slot(s);
 	}
+	LWLockRelease(&c->lock);
+	for (i = 0; i < nfreed; i++)
+		shdl_unpin(freed[i]);
+}
+
+/* Has the index of this copy been dropped, or given new storage?  Its file is
+ * then gone, or empty until the next checkpoint; an index is never empty. */
+static bool
+shdl_index_gone(const BM25ShDoclenKey *key)
+{
+	RelFileLocator rloc;
+	struct stat st;
+#if PG_VERSION_NUM >= 180000
+	RelPathStr	path;
+#else
+	char	   *path;
+#endif
+	int			rc;
+
+	rloc.spcOid = key->spcid;
+	rloc.dbOid = key->dbid;
+	rloc.relNumber = key->relnumber;
+	path = relpathperm(rloc, MAIN_FORKNUM);
+#if PG_VERSION_NUM >= 180000
+	rc = stat(path.str, &st);
+#else
+	rc = stat(path, &st);
+#endif
+	return rc != 0 ? errno == ENOENT : st.st_size == 0;
+}
+
+/*
+ * Retire the copies of indexes that no longer exist, in any database, and those
+ * of `rebuilt` (or NULL), an index about to be built: TRUNCATE in the transaction
+ * that created the table builds it again in the same file, where an old copy can
+ * have the key of a new segment.  Nothing tells this file about a DROP, REINDEX or
+ * TRUNCATE, so every build of an index or of a copy calls this.  The files are
+ * examined without the lock.
+ */
+static void
+shdl_retire_dropped(Relation rebuilt)
+{
+	BM25ShDoclenControl *c = shdl_control();
+	BM25ShDoclenKey keys[BM25_SHDOCLEN_SLOTS];
+	bool		gone[BM25_SHDOCLEN_SLOTS];
+	dsm_handle	freed[BM25_SHDOCLEN_SLOTS];
+	int			i,
+				nfreed = 0;
+
+	if (c == NULL)
+		return;
+	LWLockAcquire(&c->lock, LW_SHARED);
+	for (i = 0; i < BM25_SHDOCLEN_SLOTS; i++)
+	{
+		gone[i] = c->slots[i].state != SHDL_FREE;
+		keys[i] = c->slots[i].key;
+	}
+	LWLockRelease(&c->lock);
+	for (i = 0; i < BM25_SHDOCLEN_SLOTS; i++)
+		if (gone[i])
+			gone[i] = shdl_index_gone(&keys[i]) ||
+				(rebuilt != NULL && keys[i].dbid == MyDatabaseId &&
+				 keys[i].spcid == rebuilt->rd_locator.spcOid &&
+				 keys[i].relnumber == rebuilt->rd_locator.relNumber);
+
+	LWLockAcquire(&c->lock, LW_EXCLUSIVE);
+	for (i = 0; i < BM25_SHDOCLEN_SLOTS; i++)
+		if (gone[i] && c->slots[i].state != SHDL_FREE &&
+			shdl_key_equal(&c->slots[i].key, &keys[i]))
+			freed[nfreed++] = shdl_retire_slot(&c->slots[i]);
 	LWLockRelease(&c->lock);
 	for (i = 0; i < nfreed; i++)
 		shdl_unpin(freed[i]);
@@ -694,7 +790,7 @@ shdl_get(Relation index, const BM25SegMeta *seg, Size limit, bool build,
 		 const uint32 **base, const uint8 **byte, BlockNumber *minblk, uint32 *nblk)
 {
 	BM25ShDoclenControl *c;
-	BM25ShDoclenKey key;
+	BM25ShDoclenKey key = shdl_make_key(index, seg);
 	const BM25ShDoclenPayload *p = NULL;
 	int			slot = -1,
 				i;
@@ -710,14 +806,9 @@ shdl_get(Relation index, const BM25SegMeta *seg, Size limit, bool build,
 	/* room for the reference BEFORE taking it: nothing between taking the
 	 * refcnt and recording it may fail, or the count would leak */
 	shdl_reserve_ref();
+	if (build)
+		shdl_retire_dropped(NULL);
 	shdl_unmap_replaced(c);
-
-	memset(&key, 0, sizeof(key));
-	key.dbid = MyDatabaseId;
-	key.relnumber = index->rd_locator.relNumber;
-	key.doclenstart = seg->doclenstart;
-	key.ndocs = seg->ndocs;
-	key.sumdoclen = seg->sumdoclen;
 
 	LWLockAcquire(&c->lock, LW_EXCLUSIVE);
 	for (i = 0; i < BM25_SHDOCLEN_SLOTS; i++)
