@@ -312,8 +312,11 @@ typedef struct BM25BuildState
 	int			nflushes;		/* segments this participant has flushed so far */
 	int			nparticipants;	/* of a parallel build, which share
 								 * maintenance_work_mem; else 1 */
-	ParallelBlockTableScanDesc pscan;	/* of a parallel build, else NULL */
-	double		flushed;		/* memory that all flushes so far had filled */
+	/* In a parallel build: the segments of this participant, not in the
+	 * directory yet, and how many of them it may have.  Else NULL. */
+	BM25SegMeta *segs;
+	int			nsegs;
+	int			maxsegs;
 } BM25BuildState;
 
 /* Must order terms as merge_cmp_term() does. */
@@ -613,11 +616,18 @@ static void bm25_add_segment_with_room(Relation index, const BM25SegMeta *seg,
 									   BM25PendingClear *pc);
 static void bm25_read_meta(Relation index, BM25MetaPageData *out);
 static void bm25_free_page(Relation index, BlockNumber blk);
+static void bm25_free_page_as_of(Relation index, BlockNumber blk, TransactionId xid);
 static bool bm25_page_recyclable(Relation index, Page page);
 static bool bm25_page_is_free(Page page);
 static BlockNumber bm25_truncate_free_tail(Relation index);
 static void bm25_free_chain(Relation index, BlockNumber blk);
 static void bm25_free_segment(Relation index, const BM25SegMeta *seg);
+typedef void (*bm25_page_visitor) (Relation index, BlockNumber blk, void *arg);
+static uint32 bm25_walk_segment(Relation index, const BM25SegMeta *seg,
+								bm25_page_visitor visit, void *arg);
+static void bm25_merge_group_to_seg(Relation index, const BM25SegMeta *group,
+									uint32 ngroup, BM25SegMeta *out);
+static bool bm25_build_collapses(Relation index);
 
 /*
  * Memory that one participant of a build may fill before it writes a segment.
@@ -635,29 +645,12 @@ bm25_build_mem_budget(const BM25BuildState *bs)
 /*
  * How far that budget may grow (see bm25_build_flush_segment): to twice its size,
  * or to pg_fts.build_mem_ceiling_mb if that is more.
- *
- * All participants of a parallel build write into one directory of
- * BM25_MAX_SEGMENTS entries, and cannot merge to make room: a full directory is
- * an error that throws the build away.  So it is more if the rest of the table
- * would not fit, going by what this participant has filled so far.  Each one
- * needs a last entry when the scan ends, and a quarter of the others is spare.
  */
 static Size
-bm25_build_mem_ceiling(const BM25BuildState *bs, uint32 nsegments)
+bm25_build_mem_ceiling(const BM25BuildState *bs)
 {
-	Size		ceiling = Max(2 * bm25_build_mem_budget(bs),
-							  (Size) Max(pg_fts_build_mem_ceiling_mb, 0) * 1024 * 1024);
-
-	if (bs->pscan != NULL)
-	{
-		double		total = Max((double) bs->pscan->phs_nblocks, 1);
-		double		done = Min((double) pg_atomic_read_u64(&bs->pscan->phs_nallocated), total);
-		double		left = bs->flushed * (total - done) / Max(done, 1);
-		double		entries = (BM25_MAX_SEGMENTS - (double) nsegments) / bs->nparticipants - 1;
-
-		ceiling = Max(ceiling, (Size) (left / Max(entries * 0.75, 1)));
-	}
-	return ceiling;
+	return Max(2 * bm25_build_mem_budget(bs),
+			   (Size) Max(pg_fts_build_mem_ceiling_mb, 0) * 1024 * 1024);
 }
 
 /*
@@ -668,6 +661,76 @@ bm25_build_mem_ceiling(const BM25BuildState *bs, uint32 nsegments)
  */
 #define BM25_BUILD_FLUSHES_PER_TIER 8
 
+
+static int
+cmp_segmeta_ndocs(const void *a, const void *b)
+{
+	double		x = ((const BM25SegMeta *) a)->ndocs,
+				y = ((const BM25SegMeta *) b)->ndocs;
+
+	return (x > y) - (x < y);
+}
+
+/* Free a page of a segment that was never in the directory: no scan can have seen
+ * it, so it can be used again at once. */
+static void
+bm25_free_own_visitor(Relation index, BlockNumber blk, void *arg)
+{
+	(void) arg;
+	bm25_free_page_as_of(index, blk, FrozenTransactionId);
+}
+
+/*
+ * Merge the n smallest segments of a participant of a parallel build into one.
+ *
+ * The directory has BM25_MAX_SEGMENTS entries for all participants together, and
+ * nobody can tell how many segments a table will need: documents can be spread
+ * unevenly, be stored out of line, or be missing.  So each participant has a share
+ * of the entries and merges when it has used it.  Nobody else knows of these
+ * segments, so this needs no lock.
+ */
+static void
+bm25_build_merge_own(Relation index, BM25BuildState *bs, int n)
+{
+	BM25SegMeta merged;
+	int			i;
+
+	if (n < 2)
+		n = Min(2, bs->nsegs);
+	if (n < 2)
+		return;
+	qsort(bs->segs, bs->nsegs, sizeof(BM25SegMeta), cmp_segmeta_ndocs);
+	bm25_merge_group_to_seg(index, bs->segs, (uint32) n, &merged);
+	for (i = 0; i < n; i++)
+		(void) bm25_walk_segment(index, &bs->segs[i], bm25_free_own_visitor, NULL);
+	IndexFreeSpaceMapVacuum(index);
+	memmove(&bs->segs[1], &bs->segs[n], (bs->nsegs - n) * sizeof(BM25SegMeta));
+	bs->segs[0] = merged;
+	bs->nsegs -= n - 1;
+}
+
+/*
+ * The end of a participant's scan: add its segments to the directory.  If the
+ * index is too large to become one segment (bm25_build_finalize), the leader
+ * merges on alone, so leave it little to do.
+ */
+static void
+bm25_build_publish_own(Relation index, BM25BuildState *bs)
+{
+	int			i;
+
+	if (!bm25_build_collapses(index))
+		bm25_build_merge_own(index, bs, bs->nsegs);
+	else if (bs->nsegs > bs->maxsegs)
+		bm25_build_merge_own(index, bs, bs->nsegs - bs->maxsegs + 1);
+	for (i = 0; i < bs->nsegs; i++)
+		if (!bm25_meta_add_segment(index, &bs->segs[i], NULL))
+			ereport(ERROR,
+					(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+					 errmsg("bm25 index \"%s\" reached the maximum of %d segments during a parallel build",
+							RelationGetRelationName(index), BM25_MAX_SEGMENTS),
+					 errhint("Lower max_parallel_maintenance_workers.")));
+}
 
 /*
  * Flush the current in-memory build state as one immutable segment and reset
@@ -704,23 +767,16 @@ bm25_build_flush_segment(Relation index, BM25BuildState *bs)
 	bm25_write_segment(index, bs, &seg);
 
 	/*
-	 * Install the descriptor without ever failing on a full directory.  In a
-	 * PARALLEL build several participants flush concurrently and re-entering the
-	 * merge machinery here risks the finalize wedge that 1.1.2 fixed, so a
-	 * parallel participant uses the plain add and leaves compaction to the
-	 * serial finalize; the build's flush-budget ceiling keeps its own segment
-	 * count well under the cap.  Every other path (serial build, and especially
-	 * live INSERT/pending-flush on a visible index) uses the room-ensuring add
-	 * so a write is never refused because merging fell behind.
+	 * A participant of a parallel build keeps its segments to itself: it cannot
+	 * merge those of others.  Every other path adds the segment to the directory,
+	 * and merges if that is full, so a write is never refused because merging
+	 * fell behind.
 	 */
-	if (IsInParallelMode())
+	if (bs->segs != NULL)
 	{
-		if (!bm25_meta_add_segment(index, &seg, NULL))
-			ereport(ERROR,
-					(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
-					 errmsg("bm25 index \"%s\" reached the maximum of %d segments during a parallel build",
-							RelationGetRelationName(index), BM25_MAX_SEGMENTS),
-					 errhint("Raise pg_fts.build_mem_ceiling_mb (fewer, larger segments) or lower max_parallel_maintenance_workers.")));
+		if (bs->nsegs >= bs->maxsegs)
+			bm25_build_merge_own(index, bs, (bs->nsegs + 1) / 2);
+		bs->segs[bs->nsegs++] = seg;
 	}
 	else
 		bm25_add_segment_with_room(index, &seg, NULL);
@@ -738,20 +794,10 @@ bm25_build_flush_segment(Relation index, BM25BuildState *bs)
 		 RelationGetRelationName(index), seg.nterms, bs->ndocs, bs->nflushes + 1);
 
 	bs->nflushes++;
-	bs->flushed += MemoryContextMemAllocated(bs->ctx, true);
-	{
-		BM25MetaPageData meta;
-		Size		ceiling;
-
-		bm25_read_meta(index, &meta);
-		ceiling = bm25_build_mem_ceiling(bs, meta.nsegments);
-		if (bs->flush_budget == 0)
-			bs->flush_budget = bm25_build_mem_budget(bs);
-		if (bs->flush_budget < ceiling &&
-			(bs->nflushes % BM25_BUILD_FLUSHES_PER_TIER == 0 ||
-			 ceiling > 2 * bm25_build_mem_budget(bs)))
-			bs->flush_budget = Min(bs->flush_budget * 2, ceiling);
-	}
+	if (bs->flush_budget == 0)
+		bs->flush_budget = bm25_build_mem_budget(bs);
+	if (bs->nflushes % BM25_BUILD_FLUSHES_PER_TIER == 0)
+		bs->flush_budget = Min(bs->flush_budget * 2, bm25_build_mem_ceiling(bs));
 
 	/* reset: free everything in the build context and start a fresh segment */
 	MemoryContextReset(bs->ctx);
@@ -953,6 +999,50 @@ bm25_readbuf(Relation index, BlockNumber blk)
 }
 
 /*
+ * The most postings that a term of a segment in the directory can have:
+ * bm25_decode_term() clamps df to this before it sizes an allocation.  df is read
+ * from a dictionary entry on a page pinned only BUFFER_LOCK_SHARE; a concurrent
+ * merge/vacuum can free this segment's pages while a concurrent insert
+ * recycles and overwrites them (pg_fts recycles freed pages with no
+ * deletion-xid gate), so a scan that snapshotted the directory before that
+ * can read a recycled dict page whose "df" is arbitrary -- which turned
+ * the posting allocation into an "invalid memory alloc request size"
+ * (a multi-gigabyte request) and aborted a live query.
+ *
+ * The ceiling must be a bound no LEGITIMATE df can exceed, or we truncate
+ * real postings.  A term's df counts documents at index time, so it can
+ * exceed the current LIVE corpus size once rows are tombstoned -- the live
+ * metapage ndocs is therefore the WRONG bound (it under-counts and drops
+ * postings for a term whose docs were partly deleted).  The correct bound is
+ * the total documents ever recorded across all segments INCLUDING tombstoned
+ * ones (BM25SegMeta.ndocs is defined as docs incl. tombstones), i.e. the sum
+ * of seg.ndocs; no term appears in more documents than exist.  A garbage df
+ * is clamped to that; the block loop then decodes only the real posting
+ * chain (delimited by nextblk), and the scan's generation re-check detects
+ * the stale read and restarts.  The metapage is effectively always resident.
+ */
+static uint32
+bm25_max_df(Relation index)
+{
+	BM25MetaPageData cmeta;
+	double		total = 0;
+	uint32		maxdf;
+	uint32		s;
+	Buffer		mb = bm25_readbuf(index, BM25_METAPAGE_BLKNO);
+
+	LockBuffer(mb, BUFFER_LOCK_SHARE);
+	bm25_meta_from_page(BufferGetPage(mb), &cmeta);
+	UnlockReleaseBuffer(mb);
+	for (s = 0; s < cmeta.nsegments && s < BM25_MAX_SEGMENTS; s++)
+		total += cmeta.segs[s].ndocs;	/* incl. tombstoned */
+	total += cmeta.npending;		/* unmerged docs can match too */
+	maxdf = (total >= (double) UINT32_MAX) ? UINT32_MAX : (uint32) total;
+	if (maxdf < 1)
+		maxdf = 1;
+	return maxdf;
+}
+
+/*
  * Decode exactly one term's postings from the shared posting chain: start at
  * (firstblk, firstoff) and decode consecutive blocks -- following nextblk
  * across pages -- until `df` postings have been read.  A term's blocks are
@@ -978,7 +1068,7 @@ bm25_readbuf(Relation index, BlockNumber blk)
  * so it is unaffected.  docids_only forces want_positions off internally.
  */
 static int
-bm25_decode_term(Relation index, BlockNumber firstblk, uint32 firstoff,
+bm25_decode_term_max(Relation index, uint32 maxdf, BlockNumber firstblk, uint32 firstoff,
 				 uint32 df, BM25Posting **out, uint32 **blockmax,
 				 bool want_positions, uint32 **posarena, bool docids_only,
 				 bool has_doclen_col)
@@ -1001,47 +1091,7 @@ bm25_decode_term(Relation index, BlockNumber firstblk, uint32 firstoff,
 	if (docids_only)
 		want_positions = false;
 
-	/*
-	 * Clamp df to a sane ceiling before sizing the allocation.  df is read from
-	 * a dictionary entry on a page pinned only BUFFER_LOCK_SHARE; a concurrent
-	 * merge/vacuum can free this segment's pages while a concurrent insert
-	 * recycles and overwrites them (pg_fts recycles freed pages with no
-	 * deletion-xid gate), so a scan that snapshotted the directory before that
-	 * can read a recycled dict page whose "df" is arbitrary -- which turned
-	 * the posting allocation below into an "invalid memory alloc request size"
-	 * (a multi-gigabyte request) and aborted a live query.
-	 *
-	 * The ceiling must be a bound no LEGITIMATE df can exceed, or we truncate
-	 * real postings.  A term's df counts documents at index time, so it can
-	 * exceed the current LIVE corpus size once rows are tombstoned -- the live
-	 * metapage ndocs is therefore the WRONG bound (it under-counts and drops
-	 * postings for a term whose docs were partly deleted).  The correct bound is
-	 * the total documents ever recorded across all segments INCLUDING tombstoned
-	 * ones (BM25SegMeta.ndocs is defined as docs incl. tombstones), i.e. the sum
-	 * of seg.ndocs; no term appears in more documents than exist.  A garbage df
-	 * is clamped to that; the block loop then decodes only the real posting
-	 * chain (delimited by nextblk), and the scan's generation re-check detects
-	 * the stale read and restarts.  The metapage is effectively always resident.
-	 */
-	{
-		BM25MetaPageData cmeta;
-		double		total = 0;
-		uint32		maxdf;
-		uint32		s;
-		Buffer		mb = bm25_readbuf(index, BM25_METAPAGE_BLKNO);
-
-		LockBuffer(mb, BUFFER_LOCK_SHARE);
-		bm25_meta_from_page(BufferGetPage(mb), &cmeta);
-		UnlockReleaseBuffer(mb);
-		for (s = 0; s < cmeta.nsegments && s < BM25_MAX_SEGMENTS; s++)
-			total += cmeta.segs[s].ndocs;	/* incl. tombstoned */
-		total += cmeta.npending;		/* unmerged docs can match too */
-		maxdf = (total >= (double) UINT32_MAX) ? UINT32_MAX : (uint32) total;
-		if (maxdf < 1)
-			maxdf = 1;
-		if (df > maxdf)
-			df = maxdf;
-	}
+	df = Min(df, maxdf);		/* bm25_max_df() */
 
 	posts = (BM25Posting *) ((Size) df * sizeof(BM25Posting) > MaxAllocSize
 							 ? MemoryContextAllocHuge(CurrentMemoryContext,
@@ -1324,6 +1374,17 @@ done:
 	else if (parena)
 		pfree(parena);
 	return n;
+}
+
+static int
+bm25_decode_term(Relation index, BlockNumber firstblk, uint32 firstoff,
+				 uint32 df, BM25Posting **out, uint32 **blockmax,
+				 bool want_positions, uint32 **posarena, bool docids_only,
+				 bool has_doclen_col)
+{
+	return bm25_decode_term_max(index, bm25_max_df(index), firstblk, firstoff, df, out,
+								blockmax, want_positions, posarena, docids_only,
+								has_doclen_col);
 }
 
 /* ----- writing the index pages ----- */
@@ -4814,8 +4875,15 @@ bm25_merge_segments_streaming(Relation index, const BM25SegMeta *chosen,
 	double	   *noterms;		/* per v3 source: documents without terms */
 	DictSpill	spill;			/* per-output-term dict metadata, spilled to disk */
 	uint32		nout PG_USED_FOR_ASSERTS_ONLY = 0;
+	uint32		maxdf;
+	double		ndocs = 0;
 	uint32		i;
 	MemoryContext old = MemoryContextSwitchTo(bs->ctx);
+
+	/* the inputs need not be in the directory (bm25_build_merge_own) */
+	for (i = 0; i < nsel; i++)
+		ndocs += chosen[i].ndocs;
+	maxdf = Max(bm25_max_df(index), (uint32) Min(ndocs, (double) PG_UINT32_MAX));
 
 	srcv = (MergeSource *) palloc0(nsel * sizeof(MergeSource));
 	nolen = (double *) palloc0(nsel * sizeof(double));
@@ -4949,9 +5017,9 @@ bm25_merge_segments_streaming(Relation index, const BM25SegMeta *chosen,
 			if (BM25_DICT_NOTERMS(mt))
 				noterms[i] = mt->df;
 
-			np = bm25_decode_term(index, mt->firstposting, mt->firstoffset,
-								  mt->df, &post, NULL, bs->want_positions,
-								  &posarena, false, s->has_doclen_col);
+			np = bm25_decode_term_max(index, maxdf, mt->firstposting, mt->firstoffset,
+									  mt->df, &post, NULL, bs->want_positions,
+									  &posarena, false, s->has_doclen_col);
 			dlhint = 0;			/* this term's postings ascend: resume forward */
 			for (k = 0; k < np; k++)
 			{
@@ -5141,7 +5209,7 @@ bm25_merge_segments_streaming(Relation index, const BM25SegMeta *chosen,
  * bm25_page_recyclable reads that form too (no REINDEX, no format change).
  */
 static void
-bm25_free_page(Relation index, BlockNumber blk)
+bm25_free_page_as_of(Relation index, BlockNumber blk, TransactionId xid)
 {
 	Buffer		buf = bm25_readbuf(index, blk);
 	GenericXLogState *state;
@@ -5154,10 +5222,16 @@ bm25_free_page(Relation index, BlockNumber blk)
 	op = BM25PageGetOpaque(page);
 	op->flags |= BM25_FREED;
 	/* free-time XID horizon; nextblk is left intact for in-flight walks */
-	((PageHeader) page)->pd_prune_xid = ReadNextTransactionId();
+	((PageHeader) page)->pd_prune_xid = xid;
 	GenericXLogFinish(state);
 	UnlockReleaseBuffer(buf);
 	RecordFreeIndexPage(index, blk);
+}
+
+static void
+bm25_free_page(Relation index, BlockNumber blk)
+{
+	bm25_free_page_as_of(index, blk, ReadNextTransactionId());
 }
 
 /*
@@ -5235,6 +5309,8 @@ bm25_page_recyclable(Relation index, Page page)
 	{
 		TransactionId fxid = ((PageHeader) page)->pd_prune_xid;
 
+		if (fxid == FrozenTransactionId)
+			return true;		/* never published, see bm25_free_own_visitor */
 		if (!TransactionIdIsValid(fxid))
 			fxid = (TransactionId) op->nextblk;	/* freed by 1.8.x-1.10.x */
 		return GlobalVisCheckRemovableXid(NULL, fxid);
@@ -5278,7 +5354,6 @@ bm25_sm_open_checked(Relation index, BlockNumber blk, const char *what,
 }
 
 /* Called on each page of a walk, unlocked, after its link has been read. */
-typedef void (*bm25_page_visitor) (Relation index, BlockNumber blk, void *arg);
 
 /* Visit each page of a chained page list (dict/trigram/posting/data). */
 static void
@@ -6141,6 +6216,16 @@ bm25_merge_all(Relation index, bool try_parallel, bool one_pass)
 	return didwork;
 }
 
+/* Is this small enough for a build to merge everything into one segment? */
+static bool
+bm25_build_collapses(Relation index)
+{
+	uint64		sizemb = (uint64) RelationGetNumberOfBlocks(index) * BLCKSZ / (1024 * 1024);
+
+	return pg_fts_build_collapse_max_mb == 0 ||
+		sizemb <= (uint64) pg_fts_build_collapse_max_mb;
+}
+
 static int
 bm25_nsegments(Relation index)
 {
@@ -6215,8 +6300,7 @@ bm25_build_finalize(Relation index)
 	sizemb = ((uint64) nblocks * BLCKSZ) / (1024 * 1024);
 	nseg = bm25_nsegments(index);
 
-	if (pg_fts_build_collapse_max_mb == 0 ||
-		sizemb <= (uint64) pg_fts_build_collapse_max_mb)
+	if (bm25_build_collapses(index))
 	{
 		if (nseg > 1)
 			elog(DEBUG1, "pg_fts build: index \"%s\": collapsing %d segments to one (%lu MB <= collapse cap %d MB)",
@@ -7046,10 +7130,6 @@ bm25_scan_and_build(Relation heap, Relation index, IndexInfo *indexInfo,
 #else
 		scan = table_beginscan_parallel(heap, pscan);
 #endif
-	/* another table access method may not scan by block */
-	if (pscan != NULL &&
-		heap->rd_tableam->parallelscan_initialize == table_block_parallelscan_initialize)
-		bs->pscan = (ParallelBlockTableScanDesc) pscan;
 	return table_index_build_scan(heap, index, indexInfo, true, true,
 								  bm25_build_callback, (void *) bs, scan);
 }
@@ -7057,6 +7137,15 @@ bm25_scan_and_build(Relation heap, Relation index, IndexInfo *indexInfo,
 /*
  * Worker entry point (registered as "pg_fts"/"bm25_parallel_build_main").
  */
+/* Give a participant its share of the segment directory. */
+static void
+bm25_build_share_directory(BM25BuildState *bs, const BM25Shared *bm25shared)
+{
+	bs->maxsegs = Max(BM25_MAX_SEGMENTS / bm25shared->nparticipants, 1);
+	bs->segs = (BM25SegMeta *) palloc((bs->maxsegs + 1) * sizeof(BM25SegMeta));
+	bs->nsegs = 0;
+}
+
 PGDLLEXPORT void bm25_parallel_build_main(dsm_segment *seg, shm_toc *toc);
 
 void
@@ -7116,12 +7205,12 @@ bm25_parallel_build_main(dsm_segment *seg, shm_toc *toc)
 	bs.flush_budget = 0;
 	bs.nflushes = 0;
 	bs.nparticipants = bm25shared->nparticipants;
-	bs.pscan = NULL;
-	bs.flushed = 0;
+	bm25_build_share_directory(&bs, bm25shared);
 	bm25_build_ht_init(&bs);
 	bm25_maint_io_begin();		/* this worker's segment writes through a ring */
 	reltuples = bm25_scan_and_build(heap, index, indexInfo, &bs, pscan);
 	bm25_build_flush_segment(index, &bs);	/* worker's residual -> a segment */
+	bm25_build_publish_own(index, &bs);
 	bm25_maint_io_end();
 	MemoryContextDelete(bs.ctx);
 
@@ -7331,8 +7420,9 @@ bm25_build(Relation heap, Relation index, IndexInfo *indexInfo)
 	bs.flush_budget = 0;
 	bs.nflushes = 0;
 	bs.nparticipants = bm25leader ? bm25leader->pcxt->nworkers_launched + 1 : 1;
-	bs.pscan = NULL;
-	bs.flushed = 0;
+	bs.segs = NULL;
+	if (bm25leader != NULL)
+		bm25_build_share_directory(&bs, bm25leader->bm25shared);
 	bm25_build_ht_init(&bs);
 
 	if (bm25leader != NULL)
@@ -7347,6 +7437,7 @@ bm25_build(Relation heap, Relation index, IndexInfo *indexInfo)
 
 		reltuples = bm25_scan_and_build(heap, index, indexInfo, &bs, pscan);
 		bm25_build_flush_segment(index, &bs);
+		bm25_build_publish_own(index, &bs);
 
 		/* add the workers' tuple counts BEFORE tearing down the DSM */
 		reltuples += bm25_end_parallel(bm25leader, indexInfo);
@@ -7489,8 +7580,7 @@ bm25_insert_oversized_as_segment(Relation index, FtsDoc doc, ItemPointer tid)
 	bs.sumdoclen = 0;
 	bs.nflushes = 0;
 	bs.nparticipants = 1;
-	bs.pscan = NULL;
-	bs.flushed = 0;
+	bs.segs = NULL;
 	bs.flush_budget = 0;
 	bm25_build_ht_init(&bs);
 
@@ -7947,8 +8037,7 @@ bm25_flush_pending(Relation index)
 	bs.sumdoclen = 0;
 	bs.nflushes = 0;
 	bs.nparticipants = 1;
-	bs.pscan = NULL;
-	bs.flushed = 0;
+	bs.segs = NULL;
 	bs.flush_budget = 0;
 	{
 		HASHCTL		ctl;
