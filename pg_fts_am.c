@@ -2714,13 +2714,13 @@ typedef struct BM25DoclenResident
 	uint64		last;			/* highest docid in the resident block */
 	int			hint;			/* resume index: the scan probes ASCENDING docids, so the
 								 * next hit is usually at/just after the previous one */
-	/* per-scan private slot arrays, used only when shared_doclen is on but the
-	 * shared copy could not be had (palloc'd in the scan's context) */
-	bool		pslot_tried;
-	uint32	   *pslot_base;
-	uint8	   *pslot_byte;
-	BlockNumber pslot_minblk;
-	uint32		pslot_nblk;
+	/* the segment's slot arrays when they are not in the relcache chunk: the
+	 * shared copy, or arrays this scan built (slot_nblk == 0: neither) */
+	bool		opened;			/* bm25_doclen_open has run */
+	const uint32 *slot_base;
+	const uint8 *slot_byte;
+	BlockNumber slot_minblk;
+	uint32		slot_nblk;
 } BM25DoclenResident;
 
 typedef struct BM25DoclenCursor
@@ -2742,21 +2742,20 @@ typedef struct BM25DoclenCursor
 } BM25DoclenCursor;
 
 /*
- * Relation-level doclen page-directory cache (ONE contiguous chunk, the
- * rd_amcache single-chunk contract).  Layout: header, then for each live
- * sidecar segment its (first_docid[], blk[]) page directory, packed back to
- * back.  Rebuilt only when the metapage `generation` moves.  The whole thing is
- * a few KB (one 12-byte entry per sidecar PAGE, ~534 for a 2.19M-doc segment),
- * so a single palloc satisfies rd_amcache's "single chunk, pfree()d wholesale
- * on relcache invalidation" rule (the 1.5.4 20MB multi-chunk decoded array
- * violated it -- this does not).
+ * Relation-level cache (ONE contiguous chunk, the rd_amcache single-chunk
+ * contract): a header, then the parts below, packed back to back and addressed
+ * by their byte offset from the start of the chunk.  Rebuilt when the metapage
+ * `generation` moves.  Every new backend builds it in its first statement, often
+ * while planning, so nothing that reads a page per few thousand documents
+ * belongs in the initial build: a sidecar's page directory is added by the
+ * first scan that has to read lengths from the pages (bm25_doclendir_add_pages).
  */
 typedef struct BM25DoclenDir
 {
-	BlockNumber start;			/* segment doclenstart this directory describes */
-	int			n;				/* number of pages (entries) */
-	int			docid_off;		/* uint64 index into the packed docid[] region */
-	int			blk_off;		/* BlockNumber index into the packed blk[] region */
+	BlockNumber start;			/* segment doclenstart this entry describes */
+	int			n;				/* pages in the directory; 0 = not read yet */
+	Size		docid_off;		/* uint64 docid[n]: each page's first docid */
+	Size		blk_off;		/* BlockNumber blk[n], parallel */
 	/*
 	 * C1 (1.9.0): resident SLOT-indexed doclen array, or slot_nblk == 0 when this
 	 * segment did not fit pg_fts.doclen_cache_mb.  A docid is heap_block * F +
@@ -2772,19 +2771,34 @@ typedef struct BM25DoclenDir
 	uint32		slot_nblk;
 	Size		slot_base_off;	/* uint32 base[slot_nblk + 1] */
 	Size		slot_byte_off;	/* uint8 bytes[base[slot_nblk]] */
+	bool		no_slots;		/* the arrays exceed the budget of a private copy */
 } BM25DoclenDir;
 
 /*
- * I7 (1.12.0): one segment's dictionary-index directory, cached so a
- * dictionary seek binary-searches memory instead of re-reading the index chain
- * under buffer pins and share locks.  `n` entries at `entry_off` (bytes from the
- * chunk start): uint32 offsets into a packed (blk uint32, termlen uint32,
- * term[]) region, sorted exactly as on disk.  Keyed by the segment's
+ * I7 (1.12.0): one segment's dictionary-index directory, cached so that a
+ * dictionary seek does not read the index chain from its head under buffer pins
+ * and share locks that every concurrent query takes too.  It lists the chain's
+ * pages with the first term of each, and has room for a copy of every page,
+ * filled when a seek first needs that page: copying them all would cost every
+ * new backend more than its first query.  Keyed by the segment's
  * (dictstart, dictindexstart); a segment's dict pages are immutable while it is
  * listed, and any listing change bumps the metapage generation, which rebuilds
- * the chunk.  n == 0: not cached (no index, malformed chain, or over budget) ->
- * the chain walk.
+ * the chunk.  A segment without one (no index, malformed chain, or over budget)
+ * uses the chain walk.
  */
+typedef struct BM25DictDirPage
+{
+	uint32		first_off;		/* from the chunk start: the page's first entry,
+								 * with the page's own block number as blk */
+	uint32		nentries;		/* entries in its copy; 0 = not copied yet */
+} BM25DictDirPage;
+
+typedef struct BM25DictPageCopy
+{
+	uint16		offs[BM25_DICTINDEX_MAXENTRIES];
+	PGAlignedBlock page;
+} BM25DictPageCopy;
+
 typedef struct BM25DictDir
 {
 	BlockNumber dictstart;
@@ -2792,8 +2806,9 @@ typedef struct BM25DictDir
 	uint32		nterms;			/* identity, with ndocs/sumdoclen: see bm25_dictdir_find */
 	double		ndocs;
 	double		sumdoclen;
-	uint32		n;
-	Size		entry_off;		/* uint32 off[n], each to a packed entry */
+	uint32		n;				/* pages in the chain */
+	Size		pages_off;		/* BM25DictDirPage[n] */
+	Size		copies_off;		/* BM25DictPageCopy[n]; memory untouched until used */
 } BM25DictDir;
 
 typedef struct BM25DoclenDirCache
@@ -2801,34 +2816,30 @@ typedef struct BM25DoclenDirCache
 	uint32		generation;		/* metapage generation this cache was built at */
 	bool		private_slots;	/* built with per-backend slot arrays (shared off) */
 	int			nsegs;
-	int			ndocid;			/* total entries across all segs (docid[] len) */
 	Size		used;			/* bytes of this chunk in use (appenders copy this much) */
 	int			budget_mb;		/* pg_fts.doclen_cache_mb it was built under */
 	int			ndictdirs;		/* I7: dictionary-index directories cached */
 	bool		complete;		/* every builder finished (1.15.0: attached early) */
 	BM25DictDir dictdirs[BM25_MAX_SEGMENTS];
 	BM25DoclenDir segs[BM25_MAX_SEGMENTS];
-	/* packed regions follow in the SAME allocation: uint64 docid[ndocid] then
-	 * BlockNumber blk[ndocid].  Accessed via the *_off indices above. */
-	uint64		data[FLEXIBLE_ARRAY_MEMBER];
+	uint64		data[FLEXIBLE_ARRAY_MEMBER];	/* the packed parts */
 } BM25DoclenDirCache;
 
-#define BM25_DOCLENDIR_DOCIDS(dc) ((dc)->data)
-#define BM25_DOCLENDIR_BLKS(dc)   ((BlockNumber *) ((dc)->data + (dc)->ndocid))
-
-/* Walk ONE segment's sidecar chain reading only page headers, appending a
- * (first_docid, blk) entry per page into docid[]/blk[] starting at *pos.
- * Returns the entry count for this segment. */
+/* Walk ONE segment's sidecar chain reading only page headers.  Returns the number
+ * of pages, with each page's first docid and block number in palloc'd arrays. */
 static int
 bm25_doclendir_scan_seg(Relation index, BlockNumber start,
-						uint64 *docid, BlockNumber *blk, int cap, int *pos)
+						uint64 **docid, BlockNumber **blk)
 {
 	BlockNumber b = start;
 	BlockNumber nblocks = RelationGetNumberOfBlocks(index);
 	uint32		visited = 0;
+	int			cap = 1024;
 	int			n = 0;
 
-	while (b != InvalidBlockNumber && *pos < cap)
+	*docid = (uint64 *) palloc(cap * sizeof(uint64));
+	*blk = (BlockNumber *) palloc(cap * sizeof(BlockNumber));
+	while (b != InvalidBlockNumber)
 	{
 		Buffer		buf;
 		Page		page;
@@ -2839,6 +2850,12 @@ bm25_doclendir_scan_seg(Relation index, BlockNumber start,
 		CHECK_FOR_INTERRUPTS();
 		if (b >= nblocks || visited++ > nblocks)
 			break;
+		if (n == cap)
+		{
+			cap *= 2;
+			*docid = (uint64 *) FTS_REALLOC_MAYBE_HUGE(*docid, cap * sizeof(uint64));
+			*blk = (BlockNumber *) FTS_REALLOC_MAYBE_HUGE(*blk, cap * sizeof(BlockNumber));
+		}
 		buf = bm25_readbuf(index, b);
 		LockBuffer(buf, BUFFER_LOCK_SHARE);
 		page = BufferGetPage(buf);
@@ -2857,9 +2874,8 @@ bm25_doclendir_scan_seg(Relation index, BlockNumber start,
 
 			if (bh->count > 0 && bh->count <= BM25_BLOCK_SIZE)
 			{
-				docid[*pos] = ((uint64) bh->first_docid_hi << 32) | bh->first_docid_lo;
-				blk[*pos] = b;
-				(*pos)++;
+				(*docid)[n] = ((uint64) bh->first_docid_hi << 32) | bh->first_docid_lo;
+				(*blk)[n] = b;
 				n++;
 			}
 		}
@@ -2869,59 +2885,27 @@ bm25_doclendir_scan_seg(Relation index, BlockNumber start,
 	return n;
 }
 
-/* Count sidecar pages in a segment (header-only walk), to size the cache. */
-static int
-bm25_doclendir_count_seg(Relation index, BlockNumber start)
-{
-	BlockNumber b = start;
-	BlockNumber nblocks = RelationGetNumberOfBlocks(index);
-	uint32		visited = 0;
-	int			n = 0;
-
-	while (b != InvalidBlockNumber)
-	{
-		Buffer		buf;
-		Page		page;
-		BlockNumber next;
-
-		CHECK_FOR_INTERRUPTS();
-		if (b >= nblocks || visited++ > nblocks)
-			break;
-		buf = bm25_readbuf(index, b);
-		LockBuffer(buf, BUFFER_LOCK_SHARE);
-		page = BufferGetPage(buf);
-		if (PageIsNew(page) || !(BM25PageGetOpaque(page)->flags & BM25_DOCLEN))
-		{
-			UnlockReleaseBuffer(buf);
-			break;
-		}
-		next = BM25PageGetOpaque(page)->nextblk;
-		n++;
-		UnlockReleaseBuffer(buf);
-		b = next;
-	}
-	return n;
-}
-
-/*
- * Get the relcache page-directory cache, (re)building it as ONE chunk in
- * CacheMemoryContext if absent or stale (generation moved).  `meta` supplies
- * the live segment doclenstarts + generation.  Returns NULL if no v4 segment
- * has a sidecar (nothing to cache).
- */
-static BM25DoclenDirCache *bm25_doclendir_add_slots(Relation index, BM25DoclenDirCache *dc);
 static BM25DoclenDirCache *bm25_dictdir_add(Relation index, const BM25MetaPageData *meta,
 											BM25DoclenDirCache *dc);
 
+/* A temporary index has one reader, and its relfilenumber alone does not identify
+ * it, so its document lengths stay out of shared memory. */
+static inline bool
+bm25_doclen_sharable(Relation index)
+{
+	return pg_fts_shared_doclen && IsUnderPostmaster && !RelationUsesLocalBuffers(index);
+}
+
+/*
+ * Get the relcache cache, (re)building it as ONE chunk in CacheMemoryContext if
+ * absent or stale (generation moved).  `meta` supplies the live segments and the
+ * generation.
+ */
 static BM25DoclenDirCache *
 bm25_doclendir_cache(Relation index, const BM25MetaPageData *meta)
 {
 	BM25DoclenDirCache *dc = (BM25DoclenDirCache *) index->rd_amcache;
-	int			total = 0;
 	uint32		s;
-	int			pos = 0;
-	Size		sz;
-	MemoryContext old;
 
 	/*
 	 * Valid only for the generation AND the settings it was built under: the
@@ -2931,7 +2915,7 @@ bm25_doclendir_cache(Relation index, const BM25MetaPageData *meta)
 	 * only took effect at the next directory change).
 	 */
 	if (dc != NULL && dc->complete && dc->generation == meta->generation &&
-		dc->private_slots == !(pg_fts_shared_doclen && IsUnderPostmaster) &&
+		dc->private_slots == !bm25_doclen_sharable(index) &&
 		dc->budget_mb == pg_fts_doclen_cache_mb)
 		return dc;
 
@@ -2943,74 +2927,76 @@ bm25_doclendir_cache(Relation index, const BM25MetaPageData *meta)
 		dc = NULL;
 	}
 
-	/* size: total sidecar pages across all v4 segments (header-only walk) */
-	for (s = 0; s < meta->nsegments && s < BM25_MAX_SEGMENTS; s++)
-		if (meta->segs[s].doclenstart != InvalidBlockNumber)
-			total += bm25_doclendir_count_seg(index, meta->segs[s].doclenstart);
-	if (total == 0)
-		return NULL;			/* no v4 sidecar segment */
-
-	/* one contiguous allocation: header + uint64 docid[total] + BlockNumber
-	 * blk[total] (blk stored in the uint64 tail region, 2 BlockNumbers per
-	 * uint64 slot would misalign -- keep it simple: allocate docid[] as uint64
-	 * and blk[] as uint64-sized slots too, wasting 4B/entry but trivially small
-	 * and single-chunk).  data[] holds total uint64 docids then total uint64
-	 * slots each carrying one BlockNumber. */
-	sz = offsetof(BM25DoclenDirCache, data) +
-		(Size) total *sizeof(uint64) +		/* docid[] */
-		(Size) total *sizeof(uint64);		/* blk[] (one BlockNumber per uint64 slot) */
-	old = MemoryContextSwitchTo(CacheMemoryContext);
-	dc = (BM25DoclenDirCache *) palloc0(sz);
-	MemoryContextSwitchTo(old);
+	dc = (BM25DoclenDirCache *) MemoryContextAllocZero(CacheMemoryContext,
+													   offsetof(BM25DoclenDirCache, data));
 	/*
 	 * Attach every chunk to rd_amcache the moment it exists (CHANGELOG
-	 * 1.15.0): the scan and the two builders below can raise (a read error,
+	 * 1.15.0): the builder below can raise (a read error,
 	 * CHECK_FOR_INTERRUPTS, palloc), and until 1.15.0 the chunk was attached
 	 * only at the end, so an ERROR here leaked it in CacheMemoryContext for
-	 * the backend's life.  `complete` stays false until the last builder
-	 * returns, so a chunk an ERROR leaves attached is never served: the next
-	 * call frees and rebuilds it (and so does a relcache flush).  Invariant:
-	 * nothing from here to `complete` may accept invalidations (open a
+	 * the backend's life.  `complete` stays false until the builder returns,
+	 * so a chunk an ERROR leaves attached is never served: the next call
+	 * frees and rebuilds it (and so does a relcache flush).  Invariant:
+	 * while a caller uses the chunk, nothing may accept invalidations (open a
 	 * relation, take a heavyweight lock): a relcache rebuild of this index
-	 * would free the chunk under the builder.  The builders read buffers and
-	 * palloc only.
+	 * would free it.  The builder and the functions that append to the chunk
+	 * read buffers and palloc only.
 	 */
 	index->rd_amcache = (void *) dc;
 	dc->generation = meta->generation;
-	dc->private_slots = !(pg_fts_shared_doclen && IsUnderPostmaster);
-	dc->ndocid = total;
-	dc->nsegs = 0;
-	dc->used = sz;
+	dc->private_slots = !bm25_doclen_sharable(index);
+	dc->used = offsetof(BM25DoclenDirCache, data);
 	dc->budget_mb = pg_fts_doclen_cache_mb;
-
-	{
-		uint64	   *docid = dc->data;
-		BlockNumber *blk = (BlockNumber *) (dc->data + total);	/* NB: BlockNumber slots */
-
-		for (s = 0; s < meta->nsegments && s < BM25_MAX_SEGMENTS; s++)
-		{
-			int			startpos = pos;
-			int			n;
-
-			if (meta->segs[s].doclenstart == InvalidBlockNumber)
-				continue;
-			n = bm25_doclendir_scan_seg(index, meta->segs[s].doclenstart,
-										docid, blk, total, &pos);
-			dc->segs[dc->nsegs].start = meta->segs[s].doclenstart;
-			dc->segs[dc->nsegs].n = n;
-			dc->segs[dc->nsegs].docid_off = startpos;
-			dc->segs[dc->nsegs].blk_off = startpos;
-			dc->nsegs++;
-		}
-	}
-	dc = bm25_doclendir_add_slots(index, dc);
+	for (s = 0; s < meta->nsegments && s < BM25_MAX_SEGMENTS; s++)
+		if (meta->segs[s].doclenstart != InvalidBlockNumber)
+			dc->segs[dc->nsegs++].start = meta->segs[s].doclenstart;
 #ifdef PG_FTS_TEST_HOOKS
-	/* TEST-ONLY (t/015): an ERROR between the builders, as a cancel would raise */
+	/* TEST-ONLY (t/015): an ERROR during the build, as a cancel would raise */
 	if (pg_fts_test_cache_build_error)
 		elog(ERROR, "pg_fts test hook: error during the relcache cache rebuild");
 #endif
 	dc = bm25_dictdir_add(index, meta, dc);
 	dc->complete = true;
+	return dc;
+}
+
+/*
+ * Make room for `extra` more bytes at the end of the chunk and return it; *pos
+ * is their offset.  The chunk moves: no caller may keep pointers into it.
+ */
+static BM25DoclenDirCache *
+bm25_doclendir_grow(Relation index, BM25DoclenDirCache *dc, Size extra, Size *pos)
+{
+	*pos = MAXALIGN(dc->used);
+	dc = (BM25DoclenDirCache *) FTS_REALLOC_MAYBE_HUGE(dc, *pos + extra);
+	index->rd_amcache = (void *) dc;
+	dc->used = *pos + extra;
+	return dc;
+}
+
+/* Append the page directory of segs[i], unless the chunk has it. */
+static BM25DoclenDirCache *
+bm25_doclendir_add_pages(Relation index, BM25DoclenDirCache *dc, int i)
+{
+	uint64	   *docid;
+	BlockNumber *blk;
+	Size		pos;
+	int			n;
+
+	if (dc->segs[i].n > 0)
+		return dc;
+	n = bm25_doclendir_scan_seg(index, dc->segs[i].start, &docid, &blk);
+	if (n > 0)
+	{
+		dc = bm25_doclendir_grow(index, dc, (Size) n * (sizeof(uint64) + sizeof(BlockNumber)), &pos);
+		dc->segs[i].n = n;
+		dc->segs[i].docid_off = pos;
+		dc->segs[i].blk_off = pos + (Size) n * sizeof(uint64);
+		memcpy((char *) dc + dc->segs[i].docid_off, docid, (Size) n * sizeof(uint64));
+		memcpy((char *) dc + dc->segs[i].blk_off, blk, (Size) n * sizeof(BlockNumber));
+	}
+	pfree(docid);
+	pfree(blk);
 	return dc;
 }
 
@@ -3045,8 +3031,7 @@ int			pg_fts_pending_flush_threshold = 20000;
 bool		pg_fts_shared_doclen = true;
 
 /*
- * C1: append a resident SLOT-indexed doclen array for each sidecar segment to
- * the directory chunk, and return the (re-allocated) chunk.
+ * C1: the resident SLOT-indexed doclen array of a sidecar segment.
  *
  * Why: the per-posting doclen lookup was 59% of a rare-term ranked query and 44%
  * of a common one (perf, 2026-10-01).  The sidecar is gap-encoded by docid, so
@@ -3058,17 +3043,12 @@ bool		pg_fts_shared_doclen = true;
  * directory generation, after which a lookup is base[blk - min] + off.
  *
  * Built from bm25_doclens_load(), the decoder merge already uses, so the bytes
- * are identical to what the cursor would have returned.  Each segment is kept
- * only if the running total stays under pg_fts.doclen_cache_mb; a segment that
- * does not fit simply keeps the cursor path.  Everything ends up in ONE chunk
- * (rd_amcache's contract), never above MaxAllocSize.  No on-disk change.
- *
- * Cost and limits: the build is a full sidecar decode (28 ms on 2.19M docs), paid
- * by the first ranked scan in EACH backend after any directory-generation bump
- * (flush/merge/vacuum), and every backend holds its own copy.  The copies are
- * what makes rare-term throughput fall with the number of concurrent backends
- * (CHANGELOG 1.9.1, Known issues; ROADMAP I6).  One shared copy per server
- * removes both costs; the design and its constraints are in ROADMAP I6.
+ * are identical to what the cursor would have returned.  The build is a full
+ * sidecar decode (28 ms on 2.19M docs), and the arrays are large, so one shared
+ * copy per server serves every backend (pg_fts_shdoclen.c); a backend keeps its
+ * own in the relcache chunk, within pg_fts.doclen_cache_mb, only with
+ * pg_fts.shared_doclen off or when there is no room for a shared one.  A segment
+ * that does not fit keeps the cursor path.  No on-disk change.
  */
 /*
  * Build ONE segment's slot arrays (the C1 layout) from its sidecar, in the
@@ -3160,93 +3140,149 @@ bm25_doclen_slots_from(const BM25Doclens *dp, Size budget,
 	return true;
 }
 
+/* Append the slot arrays of segs[i], or note that they do not fit the budget. */
 static BM25DoclenDirCache *
-bm25_doclendir_add_slots(Relation index, BM25DoclenDirCache *dc)
+bm25_doclendir_add_slots(Relation index, BM25DoclenDirCache *dc, int i)
 {
-	MemoryContext tmp,
-				old;
 	Size		budget = (Size) pg_fts_doclen_cache_mb * 1024 * 1024;
-	Size		basesz = offsetof(BM25DoclenDirCache, data) +
-		(Size) dc->ndocid * 2 * sizeof(uint64);
-	Size		extra = 0;
-	uint32	   *bases[BM25_MAX_SEGMENTS];
-	uint8	   *bytes[BM25_MAX_SEGMENTS];
-	Size		nbytes[BM25_MAX_SEGMENTS];
-	BM25DoclenDirCache *out;
-	int			i;
+	Size		used = MAXALIGN(dc->used);
+	uint32	   *base = NULL;
+	uint8	   *byte = NULL;
+	BlockNumber minblk;
+	uint32		nblk;
+	Size		basesz,
+				nslot,
+				pos;
 
-	if (budget == 0 || dc->nsegs == 0)
-		return dc;
-	/*
-	 * With pg_fts.shared_doclen on, each segment's arrays come from the
-	 * server-wide copy (bm25_doclen_cursor_init -> shdl_get); building a
-	 * private copy here as well is exactly what made throughput fall with
-	 * the number of backends.  A segment the shared path cannot serve (no
-	 * slot, no DSM) is then built privately on demand by the cursor init.
-	 */
-	if (!dc->private_slots)
-		return dc;
-	tmp = AllocSetContextCreate(CurrentMemoryContext, "pg_fts doclen slots",
-								ALLOCSET_DEFAULT_SIZES);
-	old = MemoryContextSwitchTo(tmp);
-	for (i = 0; i < dc->nsegs; i++)
+	if (used >= budget ||
+		!bm25_doclen_build_slots(index, dc->segs[i].start, budget - used,
+								 &base, &byte, &minblk, &nblk, &nslot))
 	{
-		BM25DoclenDir *sd = &dc->segs[i];
-		BlockNumber minblk;
-		uint32		nblk;
-		Size		segsz,
-					nslot,
-					room;
-
-		bases[i] = NULL;
-		bytes[i] = NULL;
-		sd->slot_nblk = 0;
-		room = basesz + extra >= budget ? 0 : budget - basesz - extra;
-		if (room > MaxAllocSize - basesz - extra)
-			room = MaxAllocSize - basesz - extra;
-		if (!bm25_doclen_build_slots(index, sd->start, room, &bases[i], &bytes[i],
-									 &minblk, &nblk, &nslot))
-			continue;
-		segsz = MAXALIGN((Size) (nblk + 1) * sizeof(uint32)) + MAXALIGN(nslot);
-		nbytes[i] = nslot;
-		sd->slot_minblk = minblk;
-		sd->slot_nblk = nblk;
-		extra += segsz;
-	}
-	MemoryContextSwitchTo(old);
-
-	if (extra == 0)
-	{
-		MemoryContextDelete(tmp);
+		dc->segs[i].no_slots = true;
 		return dc;
 	}
-	/* one chunk: the existing header + directory, then each segment's arrays */
-	old = MemoryContextSwitchTo(CacheMemoryContext);
-	out = (BM25DoclenDirCache *) palloc(MAXALIGN(basesz) + extra);
-	MemoryContextSwitchTo(old);
-	memcpy(out, dc, basesz);
-	out->used = MAXALIGN(basesz) + extra;
-	{
-		Size		pos = MAXALIGN(basesz);
+	basesz = MAXALIGN((Size) (nblk + 1) * sizeof(uint32));
+	dc = bm25_doclendir_grow(index, dc, basesz + nslot, &pos);
+	memcpy((char *) dc + pos, base, (Size) (nblk + 1) * sizeof(uint32));
+	memcpy((char *) dc + pos + basesz, byte, nslot);
+	dc->segs[i].slot_minblk = minblk;
+	dc->segs[i].slot_nblk = nblk;
+	dc->segs[i].slot_base_off = pos;
+	dc->segs[i].slot_byte_off = pos + basesz;
+	pfree(base);
+	pfree(byte);
+	return dc;
+}
 
-		for (i = 0; i < out->nsegs; i++)
+/* Collect the offsets of a dictionary-index page's entries; returns their number.
+ * Entries have variable length, so a search needs this first. */
+static int
+bm25_dictindex_entries(Page page, uint16 *offs)
+{
+	char	   *ptr = (char *) PageGetContents(page);
+	char	   *end = bm25_page_data_end(page);
+	int			n = 0;
+
+	while (bm25_fits(ptr, offsetof(BM25DictIndexEntry, term), end) &&
+		   n < BM25_DICTINDEX_MAXENTRIES)
+	{
+		BM25DictIndexEntry *ie = (BM25DictIndexEntry *) ptr;
+		Size		esz = MAXALIGN(offsetof(BM25DictIndexEntry, term) + ie->termlen);
+
+		if (ie->termlen > BLCKSZ || !bm25_fits(ptr, esz, end))
+			break;				/* recycled/corrupt page: stop (bounded) */
+		offs[n++] = (uint16) (ptr - (char *) page);
+		ptr += esz;
+	}
+	return n;
+}
+
+static inline int
+bm25_dictindex_cmp(const BM25DictIndexEntry *ie, const char *term, int termlen)
+{
+	int			c = memcmp(ie->term, term, Min((int) ie->termlen, termlen));
+
+	return c != 0 ? c : (int) ie->termlen - termlen;
+}
+
+/* The largest entry of a dictionary-index page that is <= term, or -1. */
+static int
+bm25_dictindex_search(Page page, const uint16 *offs, int n, const char *term, int termlen)
+{
+	int			lo = 0,
+				hi = n - 1,
+				cand = -1;
+
+	while (lo <= hi)
+	{
+		int			mid = (lo + hi) >> 1;
+
+		if (bm25_dictindex_cmp((BM25DictIndexEntry *) ((char *) page + offs[mid]),
+							   term, termlen) <= 0)
 		{
-			BM25DoclenDir *sd = &out->segs[i];
-
-			if (sd->slot_nblk == 0)
-				continue;
-			sd->slot_base_off = pos;
-			memcpy((char *) out + pos, bases[i], (Size) (sd->slot_nblk + 1) * sizeof(uint32));
-			pos += MAXALIGN((Size) (sd->slot_nblk + 1) * sizeof(uint32));
-			sd->slot_byte_off = pos;
-			memcpy((char *) out + pos, bytes[i], nbytes[i]);
-			pos += MAXALIGN(nbytes[i]);
+			cand = mid;
+			lo = mid + 1;
 		}
+		else
+			hi = mid - 1;
 	}
-	MemoryContextDelete(tmp);
-	index->rd_amcache = (void *) out;	/* swap before freeing: never dangling */
-	pfree(dc);
-	return out;
+	return cand;
+}
+
+/*
+ * Read a dictionary-index chain for its directory: append each page's first
+ * entry, with the block number of the page itself, to `packed`, MAXALIGNed.
+ * Returns the number of pages, 0 if the chain is malformed or has more than maxn.
+ */
+static uint32
+bm25_dictdir_scan_seg(Relation index, BlockNumber iblk, uint32 maxn, StringInfo packed)
+{
+	BlockNumber nblocks = RelationGetNumberOfBlocks(index);
+	uint32		n = 0;
+
+	while (iblk != InvalidBlockNumber)
+	{
+		Buffer		b;
+		Page		page;
+		BM25DictIndexEntry *ie;
+		Size		len;
+
+		CHECK_FOR_INTERRUPTS();
+		if (iblk >= nblocks || n == maxn)
+			return 0;			/* past EOF, a cycle, or over budget */
+		b = bm25_readbuf(index, iblk);
+		LockBuffer(b, BUFFER_LOCK_SHARE);
+		page = BufferGetPage(b);
+		if (PageIsNew(page) || !(BM25PageGetOpaque(page)->flags & BM25_DICTINDEX))
+		{
+			UnlockReleaseBuffer(b);
+			return 0;
+		}
+		ie = (BM25DictIndexEntry *) PageGetContents(page);
+		len = offsetof(BM25DictIndexEntry, term);
+		if (!bm25_fits((char *) ie, len, bm25_page_data_end(page)))
+		{
+			/* an empty index page ends bm25_dict_seek's walk: end the
+			 * directory there too, so both search the same entries */
+			UnlockReleaseBuffer(b);
+			break;
+		}
+		len += ie->termlen;
+		if (ie->termlen > BLCKSZ ||
+			!bm25_fits((char *) ie, MAXALIGN(len), bm25_page_data_end(page)))
+		{
+			UnlockReleaseBuffer(b);
+			return 0;
+		}
+		enlargeStringInfo(packed, MAXALIGN(len));
+		memcpy(packed->data + packed->len, ie, len);
+		((BM25DictIndexEntry *) (packed->data + packed->len))->blk = iblk;
+		packed->len += MAXALIGN(len);
+		n++;
+		iblk = BM25PageGetOpaque(page)->nextblk;
+		UnlockReleaseBuffer(b);
+	}
+	return n;
 }
 
 /*
@@ -3259,169 +3295,85 @@ bm25_doclendir_add_slots(Relation index, BM25DoclenDirCache *dc)
  * A rare top-10 read 278 shared buffers, ~200 of them on that chain; on a host
  * where cache-line transfer is slow those pins and locks were the largest
  * per-query cost to grow with concurrency (bench/RESULTS_TPS_VARIANCE).  The
- * chain is immutable while the segment is listed, so read it once per backend
- * and generation, like the doclen directory above, and search memory.
+ * chain is immutable while the segment is listed, so a backend reads each of
+ * its pages once per generation and then searches memory.
  *
  * Budget: shares pg_fts.doclen_cache_mb with the slot arrays; a segment whose
  * directory would exceed what is left is simply not cached (chain walk).  A
  * malformed chain (an entry running off its page, a term longer than a page)
- * is not cached either: the chain walk stops at the same place, so the answer
- * is unchanged.  Everything stays ONE chunk (rd_amcache's contract).
+ * is not cached either.  Everything stays ONE chunk (rd_amcache's contract).
  */
 static BM25DoclenDirCache *
 bm25_dictdir_add(Relation index, const BM25MetaPageData *meta, BM25DoclenDirCache *dc)
 {
 	Size		budget = (Size) pg_fts_doclen_cache_mb * 1024 * 1024;
-	Size		have = dc->used;
-	MemoryContext tmp,
-				old;
-	char	   *buf[BM25_MAX_SEGMENTS];
-	Size		len[BM25_MAX_SEGMENTS];
-	uint32		cnt[BM25_MAX_SEGMENTS];
+	StringInfoData packed;		/* every segment's first entries */
+	uint32		n[BM25_MAX_SEGMENTS];
 	Size		extra = 0;
-	uint32		s;
-	BM25DoclenDirCache *out;
+	Size		pos;
+	uint32		s,
+				k;
 
-	dc->ndictdirs = 0;
 	if (budget == 0)
 		return dc;
-	tmp = AllocSetContextCreate(CurrentMemoryContext, "pg_fts dict directory",
-								ALLOCSET_DEFAULT_SIZES);
-	old = MemoryContextSwitchTo(tmp);
+	initStringInfo(&packed);
 	for (s = 0; s < meta->nsegments && s < BM25_MAX_SEGMENTS; s++)
 	{
 		const BM25SegMeta *sg = &meta->segs[s];
-		BlockNumber iblk = sg->dictindexstart;
-		StringInfoData packed;		/* (blk, termlen, term) entries, MAXALIGNed */
-		uint32		n = 0;
-		uint32		visited = 0;
-		BlockNumber nblocks = RelationGetNumberOfBlocks(index);
-		bool		ok = true;
+		int			len = packed.len;
+		Size		need;
 
-		buf[s] = NULL;
-		len[s] = 0;
-		cnt[s] = 0;
-		if (sg->dictstart == InvalidBlockNumber || iblk == InvalidBlockNumber)
+		n[s] = 0;
+		if (sg->dictstart == InvalidBlockNumber || sg->dictindexstart == InvalidBlockNumber)
 			continue;
-		initStringInfo(&packed);
-		while (iblk != InvalidBlockNumber && ok)
-		{
-			Buffer		b;
-			Page		page;
-			char	   *ptr,
-					   *end;
-
-			CHECK_FOR_INTERRUPTS();
-			if (iblk >= nblocks || ++visited > nblocks)
-			{
-				ok = false;		/* past EOF or a cycle: leave it to the chain walk */
-				break;
-			}
-			b = bm25_readbuf(index, iblk);
-			LockBuffer(b, BUFFER_LOCK_SHARE);
-			page = BufferGetPage(b);
-			if (PageIsNew(page) || !(BM25PageGetOpaque(page)->flags & BM25_DICTINDEX))
-			{
-				UnlockReleaseBuffer(b);
-				ok = false;
-				break;
-			}
-			ptr = (char *) PageGetContents(page);
-			end = bm25_page_data_end(page);
-			if (!bm25_fits(ptr, offsetof(BM25DictIndexEntry, term), end))
-			{
-				/* an empty index page ends bm25_dict_seek's walk: end the
-				 * directory there too, so both search the same entries */
-				UnlockReleaseBuffer(b);
-				break;
-			}
-			/* the same entry walk and bounds as bm25_dict_seek */
-			while (bm25_fits(ptr, offsetof(BM25DictIndexEntry, term), end))
-			{
-				BM25DictIndexEntry *ie = (BM25DictIndexEntry *) ptr;
-				Size		esz = MAXALIGN(offsetof(BM25DictIndexEntry, term) + ie->termlen);
-
-				if (ie->termlen > BLCKSZ || !bm25_fits(ptr, esz, end))
-				{
-					ok = false;
-					break;
-				}
-				if ((Size) packed.len + esz > budget)
-				{
-					ok = false;	/* cannot fit the budget: stop reading */
-					break;
-				}
-				appendBinaryStringInfo(&packed, (char *) ie,
-									   offsetof(BM25DictIndexEntry, term) + ie->termlen);
-				while (packed.len % MAXIMUM_ALIGNOF)
-					appendStringInfoChar(&packed, '\0');
-				n++;
-				ptr += esz;
-			}
-			iblk = BM25PageGetOpaque(page)->nextblk;
-			UnlockReleaseBuffer(b);
-		}
-		if (!ok || n == 0)
-			continue;
-		if (have + extra + MAXALIGN((Size) n * sizeof(uint32)) + MAXALIGN(packed.len) > budget ||
-			have + extra + MAXALIGN((Size) n * sizeof(uint32)) + MAXALIGN(packed.len) > MaxAllocSize / 2)
-			continue;			/* over budget: chain walk for this segment */
-		buf[s] = packed.data;
-		len[s] = packed.len;
-		cnt[s] = n;
-		extra += MAXALIGN((Size) n * sizeof(uint32)) + MAXALIGN(packed.len);
+		n[s] = bm25_dictdir_scan_seg(index, sg->dictindexstart,
+									 budget / sizeof(BM25DictPageCopy), &packed);
+		need = (Size) n[s] * (sizeof(BM25DictDirPage) + sizeof(BM25DictPageCopy));
+		if (dc->used + extra + need + packed.len > budget)
+			n[s] = 0;
+		if (n[s] == 0)
+			packed.len = len;	/* chain walk for this segment */
+		else
+			extra += need;
 	}
-	MemoryContextSwitchTo(old);
-	if (extra == 0)
+	if (extra > 0)
 	{
-		MemoryContextDelete(tmp);
-		return dc;
-	}
-	{
-		Size		used = MAXALIGN(dc->used);
-		Size		pos;
+		Size		first;		/* next packed entry */
 
-		old = MemoryContextSwitchTo(CacheMemoryContext);
-		out = (BM25DoclenDirCache *) palloc(used + extra);
-		MemoryContextSwitchTo(old);
-		memcpy(out, dc, dc->used);
-		pos = used;
-		out->ndictdirs = 0;
-		out->used = used + extra;
+		dc = bm25_doclendir_grow(index, dc, packed.len + extra, &first);
+		memcpy((char *) dc + first, packed.data, packed.len);
+		pos = first + packed.len;
 		for (s = 0; s < meta->nsegments && s < BM25_MAX_SEGMENTS; s++)
 		{
 			BM25DictDir *dd;
-			uint32	   *offs;
-			Size		e;
-			uint32		k;
+			BM25DictDirPage *pages;
 
-			if (cnt[s] == 0)
+			if (n[s] == 0)
 				continue;
-			dd = &out->dictdirs[out->ndictdirs++];
+			dd = &dc->dictdirs[dc->ndictdirs++];
 			dd->dictstart = meta->segs[s].dictstart;
 			dd->dictindexstart = meta->segs[s].dictindexstart;
 			dd->nterms = meta->segs[s].nterms;
 			dd->ndocs = meta->segs[s].ndocs;
 			dd->sumdoclen = meta->segs[s].sumdoclen;
-			dd->n = cnt[s];
-			dd->entry_off = pos;
-			offs = (uint32 *) ((char *) out + pos);
-			pos += MAXALIGN((Size) cnt[s] * sizeof(uint32));
-			memcpy((char *) out + pos, buf[s], len[s]);
-			for (e = 0, k = 0; k < cnt[s]; k++)
+			dd->n = n[s];
+			dd->pages_off = pos;
+			pages = (BM25DictDirPage *) ((char *) dc + pos);
+			pos += (Size) n[s] * sizeof(BM25DictDirPage);
+			dd->copies_off = pos;
+			pos += (Size) n[s] * sizeof(BM25DictPageCopy);
+			for (k = 0; k < n[s]; k++)
 			{
-				const BM25DictIndexEntry *ie = (const BM25DictIndexEntry *) (buf[s] + e);
+				const BM25DictIndexEntry *ie = (const BM25DictIndexEntry *) ((char *) dc + first);
 
-				offs[k] = (uint32) (pos + e);
-				e += MAXALIGN(offsetof(BM25DictIndexEntry, term) + ie->termlen);
+				pages[k].first_off = (uint32) first;
+				pages[k].nentries = 0;
+				first += MAXALIGN(offsetof(BM25DictIndexEntry, term) + ie->termlen);
 			}
-			pos += MAXALIGN(len[s]);
 		}
 	}
-	MemoryContextDelete(tmp);
-	index->rd_amcache = (void *) out;	/* swap before freeing: never dangling */
-	pfree(dc);
-	return out;
+	pfree(packed.data);
+	return dc;
 }
 
 /*
@@ -3456,143 +3408,147 @@ bm25_dictdir_find(const BM25DoclenDirCache *dc, const BM25SegMeta *seg)
 }
 
 /* bm25_dict_seek over a cached directory: the dict page whose first term is
- * the largest <= term (the same comparison, in memory), or dictstart. */
+ * the largest <= term, or dictstart. */
 static BlockNumber
-bm25_dictdir_seek(const BM25DoclenDirCache *dc, const BM25DictDir *dd,
-				  BlockNumber dictstart, const char *term, int termlen)
+bm25_dictdir_seek(Relation index, BM25DoclenDirCache *dc, const BM25DictDir *dd,
+				  const char *term, int termlen)
 {
-	const uint32 *offs = (const uint32 *) ((const char *) dc + dd->entry_off);
+	BM25DictDirPage *pages = (BM25DictDirPage *) ((char *) dc + dd->pages_off);
+	BM25DictPageCopy *copy;
 	int			lo = 0,
 				hi = (int) dd->n - 1,
-				cand = -1;
+				p = -1,
+				cand;
 
 	while (lo <= hi)
 	{
 		int			mid = (lo + hi) >> 1;
-		const BM25DictIndexEntry *ie = (const BM25DictIndexEntry *) ((const char *) dc + offs[mid]);
-		int			cmplen = Min((int) ie->termlen, termlen);
-		int			c = memcmp(ie->term, term, cmplen);
 
-		if (c == 0)
-			c = (int) ie->termlen - termlen;
-		if (c <= 0)
+		if (bm25_dictindex_cmp((BM25DictIndexEntry *) ((char *) dc + pages[mid].first_off),
+							   term, termlen) <= 0)
 		{
-			cand = mid;
+			p = mid;
 			lo = mid + 1;
 		}
 		else
 			hi = mid - 1;
 	}
-	return cand >= 0
-		? ((const BM25DictIndexEntry *) ((const char *) dc + offs[cand]))->blk
-		: dictstart;
+	if (p < 0)
+		return dd->dictstart;	/* sorts before every term */
+	copy = (BM25DictPageCopy *) ((char *) dc + dd->copies_off) + p;
+	if (pages[p].nentries == 0)
+	{
+		BlockNumber iblk = ((BM25DictIndexEntry *) ((char *) dc + pages[p].first_off))->blk;
+		Buffer		buf;
+
+		if (iblk >= RelationGetNumberOfBlocks(index))
+			return dd->dictstart;	/* truncated: the scan starts over */
+		buf = ReadBuffer(index, iblk);
+		LockBuffer(buf, BUFFER_LOCK_SHARE);
+		memcpy(copy->page.data, BufferGetPage(buf), BLCKSZ);
+		UnlockReleaseBuffer(buf);
+		if (!PageIsNew((Page) copy->page.data))
+			pages[p].nentries = bm25_dictindex_entries((Page) copy->page.data, copy->offs);
+	}
+	cand = bm25_dictindex_search((Page) copy->page.data, copy->offs, pages[p].nentries,
+								 term, termlen);
+	return cand < 0 ? dd->dictstart
+		: ((BM25DictIndexEntry *) (copy->page.data + copy->offs[cand]))->blk;
 }
 
 /* the shared-memory copies of the slot arrays (1.10.0) */
 #include "pg_fts_shdoclen.c"
 
 /*
+ * Get what this scan reads the lengths of segment `seg` from: slot arrays in the
+ * relcache chunk `dc` or in shared memory (res->slot_*), or else the sidecar's
+ * pages.  The page directory is read before arrays are built, because it tells
+ * whether they can be small enough.  Returns dc, which can have moved, so the
+ * cursors are initialised after the last call.  The reference on a shared copy
+ * is released with the scan's resource owner.
+ *
+ * pg_fts.doclen_cache_mb is for the memory of each backend, so the one copy for
+ * all of them may be larger, in proportion to the documents it serves.  More than
+ * 8 bytes for each means few documents in a large heap, where the arrays are
+ * mostly gaps.
+ *
  * Out of line for the reason given at shdl_get: inlined, it moves the scoring
  * loops of bm25_topk_candidates_range, which cost a common term 3%.
  */
+pg_noinline static BM25DoclenDirCache *
+bm25_doclen_open(Relation index, const BM25SegMeta *seg, BM25DoclenDirCache *dc,
+				 BM25DoclenResident *res)
+{
+	Size		budget = (Size) pg_fts_doclen_cache_mb * 1024 * 1024;
+	Size		limit = Max(budget, (Size) (8 * seg->ndocs));
+	Size		least;			/* what the arrays take at least */
+	const uint64 *docid;
+	BM25ShDoclenGet got = SHDL_GET_NO_ROOM;
+	int			i;
+
+	res->opened = true;
+	for (i = 0; i < dc->nsegs; i++)
+		if (dc->segs[i].start == seg->doclenstart)
+			break;
+	if (i == dc->nsegs || dc->segs[i].slot_nblk > 0)
+		return dc;				/* v3 segment (inline doclen), or arrays in dc */
+	if (budget > 0 && !dc->private_slots)
+	{
+		got = shdl_get(index, seg, limit, false, &res->slot_base, &res->slot_byte,
+					   &res->slot_minblk, &res->slot_nblk);
+		if (got == SHDL_GET_COPY)
+			return dc;
+	}
+
+	dc = bm25_doclendir_add_pages(index, dc, i);
+	if (budget == 0 || dc->segs[i].n == 0 || got == SHDL_GET_TOO_LARGE)
+		return dc;
+	docid = (const uint64 *) ((const char *) dc + dc->segs[i].docid_off);
+	least = (Size) seg->ndocs + sizeof(uint32) *
+		(Size) (BM25_DOCID_BLOCK(docid[dc->segs[i].n - 1]) - BM25_DOCID_BLOCK(docid[0]));
+	if (got == SHDL_GET_NOT_NOW && least <= limit)
+		got = shdl_get(index, seg, limit, true, &res->slot_base, &res->slot_byte,
+					   &res->slot_minblk, &res->slot_nblk);
+	if (got == SHDL_GET_NO_ROOM && least <= budget && !dc->segs[i].no_slots)
+		dc = bm25_doclendir_add_slots(index, dc, i);
+	return dc;
+}
+
+/* A cursor on the lengths of a segment bm25_doclen_open has opened. */
 pg_noinline static void
 bm25_doclen_cursor_init(BM25DoclenCursor *c, Relation index, const BM25SegMeta *seg,
-						BM25DoclenDirCache *dc, BM25DoclenResident *res)
+						const BM25DoclenDirCache *dc, BM25DoclenResident *res)
 {
-	BlockNumber start = seg->doclenstart;
+	int			i;
 
+	memset(c, 0, sizeof(*c));
 	c->index = index;
-	c->start = start;
-	c->dir_docid = NULL;
-	c->dir_blk = NULL;
-	c->dir_n = 0;
-	c->dir_hint = 0;
-	c->res = NULL;
-	c->slot_base = NULL;
-	c->slot_byte = NULL;
-	c->slot_minblk = 0;
-	c->slot_nblk = 0;
-
-	if (start == InvalidBlockNumber || dc == NULL)
-		return;					/* v3 segment (inline doclen) or no cache */
-
+	c->start = seg->doclenstart;
+	if (c->start == InvalidBlockNumber)
+		return;					/* v3 segment (inline doclen) */
+	c->slot_base = res->slot_base;
+	c->slot_byte = res->slot_byte;
+	c->slot_minblk = res->slot_minblk;
+	c->slot_nblk = res->slot_nblk;
+	for (i = 0; i < dc->nsegs; i++)
 	{
-		int			i;
+		const BM25DoclenDir *sd = &dc->segs[i];
 
-		for (i = 0; i < dc->nsegs; i++)
-			if (dc->segs[i].start == start)
-			{
-				c->dir_docid = BM25_DOCLENDIR_DOCIDS(dc) + dc->segs[i].docid_off;
-				c->dir_blk = BM25_DOCLENDIR_BLKS(dc) + dc->segs[i].blk_off;
-				c->dir_n = dc->segs[i].n;
-				if (dc->segs[i].slot_nblk > 0)
-				{
-					c->slot_base = (const uint32 *) ((const char *) dc + dc->segs[i].slot_base_off);
-					c->slot_byte = (const uint8 *) ((const char *) dc + dc->segs[i].slot_byte_off);
-					c->slot_minblk = dc->segs[i].slot_minblk;
-					c->slot_nblk = dc->segs[i].slot_nblk;
-				}
-				break;
-			}
-	}
-	/*
-	 * Shared copy (1.10.0).  Taken for every cursor of the segment: the
-	 * reference is per call, released with the scan's resource owner, so a
-	 * second cursor of the same segment just bumps the count.  If it cannot be
-	 * had, fall back to a private copy owned by this scan (res->pslot_*), built
-	 * once per scan and segment.
-	 *
-	 * pg_fts.doclen_cache_mb is for the memory of each backend, so the one copy
-	 * for all of them may be larger, in proportion to the documents it serves.
-	 * More than 8 bytes for each means few documents in a large heap, where
-	 * the arrays are mostly gaps.
-	 */
-	if (c->slot_nblk == 0 && pg_fts_doclen_cache_mb > 0 && c->dir_n > 0)
-	{
-		const uint32 *sb;
-		const uint8 *sy;
-		BlockNumber smin;
-		uint32		snblk;
-		Size		budget = (Size) pg_fts_doclen_cache_mb * 1024 * 1024;
-		Size		limit = Max(budget, (Size) (8 * seg->ndocs));
-		/* what the arrays take at least, known without decoding the sidecar */
-		Size		least = (Size) seg->ndocs + sizeof(uint32) *
-			(Size) (BM25_DOCID_BLOCK(c->dir_docid[c->dir_n - 1]) -
-					BM25_DOCID_BLOCK(c->dir_docid[0]));
-		BM25ShDoclenGet got = SHDL_GET_TOO_LARGE;
-
-		if (least <= limit)
-			got = shdl_get(index, seg, limit, &sb, &sy, &smin, &snblk);
-		if (got == SHDL_GET_COPY)
+		if (sd->start != c->start)
+			continue;
+		c->dir_docid = (const uint64 *) ((const char *) dc + sd->docid_off);
+		c->dir_blk = (const BlockNumber *) ((const char *) dc + sd->blk_off);
+		c->dir_n = sd->n;
+		if (sd->slot_nblk > 0)
 		{
-			c->slot_base = sb;
-			c->slot_byte = sy;
-			c->slot_minblk = smin;
-			c->slot_nblk = snblk;
+			c->slot_base = (const uint32 *) ((const char *) dc + sd->slot_base_off);
+			c->slot_byte = (const uint8 *) ((const char *) dc + sd->slot_byte_off);
+			c->slot_minblk = sd->slot_minblk;
+			c->slot_nblk = sd->slot_nblk;
 		}
-		else if (got == SHDL_GET_NONE && least <= budget && res != NULL &&
-				 pg_fts_shared_doclen)
-		{
-			if (!res->pslot_tried)
-			{
-				Size		nslot;
-
-				res->pslot_tried = true;
-				if (!bm25_doclen_build_slots(index, start, budget, &res->pslot_base,
-											 &res->pslot_byte, &res->pslot_minblk,
-											 &res->pslot_nblk, &nslot))
-					res->pslot_nblk = 0;
-			}
-			if (res->pslot_nblk > 0)
-			{
-				c->slot_base = res->pslot_base;
-				c->slot_byte = res->pslot_byte;
-				c->slot_minblk = res->pslot_minblk;
-				c->slot_nblk = res->pslot_nblk;
-			}
-		}
+		break;
 	}
-	if (c->dir_n > 0 && res != NULL)
+	if (c->dir_n > 0)
 	{
 		/* Attach the SHARED resident block for this segment.  Lazily size it to
 		 * one 128-doc block (we decode only the block covering the sought docid,
@@ -3603,10 +3559,6 @@ bm25_doclen_cursor_init(BM25DoclenCursor *c, Relation index, const BM25SegMeta *
 			res->docid = (uint64 *) palloc(res->cap * sizeof(uint64));
 			res->byte = (uint8 *) palloc(res->cap * sizeof(uint8));
 			res->blk = InvalidBlockNumber;
-			res->n = 0;
-			res->first = 0;
-			res->last = 0;
-			res->hint = 0;
 		}
 		c->res = res;
 	}
@@ -3732,10 +3684,8 @@ bm25_doclen_cursor_lookup(BM25DoclenCursor *c, uint64 docid)
 
 	/* C1 fast path: resident slot array, two array reads.  A block outside the
 	 * array, or an empty slot, means "not in this segment's sidecar" -- exactly
-	 * what the cursor path returns for an absent docid.  Gated on the GUC at
-	 * lookup time too (not only at cache build), so SET pg_fts.doclen_cache_mb
-	 * = 0 takes effect immediately in a session whose cache is already built. */
-	if (c->slot_nblk > 0 && pg_fts_doclen_cache_mb > 0)
+	 * what the cursor path returns for an absent docid. */
+	if (c->slot_nblk > 0)
 	{
 		uint64		bi = BM25_DOCID_BLOCK(docid);
 		uint32		off = BM25_DOCID_OFFSET(docid);

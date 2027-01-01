@@ -51,10 +51,10 @@
  * no shared_preload_libraries needed): an LWLock and BM25_SHDOCLEN_SLOTS
  * entries.  Each published array is its own pinned DSM segment.  The private
  * per-backend path is always the fallback: no free slot, dsm_create refusing
- * (too many segments, or ENOSPC in /dev/shm), an attach failing, a header
- * mismatch, or a BUILDING entry owned by another backend -- the query then
- * builds or uses a private copy, as 1.9 did.  A query never fails because of
- * this cache.
+ * (too many segments, or ENOSPC in /dev/shm), an attach failing, or a header
+ * mismatch -- the backend then keeps a private copy, as 1.9 did -- or a BUILDING
+ * entry owned by another backend, when the query reads the sidecar's pages
+ * (bm25_doclen_open).  A query never fails because of this cache.
  */
 #include "storage/dsm.h"
 #include "storage/dsm_registry.h"
@@ -98,7 +98,8 @@ typedef enum
 typedef enum
 {
 	SHDL_GET_COPY,
-	SHDL_GET_NONE,				/* no shared copy; one of its own may do */
+	SHDL_GET_NOT_NOW,			/* none yet, and this scan does not wait */
+	SHDL_GET_NO_ROOM,			/* there can be none; a private one may do */
 	SHDL_GET_TOO_LARGE			/* the arrays exceed the limit */
 } BM25ShDoclenGet;
 
@@ -264,7 +265,7 @@ shdl_control(void)
 	if (shdl_ctl != NULL)
 		return shdl_ctl;
 	if (!IsUnderPostmaster || shdl_ctl_failed)
-		return NULL;			/* single-user mode / earlier failure: private copies */
+		return NULL;			/* single-user mode, or an earlier failure */
 	if (!IsTransactionState() || IsInParallelMode())
 		return NULL;			/* cannot attach safely here; try again later
 								 * (NOT latched: a parallel merge leader must be
@@ -659,10 +660,10 @@ shdl_do_publish(void *arg)
 }
 
 /*
- * Get the shared copy of one segment's slot arrays, building and publishing it if
- * no backend has yet.  If that gives SHDL_GET_COPY, *base / *byte / *minblk /
- * *nblk describe the arrays and the caller's resource owner holds a reference
- * until it is released; otherwise the caller uses one of the private paths.
+ * Get the shared copy of one segment's slot arrays.  If `build`, build and publish
+ * it if no backend has yet.  If that gives SHDL_GET_COPY, *base / *byte / *minblk
+ * / *nblk describe the arrays and the caller's resource owner holds a reference
+ * until it is released; otherwise they are unchanged.
  *
  * Arrays larger than `limit` bytes are not built.  That, and a lack of room in
  * shared memory, is known only after the whole sidecar was decoded, which takes
@@ -672,7 +673,7 @@ shdl_do_publish(void *arg)
  * cursor setup: it runs once per (scan, segment), takes an LWLock, may attach
  * DSM, and on a miss builds and publishes a multi-MB array under a
  * subtransaction (PG_TRY/sigsetjmp).  Its only caller,
- * bm25_doclen_cursor_init, sits in front of the per-posting scoring loops in
+ * bm25_doclen_open, sits in front of the per-posting scoring loops in
  * bm25_topk_candidates_range.  Inlined, this body (and its setjmp, which pins
  * locals to the stack) would grow and reshape that hot function for no gain:
  * the call happens a handful of times per query, against ~10^4 doclen lookups.
@@ -681,7 +682,7 @@ shdl_do_publish(void *arg)
  * path is kept out of the hot function's layout on purpose.
  */
 pg_noinline static BM25ShDoclenGet
-shdl_get(Relation index, const BM25SegMeta *seg, Size limit,
+shdl_get(Relation index, const BM25SegMeta *seg, Size limit, bool build,
 		 const uint32 **base, const uint8 **byte, BlockNumber *minblk, uint32 *nblk)
 {
 	BM25ShDoclenControl *c;
@@ -693,9 +694,10 @@ shdl_get(Relation index, const BM25SegMeta *seg, Size limit,
 	dsm_handle	evicted = DSM_HANDLE_INVALID;
 	bool		mine = false;
 
-	if (!pg_fts_shared_doclen || seg->doclenstart == InvalidBlockNumber ||
-		(c = shdl_control()) == NULL)
-		return SHDL_GET_NONE;
+	if ((c = shdl_control()) == NULL)
+		return shdl_ctl_failed ? SHDL_GET_NO_ROOM : SHDL_GET_NOT_NOW;
+	if (IsInParallelMode())
+		build = false;			/* shdl_try cannot publish, but a later scan can */
 
 	/* room for the reference BEFORE taking it: nothing between taking the
 	 * refcnt and recording it may fail, or the count would leak */
@@ -725,7 +727,7 @@ shdl_get(Relation index, const BM25SegMeta *seg, Size limit,
 		{
 			s->last_used = ++c->clock;
 			LWLockRelease(&c->lock);
-			return too_large ? SHDL_GET_TOO_LARGE : SHDL_GET_NONE;
+			return too_large ? SHDL_GET_TOO_LARGE : SHDL_GET_NO_ROOM;
 		}
 		(void) shdl_free_slot(s);
 		i = BM25_SHDOCLEN_SLOTS;
@@ -734,24 +736,23 @@ shdl_get(Relation index, const BM25SegMeta *seg, Size limit,
 	{
 		if (c->slots[i].state != SHDL_READY)
 		{
-			/* another backend is building it: don't wait, go private */
+			/* another backend is building it: don't wait */
 			bool		gone = shdl_builder_gone(c->slots[i].builder_pid);
 
 			if (gone)
 				c->slots[i].state = SHDL_FREE;
 			LWLockRelease(&c->lock);
-			return SHDL_GET_NONE;
+			return SHDL_GET_NOT_NOW;
 		}
 		slot = i;
 		handle = c->slots[i].handle;
 		c->slots[i].refcnt++;
 		c->slots[i].last_used = ++c->clock;
 	}
-	else if (IsInParallelMode())
+	else if (!build)
 	{
-		/* shdl_try cannot publish here, which says nothing about later scans */
 		LWLockRelease(&c->lock);
-		return SHDL_GET_NONE;
+		return SHDL_GET_NOT_NOW;
 	}
 	else
 	{
@@ -769,7 +770,7 @@ shdl_get(Relation index, const BM25SegMeta *seg, Size limit,
 	LWLockRelease(&c->lock);
 	shdl_unpin(evicted);
 	if (slot < 0)
-		return SHDL_GET_NONE;	/* every slot in use: private path */
+		return SHDL_GET_NO_ROOM;	/* every slot in use */
 
 	if (!mine)
 	{
@@ -777,7 +778,7 @@ shdl_get(Relation index, const BM25SegMeta *seg, Size limit,
 		if (p == NULL)
 		{
 			shdl_unref_slot(slot, handle);
-			return SHDL_GET_NONE;
+			return SHDL_GET_NO_ROOM;
 		}
 		shdl_remember(slot, handle);
 	}
@@ -838,7 +839,7 @@ shdl_get(Relation index, const BM25SegMeta *seg, Size limit,
 		}
 		LWLockRelease(&c->lock);
 		if (p == NULL)
-			return pub.built ? SHDL_GET_NONE : SHDL_GET_TOO_LARGE;
+			return pub.built ? SHDL_GET_NO_ROOM : SHDL_GET_TOO_LARGE;
 		shdl_remember(slot, handle);
 		shdl_remember_map(slot, handle);
 	}

@@ -650,54 +650,19 @@ bm25_dict_seek(Relation index, const BM25SegMeta *seg,
 	{
 		Buffer		buf;
 		Page		page;
-		char	   *ptr,
-				   *end;
 		BlockNumber next;
-		uint16		offs[BLCKSZ / MAXALIGN(offsetof(BM25DictIndexEntry, term) + 1) + 1];
-		int			n = 0,
-					lo,
-					hi,
-					cand = -1;
+		uint16		offs[BM25_DICTINDEX_MAXENTRIES];
+		int			n,
+					cand;
 
 		CHECK_FOR_INTERRUPTS();		/* between pages, no buffer lock held: safe to let a cancel unwind */
 		buf = ReadBuffer(index, iblk);
 		LockBuffer(buf, BUFFER_LOCK_SHARE);
 		page = BufferGetPage(buf);
-		ptr = (char *) PageGetContents(page);
-		end = bm25_page_data_end(page);
 		next = BM25PageGetOpaque(page)->nextblk;
 		bm25_chain_prefetch(index, iblk, next);
-		while (bm25_fits(ptr, offsetof(BM25DictIndexEntry, term), end) &&
-			   n < (int) lengthof(offs))
-		{
-			BM25DictIndexEntry *ie = (BM25DictIndexEntry *) ptr;
-			Size		esz = MAXALIGN(offsetof(BM25DictIndexEntry, term) + ie->termlen);
-
-			if (ie->termlen > BLCKSZ || !bm25_fits(ptr, esz, end))
-				break;			/* recycled/corrupt page: stop (bounded, as before) */
-			offs[n++] = (uint16) (ptr - (char *) page);
-			ptr += esz;
-		}
-		/* largest entry with entry term <= target */
-		lo = 0;
-		hi = n - 1;
-		while (lo <= hi)
-		{
-			int			mid = (lo + hi) >> 1;
-			BM25DictIndexEntry *ie = (BM25DictIndexEntry *) ((char *) page + offs[mid]);
-			int			cmplen = Min((int) ie->termlen, termlen);
-			int			c = memcmp(ie->term, term, cmplen);
-
-			if (c == 0)
-				c = (int) ie->termlen - termlen;
-			if (c <= 0)
-			{
-				cand = mid;
-				lo = mid + 1;
-			}
-			else
-				hi = mid - 1;
-		}
+		n = bm25_dictindex_entries(page, offs);
+		cand = bm25_dictindex_search(page, offs, n, term, termlen);
 		if (cand >= 0)
 			best = ((BM25DictIndexEntry *) ((char *) page + offs[cand]))->blk;
 		UnlockReleaseBuffer(buf);
@@ -2167,11 +2132,11 @@ static uint32 bm25_lookup_df(Relation index, const BM25SegMeta *seg,
 							 const char *term, int termlen);
 static uint64 *bm25_rank_df(Relation index, const BM25MetaPageData *meta,
 							const char **terms, const int *lens, int nterms,
-							const BM25DoclenDirCache *dir);
+							BM25DoclenDirCache *dir);
 static bool bm25_lookup_dict(Relation index, const BM25SegMeta *seg,
 							 const char *term, int termlen,
 							 uint32 *df, uint32 *max_tf, BlockNumber *firstposting,
-							 uint32 *firstoffset, const BM25DoclenDirCache *dc);
+							 uint32 *firstoffset, BM25DoclenDirCache *dc);
 
 static bool fts_query_has_modifier(FtsQuery q);
 
@@ -3646,7 +3611,7 @@ bm25_pending_df(Relation index, const BM25MetaPageData *meta,
 static uint64 *
 bm25_rank_df(Relation index, const BM25MetaPageData *meta,
 			 const char **terms, const int *lens, int nterms,
-			 const BM25DoclenDirCache *dir)
+			 BM25DoclenDirCache *dir)
 {
 	uint64	   *df = bm25_pending_df(index, meta, terms, lens, nterms);
 	int			t;
@@ -4059,13 +4024,13 @@ static bool
 bm25_lookup_dict(Relation index, const BM25SegMeta *seg,
 				 const char *term, int termlen,
 				 uint32 *df, uint32 *max_tf, BlockNumber *firstposting,
-				 uint32 *firstoffset, const BM25DoclenDirCache *dc)
+				 uint32 *firstoffset, BM25DoclenDirCache *dc)
 {
 	/* I7: a cached dictionary-index directory replaces the chain walk; the
 	 * located page is the same one bm25_dict_seek would return */
 	const BM25DictDir *dd = bm25_dictdir_find(dc, seg);
 	BlockNumber blk = dd != NULL
-		? bm25_dictdir_seek(dc, dd, seg->dictstart, term, termlen)
+		? bm25_dictdir_seek(index, dc, dd, term, termlen)
 		: bm25_dict_seek(index, seg, term, termlen);
 	bool		onlyone = (seg->dictindexstart != InvalidBlockNumber);
 
@@ -6986,7 +6951,7 @@ static double
 bm25_query_segdf(Relation index, FtsQuery q, BM25MetaPageData *metap,
 				 double cap, bool *noest)
 {
-	const BM25DoclenDirCache *dc;
+	BM25DoclenDirCache *dc;
 	double	   *stack;
 	int			top = 0;
 	uint32		i;
@@ -7359,12 +7324,11 @@ bm25_topk_candidates_range(Relation index, FtsQuery q, const FtsRankStats *rs,
 	int			nterms = rs->nterms;
 	WandCursor *cursors;
 	ScoredTid  *cand;
-	BM25DoclenDirCache *doclendir;	/* relcache-cached page directory over the v4
-									 * doclen sidecars (built once per backend, keyed
-									 * by generation); borrowed by the cursors below */
-	BM25DoclenResident *doclenres = NULL;	/* one shared resident doclen block per
-											 * SEGMENT, so a multi-term query does not
-											 * decode the same block once per term */
+	BM25DoclenDirCache *doclendir;	/* this index's relcache chunk; borrowed by the
+									 * cursors below */
+	BM25DoclenResident *doclenres;	/* one per SEGMENT: where its lengths come from,
+									 * and one resident doclen block, so a multi-term
+									 * query does not decode it once per term */
 	BM25Tombstones tombs;
 	DocidFilter filter;
 	DocidFilter *filterp = NULL;
@@ -7385,12 +7349,6 @@ bm25_topk_candidates_range(Relation index, FtsQuery q, const FtsRankStats *rs,
 	bm25_read_meta(index, &meta);
 	if (fts_query_has_modifier(q))
 		return bm25_topk_exact(index, q, rs, wantk, docid_lo, docid_hi, out);
-	/* relcache page directory over the v4 doclen sidecars (built once per backend,
-	 * keyed by meta.generation); NULL if no v4 sidecar segment exists */
-	doclendir = bm25_doclendir_cache(index, &meta);
-	if (doclendir != NULL)
-		doclenres = (BM25DoclenResident *)
-			palloc0(sizeof(BM25DoclenResident) * Max((int) meta.nsegments, 1));
 
 	/*
 	 * Boolean-structure gating.  The WAND cursors below rank the term
@@ -7490,10 +7448,11 @@ bm25_topk_candidates_range(Relation index, FtsQuery q, const FtsRankStats *rs,
 	 * segment, so reused heap TIDs live in another segment still rank */
 	bm25_tombstones_load(index, &meta, &tombs);
 
-	/* v4 doclen sidecar: each cursor gets a FORWARD cursor over its segment's
-	 * sidecar chain (initialised per cursor below), reading only the pages that
-	 * cover the docids it actually scores -- NOT a whole-segment preload, which
-	 * on a many-segment index dominated the scan (the 1.5.0 slowdown report). */
+	/* not before the match set was collected: its heap recheck can accept an
+	 * invalidation, which frees the chunk */
+	doclendir = bm25_doclendir_cache(index, &meta);
+	doclenres = (BM25DoclenResident *)
+		palloc0(sizeof(BM25DoclenResident) * Max((int) meta.nsegments, 1));
 
 	for (t = 0; t < nterms; t++)
 	{
@@ -7544,9 +7503,6 @@ bm25_topk_candidates_range(Relation index, FtsQuery q, const FtsRankStats *rs,
 				(meta.segs[s].doclenstart == InvalidBlockNumber);
 			/* a merge can have added the first sidecar since rs was loaded */
 			cursors[nactive].rounded = rs->quantize || !cursors[nactive].has_doclen_col;
-			bm25_doclen_cursor_init(&cursors[nactive].doclenc, index,
-									&meta.segs[s], doclendir,
-									doclenres ? &doclenres[s] : NULL);
 			cursors[nactive].docid_lo = docid_lo;
 			cursors[nactive].docid_hi = docid_hi;
 			{
@@ -7557,6 +7513,19 @@ bm25_topk_candidates_range(Relation index, FtsQuery q, const FtsRankStats *rs,
 			nactive++;
 		}
 	}
+
+	/* where each cursor reads document lengths: open the segments first, since
+	 * that can move the relcache chunk the cursors then point into */
+	for (t = 0; t < nactive; t++)
+	{
+		uint32		s = cursors[t].segidx;
+
+		if (!doclenres[s].opened)
+			doclendir = bm25_doclen_open(index, &meta.segs[s], doclendir, &doclenres[s]);
+	}
+	for (t = 0; t < nactive; t++)
+		bm25_doclen_cursor_init(&cursors[t].doclenc, index, &meta.segs[cursors[t].segidx],
+								doclendir, &doclenres[cursors[t].segidx]);
 
 	/* build the lazy BoolGate now that nterms is known (pure-boolean path) */
 	if (gatep != NULL)
