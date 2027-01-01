@@ -683,6 +683,13 @@ bm25_free_own_visitor(Relation index, BlockNumber blk, void *arg)
 }
 
 /*
+ * A participant of a parallel build may keep this many segments to itself even if
+ * its share of the directory is smaller.  It merges them down to its share at the
+ * end; to do so after every flush would write most of its postings again each time.
+ */
+#define BM25_BUILD_MIN_OWN 8
+
+/*
  * Merge the n smallest segments of a participant of a parallel build into one.
  *
  * The directory has BM25_MAX_SEGMENTS entries for all participants together, and
@@ -775,11 +782,7 @@ bm25_build_flush_segment(Relation index, BM25BuildState *bs)
 	 * fell behind.
 	 */
 	if (bs->segs != NULL)
-	{
-		if (bs->nsegs >= bs->maxsegs)
-			bm25_build_merge_own(index, bs, (bs->nsegs + 1) / 2);
 		bs->segs[bs->nsegs++] = seg;
-	}
 	else
 		bm25_add_segment_with_room(index, &seg, NULL);
 
@@ -808,6 +811,11 @@ bm25_build_flush_segment(Relation index, BM25BuildState *bs)
 	bs->maxterms = 0;
 	bs->ndocs = 0;
 	bs->sumdoclen = 0;
+
+	/* with that memory free, and before the hash table is set up: a merge uses the
+	 * same one */
+	if (bs->segs != NULL && bs->nsegs >= Max(bs->maxsegs, BM25_BUILD_MIN_OWN))
+		bm25_build_merge_own(index, bs, bs->nsegs / 2 + 1);
 	bm25_build_ht_init(bs);
 }
 
@@ -7136,7 +7144,7 @@ static void
 bm25_build_share_directory(BM25BuildState *bs, int nparticipants)
 {
 	bs->maxsegs = Max(BM25_MAX_SEGMENTS / nparticipants, 1);
-	bs->segs = (BM25SegMeta *) palloc((bs->maxsegs + 1) * sizeof(BM25SegMeta));
+	bs->segs = (BM25SegMeta *) palloc(Max(bs->maxsegs, BM25_BUILD_MIN_OWN) * sizeof(BM25SegMeta));
 	bs->nsegs = 0;
 }
 
@@ -7410,8 +7418,10 @@ bm25_build(Relation heap, Relation index, IndexInfo *indexInfo)
 
 	/* Try a parallel build if the planner requested workers. */
 	if (indexInfo->ii_ParallelWorkers > 0)
+		/* every participant needs an entry of the segment directory */
 		bm25leader = bm25_begin_parallel(heap, index, indexInfo->ii_Concurrent,
-										 indexInfo->ii_ParallelWorkers);
+										 Min(indexInfo->ii_ParallelWorkers,
+											 BM25_MAX_SEGMENTS - 1));
 
 	bs.ctx = AllocSetContextCreate(CurrentMemoryContext, "bm25 build",
 								   ALLOCSET_DEFAULT_SIZES);
