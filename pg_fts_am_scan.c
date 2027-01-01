@@ -623,18 +623,22 @@ bm25_read_meta_generation(Relation index)
  * Must a scan that read the directory at `generation` start again?  Only if a
  * page it read can have been reused, which needs more than a changed directory:
  * a freed page keeps its contents until bm25_page_recyclable() sees its free-time
- * XID behind every snapshot, and truncation needs a lock that a scan blocks.
- * So what an MVCC snapshot found in the directory stays readable, and complete
- * for that snapshot.  Long queries beside writers depend on it: the directory
- * can change several times a second.
+ * XID behind every snapshot, and another session can cut it off or reuse it
+ * earlier only under a lock that the scan's own blocks.  So what an MVCC snapshot
+ * found in the directory stays readable, and complete for that snapshot.  Long
+ * queries beside writers depend on it: the directory can change several times a
+ * second.
  *
- * Replay on a standby reuses pages without asking the snapshots there, so a
- * snapshot taken during recovery does not count.
+ * Two cases are not covered.  The scan's own session can take that lock, if the
+ * index expression, which a recheck evaluates, calls fts_vacuum(); `reuses` is
+ * bm25_forced_reuses from before the directory was read.  And replay on a standby
+ * reuses pages without asking the snapshots there, so a snapshot taken during
+ * recovery does not count.
  */
 static bool
-bm25_scan_is_stale(Relation index, uint32 generation)
+bm25_scan_is_stale(Relation index, uint32 generation, uint64 reuses)
 {
-	if (ActiveSnapshotSet())
+	if (ActiveSnapshotSet() && bm25_forced_reuses == reuses)
 	{
 		Snapshot	snap = GetActiveSnapshot();
 
@@ -2323,12 +2327,14 @@ bm25_rank_stats(List *indexes, FtsQuery q, FtsRankStats *rs, int *waits)
 		/* again if the segments' pages were reused while they were read */
 		for (;;)
 		{
+			uint64		reuses = bm25_forced_reuses;
+
 			CHECK_FOR_INTERRUPTS();
 			bm25_read_meta(leaf, &meta);
 			/* a cache for each of many indexes would cost more than it saves */
 			leafdf = bm25_rank_df(leaf, &meta, rs->terms, rs->lens, rs->nterms,
 								  list_length(leaves) == 1 ? bm25_doclendir_cache(leaf, &meta) : NULL);
-			if (!bm25_scan_is_stale(leaf, meta.generation))
+			if (!bm25_scan_is_stale(leaf, meta.generation, reuses))
 				break;
 			pfree(leafdf);
 		}
@@ -3795,6 +3801,7 @@ bm25_collect_matches_split(Relation index, FtsQuery query, TidSet *exact,
 	uint32		s;
 	uint32		gen0;			/* directory generation at the metapage snapshot */
 	int			gen_retries = 0;
+	uint64		reuses = bm25_forced_reuses;
 
 	exact->tids = NULL;
 	exact->n = 0;
@@ -3970,7 +3977,7 @@ collect_retry:
 	 * result (still no worse than the pre-fix behavior, and merges are rare
 	 * relative to a scan).
 	 */
-	if (bm25_scan_is_stale(index, gen0) && gen_retries++ < 10)
+	if (bm25_scan_is_stale(index, gen0, reuses) && gen_retries++ < 10)
 	{
 		if (acc.tids)
 			pfree(acc.tids);
@@ -3978,6 +3985,7 @@ collect_retry:
 			pfree(unsure_acc.tids);
 		if (pending_acc.tids)
 			pfree(pending_acc.tids);
+		reuses = bm25_forced_reuses;
 		bm25_read_meta(index, &meta);
 		goto collect_retry;
 	}
@@ -4476,6 +4484,7 @@ fts_index_df(PG_FUNCTION_ARGS)
 	uint64	   *pdf;
 	int			t;
 	uint32		gen0;
+	uint64		reuses;
 	int			retries = 0;
 	ArrayType  *result;
 
@@ -4487,6 +4496,7 @@ fts_index_df(PG_FUNCTION_ARGS)
 	 * pages read: redo from a fresh snapshot if the generation moved (bounded) */
 	do
 	{
+		reuses = bm25_forced_reuses;
 		bm25_read_meta(index, &meta);
 		gen0 = meta.generation;
 		pdf = bm25_pending_df(index, &meta, terms, lens, nterms);
@@ -4502,7 +4512,7 @@ fts_index_df(PG_FUNCTION_ARGS)
 		}
 		if (pdf)
 			pfree(pdf);
-	} while (bm25_scan_is_stale(index, gen0) && retries++ < 10);
+	} while (bm25_scan_is_stale(index, gen0, reuses) && retries++ < 10);
 	index_close(index, AccessShareLock);
 
 	result = construct_array(elems, nterms, FLOAT8OID, 8, true, 'd');
@@ -7840,9 +7850,11 @@ bm25_topk_visible(Relation index, FtsQuery q, const FtsRankStats *rs, int k,
 		cand = NULL;
 		for (;;)
 		{
+			uint64		reuses = bm25_forced_reuses;
+
 			gen0 = bm25_read_meta_generation(index);
 			ncand = bm25_topk_candidates_range(index, q, rs, wantk, 0, UINT64_MAX, &cand);
-			if (!bm25_scan_is_stale(index, gen0) || gen_retries++ >= 10)
+			if (!bm25_scan_is_stale(index, gen0, reuses) || gen_retries++ >= 10)
 				break;
 			if (cand)
 				pfree(cand);

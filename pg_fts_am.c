@@ -1434,6 +1434,13 @@ typedef struct BM25AllocCtx
 
 static BM25AllocCtx bm25_alloc = {NULL, 0, 0, false, false, false};
 
+/*
+ * How often this backend reused or cut off freed pages on the strength of an
+ * AccessExclusiveLock.  The lock keeps out the scans of other sessions, but not
+ * one of its own that is under way (bm25_scan_is_stale).
+ */
+static uint64 bm25_forced_reuses = 0;
+
 typedef enum BM25AllocMode
 {
 	BM25_ALLOC_PLAIN,			/* FSM reuse then extend (the default) */
@@ -5235,7 +5242,10 @@ bm25_page_recyclable(Relation index, Page page)
 
 	if ((bm25_alloc.lowfree != NULL || bm25_alloc.extend_only) &&
 		CheckRelationLockedByMe(index, AccessExclusiveLock, true))
+	{
+		bm25_forced_reuses++;
 		return true;
+	}
 	/*
 	 * Is the freeing xid old enough that no snapshot can still reference this
 	 * page?  Use the GLOBAL visibility horizon (NULL relation): the per-relation
@@ -6483,6 +6493,7 @@ bm25_truncate_free_tail_to(Relation index, BlockNumber floor)
 	if (truncpoint < nblocks)
 	{
 		FreeSpaceMapVacuumRange(index, truncpoint, nblocks);
+		bm25_forced_reuses++;
 		RelationTruncate(index, truncpoint);
 		nblocks = truncpoint;
 	}

@@ -106,3 +106,30 @@ VACUUM (PARALLEL 0) me_dead;
 SELECT ndocs, ndeleted FROM fts_index_segments('me_dead_fts');
 SELECT fts_count('me_dead_fts', 'alpha'::ftsquery), ndocs FROM fts_index_stats('me_dead_fts');
 DROP TABLE me_dead;
+
+-- fts_vacuum() called from inside a scan of the same index, by the index
+-- expression that the scan's recheck of a phrase evaluates: the lock it takes does
+-- not keep out its own session, so the scan has to start again
+CREATE FUNCTION me_doc(t text) RETURNS ftsdoc LANGUAGE plpgsql IMMUTABLE AS $$
+BEGIN
+  IF current_setting('me.fire', true) = 'on' THEN
+    PERFORM set_config('me.fire', 'off', false);
+    PERFORM public.fts_vacuum('me_own_ix');
+  END IF;
+  RETURN public.to_ftsdoc('simple', t);
+END $$;
+CREATE TABLE me_own (id int, body text);
+INSERT INTO me_own SELECT g, 'red green w' || g FROM generate_series(1, 5000) g;
+CREATE INDEX me_own_ix ON me_own USING fts (me_doc(body));
+INSERT INTO me_own SELECT g, 'red green w' || g FROM generate_series(5001, 9000) g;
+SELECT fts_merge('me_own_ix');
+SET enable_seqscan = off;
+SET enable_bitmapscan = off;
+SET me.fire = 'on';
+SELECT count(*), min(id), max(id) FROM (SELECT id FROM me_own
+  WHERE me_doc(body) @@@ '"red green"'::ftsquery ORDER BY me_doc(body) <=> '"red green"'::ftsquery LIMIT 300) s;
+SHOW me.fire;
+RESET enable_seqscan;
+RESET enable_bitmapscan;
+DROP TABLE me_own;
+DROP FUNCTION me_doc(text);
