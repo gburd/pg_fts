@@ -427,8 +427,7 @@ INSERT INTO firsts SELECT 'union all', 1, array_agg(round(x::numeric, 12) ORDER 
   UNION ALL SELECT id, to_ftsdoc('simple', body) <=> to_ftsquery('simple', 'alpha | beta') FROM ap WHERE id BETWEEN 50 AND 99) s;
 INSERT INTO firsts SELECT 'union all', 2, array_agg(round(x::numeric, 12) ORDER BY id) FROM (SELECT id, to_ftsdoc('simple', body) <=> to_ftsquery('simple', 'alpha | beta') AS x FROM ap WHERE id < 50
   UNION ALL SELECT id, to_ftsdoc('simple', body) <=> to_ftsquery('simple', 'alpha | beta') FROM ap WHERE id BETWEEN 50 AND 99) s;
--- a join as the first statement has no statistics, in any of its distances; a plan kept
--- from it is made again
+-- a join as the first statement, and a plan kept from it
 \c -
 PREPARE pj AS SELECT count(*) FILTER (WHERE x < 0.5) AS near, count(*) FILTER (WHERE x IS DISTINCT FROM y) AS differ FROM
   (SELECT to_ftsdoc('simple', ap.body) <=> to_ftsquery('simple', 'alpha | beta') AS x, to_ftsdoc('simple', b.body) <=> to_ftsquery('simple', 'alpha | beta') AS y
@@ -436,6 +435,14 @@ PREPARE pj AS SELECT count(*) FILTER (WHERE x < 0.5) AS near, count(*) FILTER (W
 EXECUTE pj;
 EXECUTE pj;
 DEALLOCATE pj;
+-- a distance in an EXISTS as the first statement has no statistics (the planner works on
+-- copies whose columns cannot be followed), but the plan is not kept
+\c -
+PREPARE pe AS SELECT count(*) > 0 AS near FROM names WHERE tenant < 0 OR EXISTS (SELECT 1 FROM ap WHERE ap.tenant = names.tenant
+  AND to_ftsdoc('simple', ap.body) <=> to_ftsquery('simple', 'alpha | beta') < 0.3);
+EXECUTE pe;
+EXECUTE pe;
+DEALLOCATE pe;
 SELECT a.what, a.dists = b.dists AS first_is_like_second, a.dists[83] < 0.4 AS with_statistics
   FROM firsts a JOIN firsts b USING (what) WHERE a.n = 1 AND b.n = 2 ORDER BY what;
 DROP TABLE firsts;

@@ -340,6 +340,7 @@ cmp_buildterm(const void *a, const void *b)
  * BuildTerm, which is correct though it may hash-collide slightly; term length
  * is bounded by MAXSTRLEN in practice.
  */
+#include "utils/fmgroids.h"
 #include "utils/hsearch.h"
 
 #define BM25_TERMKEYLEN 64

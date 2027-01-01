@@ -1,0 +1,93 @@
+Parsed test spec with 3 sessions
+
+starting permutation: r_begin d_trunc3 q r_commit
+step r_begin: BEGIN; SELECT count(*) FROM sd3; SELECT count(*) FROM sd2;
+count
+-----
+    0
+(1 row)
+
+count
+-----
+  100
+(1 row)
+
+step d_trunc3: TRUNCATE sd3; <waiting ...>
+step q: SELECT (d <=> 'alpha'::ftsquery) < 2 AS ok FROM sd WHERE id = 17;
+ok
+--
+t 
+(1 row)
+
+step r_commit: COMMIT;
+step d_trunc3: <... completed>
+
+starting permutation: r_begin d_trunc2 q r_commit
+step r_begin: BEGIN; SELECT count(*) FROM sd3; SELECT count(*) FROM sd2;
+count
+-----
+    0
+(1 row)
+
+count
+-----
+  100
+(1 row)
+
+step d_trunc2: TRUNCATE sd2; <waiting ...>
+step q: SELECT (d <=> 'alpha'::ftsquery) < 2 AS ok FROM sd WHERE id = 17;
+ok
+--
+t 
+(1 row)
+
+step r_commit: COMMIT;
+step d_trunc2: <... completed>
+
+starting permutation: d_begin d_lock3 q d_trunc3 d_commit
+step d_begin: BEGIN;
+step d_lock3: LOCK TABLE sd3;
+step q: SELECT (d <=> 'alpha'::ftsquery) < 2 AS ok FROM sd WHERE id = 17;
+ok
+--
+t 
+(1 row)
+
+step d_trunc3: TRUNCATE sd3;
+step d_commit: COMMIT;
+
+starting permutation: d_begin d_lock2 q d_trunc2 d_commit
+step d_begin: BEGIN;
+step d_lock2: LOCK TABLE sd2;
+step q: SELECT (d <=> 'alpha'::ftsquery) < 2 AS ok FROM sd WHERE id = 17;
+ok
+--
+t 
+(1 row)
+
+step d_trunc2: TRUNCATE sd2;
+step d_commit: COMMIT;
+
+starting permutation: d_begin d_trunc2 q d_trunc1 d_rollback
+step d_begin: BEGIN;
+step d_trunc2: TRUNCATE sd2;
+step q: SELECT (d <=> 'alpha'::ftsquery) < 2 AS ok FROM sd WHERE id = 17;
+ok
+--
+t 
+(1 row)
+
+step d_trunc1: TRUNCATE sd1;
+step d_rollback: ROLLBACK;
+
+starting permutation: d_begin d_trunce2 qe d_trunce1 d_rollback
+step d_begin: BEGIN;
+step d_trunce2: TRUNCATE se2;
+step qe: SELECT (d <=> 'alpha'::ftsquery) < 2 AS ok FROM se WHERE id = 17;
+ok
+--
+t 
+(1 row)
+
+step d_trunce1: TRUNCATE se1;
+step d_rollback: ROLLBACK;

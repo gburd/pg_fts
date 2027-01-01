@@ -2203,59 +2203,161 @@ cmp_scored_dist(const void *a, const void *b)
 }
 
 /*
- * Load what scoring `q` needs from the index: average length and one idf per
- * term.  For a partitioned index these are taken over all partitions, so that
- * their distances can be compared.  Allocates in the current context; the result
- * points into q.
+ * Open an index to read its statistics; NULL if it is gone.
+ *
+ * It can belong to a table that the statement has not locked, such as another
+ * partition.  To wait there could deadlock: DDL holds that table and may go on to
+ * one that the statement holds.  So give a short lock, such as that of a VACUUM
+ * which truncates, a moment to go away, and then do without this index.  *waits
+ * counts the milliseconds waited, for all the indexes of one query together.
  */
-static void
-bm25_rank_stats(Relation index, FtsQuery q, FtsRankStats *rs)
+#define BM25_STATS_MAX_WAITS	10
+
+static Relation
+bm25_open_for_stats(Oid indexoid, int *waits)
 {
-	List	   *leaves = list_make1_oid(RelationGetRelid(index));
+	Oid			heapid = IndexGetRelation(indexoid, true);
+	Relation	index;
+
+	if (!OidIsValid(heapid))
+		return NULL;
+	if (CheckRelationOidLockedByMe(heapid, AccessShareLock, true))
+		return try_index_open(indexoid, AccessShareLock);
+	while (!ConditionalLockRelationOid(indexoid, AccessShareLock))
+	{
+		if (*waits >= BM25_STATS_MAX_WAITS)
+			return NULL;
+		(*waits)++;
+		CHECK_FOR_INTERRUPTS();
+		pg_usleep(1000L);
+	}
+	index = try_index_open(indexoid, NoLock);
+	if (index == NULL)
+		UnlockRelationOid(indexoid, AccessShareLock);
+	return index;
+}
+
+/*
+ * Does an fts index of the table over this document (a column, or an expression)
+ * round lengths?  A scan may use that one, and must give the same distances.
+ * Statistics are read for tables that the query has not locked, so this takes no
+ * lock on the table and only one at a time on indexes: DDL locks the table first
+ * and then its indexes.
+ */
+static bool
+bm25_table_rounds(Oid heapid, Oid am, AttrNumber att, List *exprs, int *waits)
+{
+	Relation	pgindex = table_open(IndexRelationId, AccessShareLock);
+	ScanKeyData key;
+	SysScanDesc scan;
+	HeapTuple	tup;
+	List	   *indexes = NIL;
+	ListCell   *lc;
+	bool		result = false;
+
+	ScanKeyInit(&key, Anum_pg_index_indrelid, BTEqualStrategyNumber, F_OIDEQ,
+				ObjectIdGetDatum(heapid));
+	scan = systable_beginscan(pgindex, IndexIndrelidIndexId, true, NULL, 1, &key);
+	while (HeapTupleIsValid(tup = systable_getnext(scan)))
+	{
+		Form_pg_index form = (Form_pg_index) GETSTRUCT(tup);
+
+		if (form->indisvalid && form->indkey.values[0] == att &&
+			get_rel_relam(form->indexrelid) == am)
+			indexes = lappend_oid(indexes, form->indexrelid);
+	}
+	systable_endscan(scan);
+	table_close(pgindex, AccessShareLock);
+
+	foreach(lc, indexes)
+	{
+		Relation	index = result ? NULL : bm25_open_for_stats(lfirst_oid(lc), waits);
+		BM25MetaPageData meta;
+
+		if (index == NULL)
+			continue;			/* dropped meanwhile, or not needed any more */
+		if (equal(RelationGetIndexExpressions(index), exprs))
+		{
+			bm25_read_meta(index, &meta);
+			result = bm25_scores_rounded(&meta);
+		}
+		index_close(index, AccessShareLock);
+	}
+	list_free(indexes);
+	return result;
+}
+
+/*
+ * Load what scoring `q` needs: average length and one idf per term.  Over several
+ * indexes, or the partitions of a partitioned one, these are totals, so that
+ * distances from all of them can be compared.  Allocates in the current context;
+ * the result points into q.  False if none of the indexes is left.
+ */
+static bool
+bm25_rank_stats(List *indexes, FtsQuery q, FtsRankStats *rs)
+{
+	List	   *leaves = NIL;
 	double		ndocs = 0.0;
 	double		sumdoclen = 0.0;
 	uint64	   *df;
+	bool		found = false;
 	ListCell   *lc;
+	int			waits = 0;
 	int			t;
+
+	foreach(lc, indexes)
+		if (get_rel_relkind(lfirst_oid(lc)) == RELKIND_PARTITIONED_INDEX)
+			leaves = list_concat_unique_oid(leaves,
+											find_all_inheritors(lfirst_oid(lc), NoLock, NULL));
+		else
+			leaves = list_append_unique_oid(leaves, lfirst_oid(lc));
 
 	rs->nterms = fts_query_terms(q, &rs->terms, &rs->lens);
 	rs->quantize = false;
 	df = (uint64 *) palloc0(Max(rs->nterms, 1) * sizeof(uint64));	/* alloc-ok: query terms */
-	if (index->rd_rel->relkind == RELKIND_PARTITIONED_INDEX)
-		leaves = find_all_inheritors(RelationGetRelid(index), NoLock, NULL);
 	foreach(lc, leaves)
 	{
-		Relation	leaf = index;
+		Relation	leaf;
 		BM25MetaPageData meta;
 		uint64	   *leafdf;
+		Oid			heapid;
+		Oid			am;
+		AttrNumber	att;
+		List	   *exprs;
 
-		if (lfirst_oid(lc) != RelationGetRelid(index))
-			leaf = try_index_open(lfirst_oid(lc), AccessShareLock);
+		CHECK_FOR_INTERRUPTS();
+		if (get_rel_relkind(lfirst_oid(lc)) != RELKIND_INDEX)
+			continue;			/* a partitioned index, or dropped meanwhile */
+		leaf = bm25_open_for_stats(lfirst_oid(lc), &waits);
 		if (leaf == NULL)
-			continue;			/* a partition dropped meanwhile */
-		if (leaf->rd_rel->relkind == RELKIND_INDEX)
+			continue;
+		/* again if a merge replaced the segments while they were read */
+		for (;;)
 		{
-			/* again if a merge replaced the segments while they were read */
-			for (;;)
-			{
-				CHECK_FOR_INTERRUPTS();
-				bm25_read_meta(leaf, &meta);
-				/* a cache for every partition would cost more than it saves */
-				leafdf = bm25_rank_df(leaf, &meta, rs->terms, rs->lens, rs->nterms,
-									  leaf == index ? bm25_doclendir_cache(leaf, &meta) : NULL);
-				if (bm25_read_meta_generation(leaf) == meta.generation)
-					break;
-				pfree(leafdf);
-			}
-			ndocs += meta.ndocs;
-			sumdoclen += meta.sumdoclen;
-			for (t = 0; t < rs->nterms; t++)
-				df[t] += leafdf[t];
+			CHECK_FOR_INTERRUPTS();
+			bm25_read_meta(leaf, &meta);
+			/* a cache for each of many indexes would cost more than it saves */
+			leafdf = bm25_rank_df(leaf, &meta, rs->terms, rs->lens, rs->nterms,
+								  list_length(leaves) == 1 ? bm25_doclendir_cache(leaf, &meta) : NULL);
+			if (bm25_read_meta_generation(leaf) == meta.generation)
+				break;
 			pfree(leafdf);
-			rs->quantize |= bm25_scores_rounded(&meta);
 		}
-		if (leaf != index)
-			index_close(leaf, AccessShareLock);
+		found = true;
+		ndocs += meta.ndocs;
+		sumdoclen += meta.sumdoclen;
+		for (t = 0; t < rs->nterms; t++)
+			df[t] += leafdf[t];
+		pfree(leafdf);
+		rs->quantize |= bm25_scores_rounded(&meta);
+		heapid = leaf->rd_index->indrelid;
+		am = leaf->rd_rel->relam;
+		att = leaf->rd_index->indkey.values[0];
+		exprs = RelationGetIndexExpressions(leaf);
+		index_close(leaf, AccessShareLock);
+		/* not the default, or nothing flushed yet; an empty index scores nothing */
+		if (!rs->quantize && (meta.nsegments > 0 || meta.npending > 0))
+			rs->quantize = bm25_table_rounds(heapid, am, att, exprs, &waits);
 	}
 	rs->idf = (double *) palloc0(Max(rs->nterms, 1) * sizeof(double));	/* alloc-ok: query terms */
 	/* a term the index does not have counts as being in one document: the
@@ -2267,19 +2369,14 @@ bm25_rank_stats(Relation index, FtsQuery q, FtsRankStats *rs)
 	/* as the scan does: bm25_topk_exact scores the length in the document */
 	if (fts_query_has_modifier(q))
 		rs->quantize = false;
+	return found;
 }
 
-/* The same by OID; false if the index is gone, dropped under an open cursor. */
+/* The same for the indexes attached to q (fts_query_bind). */
 bool
-bm25_rank_stats_oid(Oid indexoid, FtsQuery q, FtsRankStats *rs)
+bm25_rank_stats_attached(FtsQuery q, FtsRankStats *rs)
 {
-	Relation	index = try_index_open(indexoid, AccessShareLock);
-
-	if (index == NULL)
-		return false;
-	bm25_rank_stats(index, q, rs);
-	index_close(index, AccessShareLock);
-	return true;
+	return bm25_rank_stats(fts_query_attached(q), q, rs);
 }
 
 double
@@ -2405,19 +2502,22 @@ bm25_order_split(Relation index, FtsQuery where, const FtsRankStats *rs,
 }
 
 /*
- * The statistics an ordering scan ranks with: those of the index the planner
- * attached to the query, which for a partition is the partitioned table's, else
- * its own.  Asked for again for each batch, which finds them loaded.
+ * The statistics an ordering scan ranks with: those of the indexes the planner
+ * attached to the query, which can be more than this one, else its own.  Asked for again for each batch, which finds them loaded.
  */
 static const FtsRankStats *
 bm25_scan_stats(Relation index, BM25ScanOpaque so, FtsQuery q)
 {
 	const FtsRankStats *rs = NULL;
 
-	if (OidIsValid(fts_query_statistics(q)))
+	if (fts_query_is_bound(q))
 		rs = fts_shared_rank_stats(so->owner, q);
 	if (rs == NULL)
-		rs = fts_shared_rank_stats(so->owner, fts_query_bind(q, RelationGetRelid(index)));
+	{
+		Oid			own = RelationGetRelid(index);
+
+		rs = fts_shared_rank_stats(so->owner, fts_query_bind(q, &own, 1));
+	}
 	return rs;
 }
 
@@ -8193,7 +8293,7 @@ fts_search(PG_FUNCTION_ARGS)
 		/* This native top-k bypasses the executor's index-scan machinery; count
 		 * the scan and the returned index entries ourselves. */
 		pgstat_count_index_scan(index);
-		bm25_rank_stats(index, q, &rs);
+		(void) bm25_rank_stats(list_make1_oid(indexoid), q, &rs);
 		nvis = bm25_topk_visible(index, q, &rs, k, false, &results);
 		pgstat_count_index_tuples(index, nvis);
 		index_close(index, AccessShareLock);

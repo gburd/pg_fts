@@ -460,52 +460,87 @@ fts_bm25f(PG_FUNCTION_ARGS)
 }
 
 /*
- * A copy of q that names the index whose statistics `<=>` scores with.  Only the
+ * A copy of q that names the indexes whose statistics `<=>` scores with.  Only the
  * planner makes one, as an operand of `<=>`; it is never stored, sent or parsed.
+ * The trailer is the OIDs and then their number, not aligned.
  */
 FtsQuery
-fts_query_bind(FtsQuery q, Oid indexoid)
+fts_query_bind(FtsQuery q, const Oid *indexes, int n)
 {
 	Size		len = VARSIZE(q);
-	FtsQuery	r = (FtsQuery) palloc(len + sizeof(Oid));
+	Size		oidlen = n * sizeof(Oid);
+	uint32		count = (uint32) n;
+	FtsQuery	r = (FtsQuery) palloc(len + oidlen + sizeof(uint32));
 
 	memcpy(r, q, len);
-	memcpy((char *) r + len, &indexoid, sizeof(Oid));
-	SET_VARSIZE(r, len + sizeof(Oid));
+	memcpy((char *) r + len, indexes, oidlen);
+	memcpy((char *) r + len + oidlen, &count, sizeof(uint32));
+	SET_VARSIZE(r, len + oidlen + sizeof(uint32));
 	r->version |= FTS_QUERY_BOUND;
 	return r;
 }
 
-/* That index, or InvalidOid if the query names none. */
-Oid
-fts_query_statistics(FtsQuery q)
+static Size
+fts_query_trailer_len(FtsQuery q)
 {
-	Oid			indexoid = InvalidOid;
+	uint32		count;
 
-	if (q->version & FTS_QUERY_BOUND)
-		memcpy(&indexoid, (char *) q + VARSIZE(q) - sizeof(Oid), sizeof(Oid));
-	return indexoid;
+	if (!fts_query_is_bound(q))
+		return 0;
+	memcpy(&count, (char *) q + VARSIZE(q) - sizeof(uint32), sizeof(uint32));
+	return count * sizeof(Oid) + sizeof(uint32);
 }
 
-/* Same query, whatever the planner attached to either: an index, a LIMIT hint. */
+/* The OIDs given to fts_query_bind(), or NIL. */
+List *
+fts_query_attached(FtsQuery q)
+{
+	Size		len = fts_query_trailer_len(q);
+	char	   *p = (char *) q + VARSIZE(q) - len;
+	List	   *result = NIL;
+
+	for (; len > sizeof(uint32); len -= sizeof(Oid), p += sizeof(Oid))
+	{
+		Oid			oid;
+
+		memcpy(&oid, p, sizeof(Oid));
+		result = lappend_oid(result, oid);
+	}
+	return result;
+}
+
+/* Same query, whatever the planner attached to either: indexes, a LIMIT hint. */
 bool
 fts_query_same(FtsQuery a, FtsQuery b)
 {
-	Size		la = VARSIZE(a) - ((a->version & FTS_QUERY_BOUND) ? sizeof(Oid) : 0);
-	Size		lb = VARSIZE(b) - ((b->version & FTS_QUERY_BOUND) ? sizeof(Oid) : 0);
+	Size		la = VARSIZE(a) - fts_query_trailer_len(a);
+	Size		lb = VARSIZE(b) - fts_query_trailer_len(b);
 	Size		off = offsetof(FtsQueryData, nitems);
 
 	return la == lb && ((a->version ^ b->version) & ~FTS_QUERY_BOUND) == 0 &&
 		memcmp((char *) a + off, (char *) b + off, la - off) == 0;
 }
 
-/* fts_query_bind() for a query that is not a constant.  Its second argument is
- * "internal" so that only the planner can call it (fts_bind_query_expr). */
+static bool
+fts_same_statistics(FtsQuery a, FtsQuery b)
+{
+	Size		len = fts_query_trailer_len(a);
+
+	return fts_query_same(a, b) && len == fts_query_trailer_len(b) &&
+		memcmp((char *) a + VARSIZE(a) - len, (char *) b + VARSIZE(b) - len, len) == 0;
+}
+
+/* fts_query_bind() for a query that is not a constant.  Its second argument, a
+ * regclass[], is declared "internal" so that only the planner can call it
+ * (fts_bind_query_expr). */
 PG_FUNCTION_INFO_V1(fts_query_with_statistics);
 Datum
 fts_query_with_statistics(PG_FUNCTION_ARGS)
 {
-	PG_RETURN_FTSQUERY(fts_query_bind(PG_GETARG_FTSQUERY(0), PG_GETARG_OID(1)));
+	ArrayType  *arr = PG_GETARG_ARRAYTYPE_P(1);
+
+	PG_RETURN_FTSQUERY(fts_query_bind(PG_GETARG_FTSQUERY(0), (Oid *) ARR_DATA_PTR(arr),
+									  ArrayGetNItems(ARR_NDIM(arr), ARR_DIMS(arr))));
 }
 
 /*
@@ -518,8 +553,8 @@ typedef struct FtsSharedStats
 	struct FtsSharedStats *next;
 	MemoryContext owner;		/* lives as long as the execution */
 	MemoryContext cxt;			/* holds this and the statistics */
-	FtsQuery	query;			/* what they were loaded for, index included */
-	bool		known;			/* false: the index is gone */
+	FtsQuery	query;			/* what they were loaded for, indexes included */
+	bool		known;			/* false: the indexes are gone */
 	FtsRankStats stats;
 	MemoryContextCallback gone;
 } FtsSharedStats;
@@ -543,7 +578,7 @@ fts_shared_stats_unlink(void *arg)
 }
 
 /*
- * The statistics for q from the index attached to it, or NULL if that index was
+ * The statistics for q from the indexes attached to it, or NULL if they were all
  * dropped (under an open cursor).  `owner` is the memory context of the execution.
  */
 const FtsRankStats *
@@ -559,8 +594,7 @@ fts_shared_rank_stats(MemoryContext owner, FtsQuery q)
 	{
 		if (c->owner != owner)
 			continue;
-		if (fts_query_statistics(c->query) == fts_query_statistics(q) &&
-			fts_query_same(c->query, q))
+		if (fts_same_statistics(c->query, q))
 		{
 			if (c != shared_stats)
 			{
@@ -584,7 +618,7 @@ fts_shared_rank_stats(MemoryContext owner, FtsQuery q)
 	c->cxt = cxt;
 	c->query = (FtsQuery) palloc(VARSIZE(q));
 	memcpy(c->query, q, VARSIZE(q));
-	c->known = bm25_rank_stats_oid(fts_query_statistics(q), c->query, &c->stats);
+	c->known = bm25_rank_stats_attached(c->query, &c->stats);
 	MemoryContextSwitchTo(old);
 	c->gone.func = fts_shared_stats_unlink;
 	c->gone.arg = c;
@@ -597,14 +631,14 @@ fts_shared_rank_stats(MemoryContext owner, FtsQuery q)
 /*
  * Score for the `<=>` operator.  On its own the operator knows nothing about the
  * corpus, so it scores neutrally: every term as rare as any other, the document
- * of average length.  Where an fts index covers the document expression, the
- * planner attaches it to the query (fts_distance_support), and the score is then
- * the BM25 that the index's ordering scan computes.
+ * of average length.  Where fts indexes cover the document expression, the planner
+ * attaches them to the query (fts_bind_walker), and the score is then the BM25
+ * that an ordering scan of them computes.
  */
 static double
 fts_distance_score(FunctionCallInfo fcinfo, FtsDoc doc, FtsQuery q)
 {
-	if (OidIsValid(fts_query_statistics(q)))
+	if (fts_query_is_bound(q))
 	{
 		const FtsRankStats *rs = fts_shared_rank_stats(fcinfo->flinfo->fn_mcxt, q);
 

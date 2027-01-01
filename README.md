@@ -434,12 +434,15 @@ Query execution
   * @@@ boolean/phrase/NEAR/prefix/fuzzy/regex plans as a bitmap scan.
   * `d <=> q` is the BM25 distance under the statistics of the fts index that covers
     `d`, whatever plan computes it, so a selected `d <=> q` is the value the rows are
-    ordered by.  A partitioned table uses the statistics of all its partitions
-    together.  If no fts index covers the expression, inside a function that only
-    receives the document, over a view that computes the text, or over a UNION ALL or
-    an inheritance parent, it is a neutral score that treats every term as equally
-    rare.  So is a session's first query if it has a JOIN, unless pg_fts is in
-    session_preload_libraries or shared_preload_libraries.  The value changes as the
+    ordered by.  Where the document can come from several tables (partitions, a
+    UNION ALL, inheritance) or is covered only by partial indexes, their statistics are
+    added up.  An index that DDL has locked at that moment, on a table that the query does
+    not read, is left out.  SQL functions that the planner inlines are looked into; a
+    PL/pgSQL function that only receives the document is not.  Without a covering index it
+    is a neutral score that treats every term as equally rare.  So are the distances of a
+    session's first query if one of them is in an EXISTS or in a function in FROM (its
+    arguments or its body), unless pg_fts is in session_preload_libraries or
+    shared_preload_libraries.  The value changes as the
     table does, so do not index it or compare stored copies.
   * ORDER BY d <=> q LIMIT k plans as an index scan (no Sort) driven by
     document-at-a-time block-max WAND (short queries) or MaxScore (>= 4 terms),

@@ -164,14 +164,17 @@
        distance is computed with the statistics of the <literal>fts</literal>
        index that covers the document expression.  A selected
        <literal>d &lt;=&gt; q</literal> is therefore the value the rows are
-       ordered by.  A partitioned table uses the statistics of all its
-       partitions together.  Where no <literal>fts</literal> index covers the
-       expression, inside the body of a function that only receives the
-       document, over a view that computes the text, or over a <literal>UNION
-       ALL</literal> or an inheritance parent, the operator has no statistics
-       and returns a neutral score that treats every term as equally rare.  So
-       it does in a session's first query if that has a <literal>JOIN</literal>,
-       unless <literal>pg_fts</literal> is in
+       ordered by.  Where the document can come from several tables
+       (partitions, a <literal>UNION ALL</literal>, inheritance) or is covered
+       only by partial indexes, their statistics are added up.  An index that
+       DDL has locked at that moment, on a table that the query does not read,
+       is left out.  SQL functions that the planner inlines are looked into; a
+       <application>PL/pgSQL</application> function that only receives the
+       document is not.  Without a covering index the operator returns a neutral
+       score that treats every term as equally rare.  So it does throughout a
+       session's first query if that has a distance in an
+       <literal>EXISTS</literal> or in a function in <literal>FROM</literal>
+       (its arguments or its body), unless <literal>pg_fts</literal> is in
        <varname>session_preload_libraries</varname> or
        <varname>shared_preload_libraries</varname>.  The value changes as the table does,
        so do not build an index on it or compare stored copies.  The statistics are those of the whole table, also under row-level security, so distances

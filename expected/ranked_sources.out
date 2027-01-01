@@ -1,0 +1,493 @@
+-- ranked_sources: d <=> q has the same value wherever the document comes from: several
+-- tables, several indexes, or the body of an SQL function.  The reference is one table
+-- with one index; the other tables hold the same rows, so the totals of their indexes
+-- are its statistics.  'beta' is rarer than 'alpha', so a score without statistics
+-- differs from every one of these values.
+SET client_min_messages = warning;
+CREATE EXTENSION IF NOT EXISTS pg_fts;
+SET max_parallel_workers_per_gather = 0;
+CREATE TABLE src (id int PRIMARY KEY, tenant int, body text, d ftsdoc);
+INSERT INTO src SELECT id, id % 50, body, to_ftsdoc('simple', body) FROM (SELECT g AS id,
+    (SELECT string_agg('w' || (1 + (g * 7919 + i * 104729) % 199), ' ') FROM generate_series(1, 5 + (g * 37) % 60) i)
+    || CASE WHEN g % 16 = 1 THEN repeat(' alpha', 1 + g % 3) ELSE '' END
+    || CASE WHEN g % 80 IN (3, 51) THEN repeat(' beta', 1 + g % 2) ELSE '' END AS body
+  FROM generate_series(1, 8000) g) s;
+CREATE INDEX src_d ON src USING fts (d);
+CREATE TABLE lo AS SELECT * FROM src WHERE id <= 4000;
+CREATE TABLE hi AS SELECT * FROM src WHERE id > 4000;
+CREATE INDEX ON lo USING fts (d);
+CREATE INDEX ON hi USING fts (d);
+-- the document has another column number in one of the children
+CREATE TABLE kin (id int, tenant int, d ftsdoc);
+CREATE TABLE kin1 () INHERITS (kin);
+CREATE TABLE kin2 (extra int, d ftsdoc, tenant int, id int);
+ALTER TABLE kin2 INHERIT kin;
+INSERT INTO kin1 SELECT id, tenant, d FROM lo;
+INSERT INTO kin2 (id, tenant, d) SELECT id, tenant, d FROM hi;
+CREATE INDEX ON kin1 USING fts (d);
+CREATE INDEX ON kin2 USING fts (d);
+CREATE TABLE halves AS SELECT id, tenant, d FROM src;
+CREATE INDEX ON halves USING fts (d) WHERE tenant < 25;
+CREATE INDEX ON halves USING fts (d) WHERE tenant >= 25;
+CREATE TABLE txt AS SELECT id, tenant, body FROM src;
+CREATE INDEX ON txt USING fts (to_ftsdoc('simple', body));
+CREATE VIEW txt_docs AS SELECT id, tenant, to_ftsdoc('simple', body) AS d FROM txt;
+VACUUM ANALYZE src, lo, hi, kin1, kin2, halves, txt;
+CREATE TABLE ref AS SELECT id, tenant, d <=> 'alpha | beta'::ftsquery AS x FROM src;
+SELECT count(DISTINCT x) > 20 AS many_values FROM ref;
+ many_values 
+-------------
+ t
+(1 row)
+
+CREATE FUNCTION same(what text, q text) RETURNS text LANGUAGE plpgsql AS $$
+DECLARE n bigint; bad bigint; BEGIN
+  EXECUTE format('SELECT count(*), count(*) FILTER (WHERE abs(s.x - ref.x) > 1e-12 OR s.x IS NULL) FROM (%s) s(id, x) JOIN ref USING (id)', q) INTO n, bad;
+  RETURN format('%s: %s rows, %s differ', what, n, bad);
+END $$;
+-- several tables or indexes
+SELECT same('union all', 'SELECT id, d <=> ''alpha | beta''::ftsquery FROM (SELECT id, d FROM lo UNION ALL SELECT id, d FROM hi) u');
+              same              
+--------------------------------
+ union all: 8000 rows, 0 differ
+(1 row)
+
+SELECT same('union all in a CTE', 'WITH u AS MATERIALIZED (SELECT id, d FROM lo UNION ALL SELECT id, d FROM hi) SELECT id, d <=> ''alpha | beta''::ftsquery FROM u');
+                  same                   
+-----------------------------------------
+ union all in a CTE: 8000 rows, 0 differ
+(1 row)
+
+SELECT same('inheritance', 'SELECT id, d <=> ''alpha | beta''::ftsquery FROM kin');
+               same               
+----------------------------------
+ inheritance: 8000 rows, 0 differ
+(1 row)
+
+SELECT same('two partial indexes', 'SELECT id, d <=> ''alpha | beta''::ftsquery FROM halves');
+                   same                   
+------------------------------------------
+ two partial indexes: 8000 rows, 0 differ
+(1 row)
+
+SELECT same('recursive', 'WITH RECURSIVE r(id, d, n) AS (SELECT id, d, 0 FROM src WHERE id < 200 UNION ALL SELECT id, d, n + 1 FROM r WHERE n < 1) SELECT id, d <=> ''alpha | beta''::ftsquery FROM r');
+             same              
+-------------------------------
+ recursive: 398 rows, 0 differ
+(1 row)
+
+-- the document is computed, or part of a row or a subquery
+SELECT same('view that computes it', 'SELECT id, d <=> ''alpha | beta''::ftsquery FROM txt_docs');
+                    same                    
+--------------------------------------------
+ view that computes it: 8000 rows, 0 differ
+(1 row)
+
+SELECT same('whole row', 'SELECT (r).id, (r).d <=> ''alpha | beta''::ftsquery FROM (SELECT src AS r FROM src OFFSET 0) s');
+              same              
+--------------------------------
+ whole row: 8000 rows, 0 differ
+(1 row)
+
+SELECT same('scalar subquery', 'SELECT id, (SELECT o.d FROM src o WHERE o.id = src.id) <=> ''alpha | beta''::ftsquery FROM src WHERE id < 200');
+                same                 
+-------------------------------------
+ scalar subquery: 199 rows, 0 differ
+(1 row)
+
+CREATE TYPE pair AS (n int, d ftsdoc);
+CREATE TABLE comp AS SELECT id, ROW(id, d)::pair AS r FROM src;
+CREATE INDEX ON comp USING fts (((r).d));
+SELECT same('field of a composite column', 'SELECT id, (r).d <=> ''alpha | beta''::ftsquery FROM comp');
+                       same                       
+--------------------------------------------------
+ field of a composite column: 8000 rows, 0 differ
+(1 row)
+
+CREATE TABLE vc AS SELECT id, body::varchar AS v FROM src;
+CREATE INDEX ON vc USING fts (to_ftsdoc('simple', v));
+CREATE VIEW vct AS SELECT id, v::text AS t FROM vc;
+SELECT same('varchar through a view', 'SELECT id, to_ftsdoc(''simple'', t) <=> ''alpha | beta''::ftsquery FROM vct');
+                    same                     
+---------------------------------------------
+ varchar through a view: 8000 rows, 0 differ
+(1 row)
+
+-- lengths are rounded if any index that a scan can use rounds them, in either order
+CREATE TABLE lens AS SELECT id, d FROM src;
+CREATE INDEX lens_off ON lens USING fts (d) WITH (doclen_sidecar = off);
+CREATE INDEX lens_on ON lens USING fts (d);
+SELECT same('exact and rounded lengths', 'SELECT id, d <=> ''alpha | beta''::ftsquery FROM lens');
+                      same                      
+------------------------------------------------
+ exact and rounded lengths: 8000 rows, 0 differ
+(1 row)
+
+SELECT same('function call syntax', 'SELECT id, fts_distance(d, ''alpha | beta''::ftsquery) FROM src');
+                   same                    
+-------------------------------------------
+ function call syntax: 8000 rows, 0 differ
+(1 row)
+
+-- SQL functions: around a distance, over the rows of one, and one in another
+CREATE FUNCTION dist(ftsdoc) RETURNS float8 LANGUAGE sql IMMUTABLE AS $$ SELECT $1 <=> 'alpha | beta'::ftsquery $$;
+CREATE FUNCTION dist2(ftsdoc) RETURNS float8 LANGUAGE sql IMMUTABLE AS $$ SELECT dist($1) $$;
+CREATE FUNCTION rows_of() RETURNS SETOF src LANGUAGE sql STABLE AS $$ SELECT * FROM src $$;
+CREATE FUNCTION ranked(q ftsquery) RETURNS TABLE (id int, x float8) LANGUAGE sql STABLE AS $$ SELECT s.id, s.d <=> q FROM rows_of() s $$;
+SELECT same('scalar function', 'SELECT id, dist(d) FROM src');
+                 same                 
+--------------------------------------
+ scalar function: 8000 rows, 0 differ
+(1 row)
+
+SELECT same('nested function', 'SELECT id, dist2(d) FROM src');
+                 same                 
+--------------------------------------
+ nested function: 8000 rows, 0 differ
+(1 row)
+
+SELECT same('over a function', 'SELECT id, d <=> ''alpha | beta''::ftsquery FROM rows_of()');
+                 same                 
+--------------------------------------
+ over a function: 8000 rows, 0 differ
+(1 row)
+
+SELECT same('inside a function', 'SELECT * FROM ranked(''alpha | beta'')');
+                  same                  
+----------------------------------------
+ inside a function: 8000 rows, 0 differ
+(1 row)
+
+SELECT same('in a lateral subquery', 'SELECT lo.id, l.x FROM lo, LATERAL (SELECT x FROM ranked(''alpha | beta'') r WHERE r.id = lo.id) l WHERE lo.id < 100');
+                   same                   
+------------------------------------------
+ in a lateral subquery: 99 rows, 0 differ
+(1 row)
+
+-- a function that calls itself, in an expression and in FROM
+CREATE FUNCTION again(ftsdoc, int) RETURNS float8 LANGUAGE sql IMMUTABLE AS $$ SELECT 1::float8 $$;
+CREATE OR REPLACE FUNCTION again(ftsdoc, int) RETURNS float8 LANGUAGE sql IMMUTABLE AS
+  $$ SELECT CASE WHEN $2 <= 0 THEN $1 <=> 'alpha | beta'::ftsquery ELSE again($1, $2 - 1) + again($1, $2 - 1) - again($1, 0) END $$;
+SELECT same('recursive function', 'SELECT id, again(d, 0) FROM src WHERE id < 100');
+                 same                  
+---------------------------------------
+ recursive function: 99 rows, 0 differ
+(1 row)
+
+SELECT count(again(d, 2)) FROM src WHERE id < 20;
+ count 
+-------
+    19
+(1 row)
+
+CREATE FUNCTION rows_again(int) RETURNS TABLE (id int, d ftsdoc) LANGUAGE sql STABLE AS $$ SELECT id, d FROM src $$;
+CREATE OR REPLACE FUNCTION rows_again(int) RETURNS TABLE (id int, d ftsdoc) LANGUAGE sql STABLE AS
+  $$ SELECT id, d FROM src WHERE id = 1 UNION ALL SELECT id, d FROM rows_again($1 - 1) WHERE $1 > 0 $$;
+SELECT count(d <=> 'alpha'::ftsquery) AS recursive_rows FROM rows_again(3);
+ recursive_rows 
+----------------
+              4
+(1 row)
+
+-- partitions with indexes of their own, and a cached plan for one of them
+CREATE TABLE prt (id int, tenant int, d ftsdoc) PARTITION BY RANGE (id);
+CREATE TABLE prt1 PARTITION OF prt FOR VALUES FROM (0) TO (4001);
+CREATE TABLE prt2 PARTITION OF prt FOR VALUES FROM (4001) TO (9000);
+CREATE TABLE prt3 PARTITION OF prt FOR VALUES FROM (9000) TO (9999);
+INSERT INTO prt SELECT id, tenant, d FROM src;
+CREATE INDEX ON prt1 USING fts (d);
+CREATE INDEX prt2_i ON prt2 USING fts (d);
+CREATE INDEX ON prt3 USING fts (d);
+SELECT same('indexes on the partitions', 'SELECT id, d <=> ''alpha | beta''::ftsquery FROM prt');
+                      same                      
+------------------------------------------------
+ indexes on the partitions: 8000 rows, 0 differ
+(1 row)
+
+PREPARE pp AS SELECT round((d <=> 'alpha | beta'::ftsquery)::numeric, 9) AS x FROM prt WHERE id = 17;
+EXECUTE pp \gset all_
+DROP INDEX prt2_i;
+EXECUTE pp \gset without_
+CREATE INDEX prt2_i ON prt2 USING fts (d);
+EXECUTE pp \gset again_
+SELECT :all_x = round(x::numeric, 9) AS all_partitions, :without_x <> :all_x AS without_one, :again_x = :all_x AS again FROM ref WHERE id = 17;
+ all_partitions | without_one | again 
+----------------+-------------+-------
+ t              | t           | t
+(1 row)
+
+DEALLOCATE pp;
+-- only the tables that the planner reads stay locked
+BEGIN;
+SELECT count(d <=> 'alpha'::ftsquery) FROM prt WHERE id = 17;
+ count 
+-------
+     1
+(1 row)
+
+SELECT relation::regclass FROM pg_locks WHERE locktype = 'relation' AND pid = pg_backend_pid() AND relation::regclass::text LIKE 'prt%' ORDER BY relation::regclass::text COLLATE "C";
+  relation  
+------------
+ prt
+ prt1
+ prt1_d_idx
+(3 rows)
+
+COMMIT;
+-- replacing functions evaluates nothing that the planner would not: calls that CASE
+-- guards, an unused CTE, and functions that have nothing to do with a distance
+CREATE FUNCTION fails(int) RETURNS float8 LANGUAGE sql IMMUTABLE AS $$ SELECT ('x' <=> 'x'::ftsquery) + $1 $$;
+CREATE FUNCTION plus1(int) RETURNS int LANGUAGE sql IMMUTABLE AS $$ SELECT $1 + 1 $$;
+SELECT count(CASE WHEN true THEN 1 ELSE fails(1 / 0) END) FROM src WHERE id < 20;
+ count 
+-------
+    19
+(1 row)
+
+SELECT CASE WHEN false THEN (SELECT fails(1 / 0)) ELSE 7 END AS dead_subquery, CASE WHEN false THEN (SELECT plus1(1 / 0)) ELSE 7 END AS unrelated;
+ dead_subquery | unrelated 
+---------------+-----------
+             7 |         7
+(1 row)
+
+WITH unused AS (SELECT fails(1 / 0), plus1(1 / 0)) SELECT 'ok' AS unused_cte;
+ unused_cte 
+------------
+ ok
+(1 row)
+
+-- a guard in the body of a function, whose argument decides
+CREATE FUNCTION guarded(ftsdoc, int) RETURNS float8 LANGUAGE sql IMMUTABLE AS $$ SELECT CASE $2 WHEN 1 THEN $1 <=> 'alpha | beta'::ftsquery WHEN 2 THEN 1 / 0 END $$;
+SELECT same('guarded function', 'SELECT id, guarded(d, 1) FROM src');
+                 same                  
+---------------------------------------
+ guarded function: 8000 rows, 0 differ
+(1 row)
+
+SELECT same('function in a simple CASE', 'SELECT id, CASE id % 2 WHEN 0 THEN dist(d) ELSE dist(d) + CASE id WHEN 0 THEN 1 ELSE 0 END END FROM src');
+                      same                      
+------------------------------------------------
+ function in a simple CASE: 8000 rows, 0 differ
+(1 row)
+
+-- the same guard, but around the document
+CREATE FUNCTION score(txt text, words text DEFAULT '') RETURNS float8 LANGUAGE sql IMMUTABLE AS $$ SELECT CASE WHEN words = '' THEN to_ftsdoc('simple', txt) <=> 'alpha | beta'::ftsquery
+  ELSE to_ftsdoc('simple', left(txt, words::int)) <=> 'alpha | beta'::ftsquery END $$;
+SELECT same('guarded document', 'SELECT id, score(body) FROM txt');
+                 same                  
+---------------------------------------
+ guarded document: 8000 rows, 0 differ
+(1 row)
+
+PREPARE sc(text) AS SELECT count(score(body, $1)) AS guarded_by_parameter FROM txt;
+EXECUTE sc('');
+ guarded_by_parameter 
+----------------------
+                 8000
+(1 row)
+
+DEALLOCATE sc;
+-- guards around parts of a document that come from elsewhere: a CTE, an argument, a
+-- parameter, a column of a view that nobody reads
+WITH p AS (SELECT 0 AS n) SELECT count(CASE WHEN p.n > 0 THEN to_ftsdoc('simple', left(body, 1000 / p.n)) <=> 'alpha'::ftsquery END) AS guarded_cte FROM txt, p;
+ guarded_cte 
+-------------
+           0
+(1 row)
+
+CREATE FUNCTION hit(txt text, words text) RETURNS boolean LANGUAGE sql IMMUTABLE AS $$ SELECT words = '' OR (to_ftsdoc('simple', left(txt, words::int)) <=> 'alpha'::ftsquery) < 1 $$;
+SELECT count(*) AS guarded_or FROM txt WHERE hit(body, '');
+ guarded_or 
+------------
+       8000
+(1 row)
+
+PREPARE gp(int) AS SELECT count(CASE WHEN $1 = 0 THEN d <=> 'alpha'::ftsquery WHEN 1 / 0 > 0 THEN 1 END) AS guarded_arm FROM src;
+EXECUTE gp(0);
+ guarded_arm 
+-------------
+        8000
+(1 row)
+
+DEALLOCATE gp;
+CREATE VIEW guarded_column AS SELECT id, CASE WHEN 1 / 0 > 0 THEN d <=> 'alpha'::ftsquery END AS r FROM src;
+SELECT count(id) AS guarded_column FROM guarded_column;
+ guarded_column 
+----------------
+           8000
+(1 row)
+
+-- a query that costs a lot to compute, but is a constant
+CREATE FUNCTION mq(text) RETURNS ftsquery LANGUAGE plpgsql IMMUTABLE AS $$ BEGIN RETURN to_ftsquery('simple', $1); END $$;
+CREATE FUNCTION safe(ftsdoc, ftsquery) RETURNS float8 LANGUAGE sql IMMUTABLE AS $$ SELECT CASE WHEN $2 IS NULL THEN 0 ELSE $1 <=> $2 END $$;
+SELECT same('constant argument', 'SELECT id, safe(d, mq(''alpha | beta'')) FROM src');
+                  same                  
+----------------------------------------
+ constant argument: 8000 rows, 0 differ
+(1 row)
+
+CREATE DOMAIN dd AS ftsdoc;
+SELECT same('domain', 'SELECT id, d::dd <=> ''alpha | beta''::ftsquery FROM src');
+            same             
+-----------------------------
+ domain: 8000 rows, 0 differ
+(1 row)
+
+-- a function that is not valid any more, where the planner does not look
+CREATE TABLE gone (d ftsdoc);
+CREATE FUNCTION broken() RETURNS SETOF gone LANGUAGE sql STABLE AS $$ SELECT * FROM gone $$;
+DROP TABLE gone CASCADE;
+CREATE TABLE gone (d ftsdoc);
+CREATE FUNCTION broken() RETURNS TABLE (d ftsdoc) LANGUAGE sql STABLE AS $$ SELECT d FROM gone $$;
+DROP TABLE gone;
+WITH unused AS (SELECT * FROM broken()) SELECT count(d <=> 'alpha'::ftsquery) AS broken_but_unused FROM src;
+ broken_but_unused 
+-------------------
+              8000
+(1 row)
+
+-- nor does it look at a column of a view that is not used
+CREATE VIEW unused_column AS SELECT id, d, (SELECT count(*) FROM broken()) AS n FROM src;
+SELECT count(d <=> 'alpha'::ftsquery) AS broken_but_unused FROM unused_column;
+ broken_but_unused 
+-------------------
+              8000
+(1 row)
+
+CREATE VIEW unused_distance AS SELECT id, (SELECT min(b.d <=> 'alpha'::ftsquery) FROM broken() b) AS r FROM src;
+SELECT count(id) AS broken_but_unused FROM unused_distance;
+ broken_but_unused 
+-------------------
+              8000
+(1 row)
+
+DROP VIEW unused_distance;
+\c -
+WITH unused AS (SELECT * FROM broken()) SELECT count(d <=> to_ftsquery('simple', 'alpha')) AS broken_but_unused FROM src;
+ broken_but_unused 
+-------------------
+              8000
+(1 row)
+
+DROP VIEW unused_column;
+DROP FUNCTION broken();
+-- an argument that the body uses twice is not evaluated twice
+CREATE SEQUENCE calls;
+CREATE FUNCTION doc_twice(ftsdoc, int) RETURNS float8 LANGUAGE sql VOLATILE AS $$ SELECT ($1 <=> 'alpha'::ftsquery) + $2 - $2 $$;
+SELECT count(doc_twice(d, nextval('calls')::int)) FROM src WHERE id <= 10;
+ count 
+-------
+    10
+(1 row)
+
+SELECT last_value AS evaluated_once FROM calls;
+ evaluated_once 
+----------------
+             10
+(1 row)
+
+DROP SEQUENCE calls;
+-- the order that a plan with a sort gives, for one tenant
+CREATE FUNCTION top(tab text) RETURNS boolean LANGUAGE plpgsql AS $$
+DECLARE got int[]; want int[]; BEGIN
+  EXECUTE format('SELECT array_agg(id) FROM (SELECT id FROM %s t WHERE tenant = 33 AND d @@@ ''alpha | beta''::ftsquery ORDER BY d <=> ''alpha | beta''::ftsquery, id LIMIT 6) s', tab) INTO got;
+  SELECT array_agg(id) INTO want FROM (SELECT src.id FROM src JOIN ref USING (id) WHERE src.tenant = 33 AND d @@@ 'alpha | beta'::ftsquery ORDER BY x, src.id LIMIT 6) s;
+  RETURN got = want;
+END $$;
+SELECT top('src') AS one, top('(SELECT * FROM lo UNION ALL SELECT * FROM hi)') AS union_all, top('kin') AS inheritance,
+       top('halves') AS partial, top('txt_docs') AS computed, top('rows_of()') AS function;
+ one | union_all | inheritance | partial | computed | function 
+-----+-----------+-------------+---------+----------+----------
+ t   | t         | t           | t       | t        | t
+(1 row)
+
+-- a cached plan follows a function that is replaced, and an index that comes or goes
+PREPARE pf AS SELECT count(*) FROM src WHERE dist(d) < 0.3;
+CREATE TEMP TABLE counts (n int, c bigint);
+INSERT INTO counts SELECT 1, count(*) FROM ref WHERE x < 0.3;
+EXECUTE pf \gset one_
+CREATE OR REPLACE FUNCTION dist(ftsdoc) RETURNS float8 LANGUAGE sql IMMUTABLE AS $$ SELECT 1::float8 $$;
+EXECUTE pf \gset two_
+CREATE OR REPLACE FUNCTION dist(ftsdoc) RETURNS float8 LANGUAGE sql IMMUTABLE AS $$ SELECT $1 <=> 'alpha | beta'::ftsquery $$;
+DROP INDEX src_d;
+EXECUTE pf \gset three_
+CREATE INDEX src_d ON src USING fts (d);
+EXECUTE pf \gset four_
+SELECT :one_count = c AS bound, :two_count = 0 AS replaced, :three_count = 0 AS without_index, :four_count = c AS bound_again FROM counts;
+ bound | replaced | without_index | bound_again 
+-------+----------+---------------+-------------
+ t     | t        | t             | t
+(1 row)
+
+-- a function is replaced by its body only for a role that may call it, and the
+-- body reads tables with the rights of that role
+CREATE ROLE regress_fts_caller;
+REVOKE EXECUTE ON FUNCTION dist(ftsdoc) FROM PUBLIC;
+GRANT SELECT ON hi TO regress_fts_caller;
+SET ROLE regress_fts_caller;
+SELECT count(dist(d)) FROM hi;
+ERROR:  permission denied for function dist
+SELECT count(*) FROM rows_of() WHERE (d <=> 'alpha'::ftsquery) < 0.5;
+ERROR:  permission denied for table src
+RESET ROLE;
+REVOKE ALL ON hi FROM regress_fts_caller;
+DROP ROLE regress_fts_caller;
+-- the same values in a session's first query, whose planning loads the library
+CREATE TABLE firsts (what text, n int, v text);
+\c -
+INSERT INTO firsts SELECT 'join', 1, (SELECT string_agg(round((a.d <=> to_ftsquery('simple', 'alpha | beta'))::numeric, 9) || ' ' || round((b.d <=> to_ftsquery('simple', 'alpha | beta'))::numeric, 9), ',' ORDER BY a.id)
+  FROM src a JOIN lo b USING (id) WHERE a.id < 100 AND (a.d <=> to_ftsquery('simple', 'alpha | beta')) < 0.5);
+INSERT INTO firsts SELECT 'join', 2, (SELECT string_agg(round((a.d <=> to_ftsquery('simple', 'alpha | beta'))::numeric, 9) || ' ' || round((b.d <=> to_ftsquery('simple', 'alpha | beta'))::numeric, 9), ',' ORDER BY a.id)
+  FROM src a JOIN lo b USING (id) WHERE a.id < 100 AND (a.d <=> to_ftsquery('simple', 'alpha | beta')) < 0.5);
+\c -
+INSERT INTO firsts SELECT 'concatenation', 1, (SELECT count(*) FROM src WHERE (d <=> to_ftsquery('simple', 'alpha | beta')) < 0.3) || ':' || (SELECT count(*) FROM lo WHERE (d <=> to_ftsquery('simple', 'alpha | beta')) < 0.3);
+INSERT INTO firsts SELECT 'concatenation', 2, (SELECT count(*) FROM src WHERE (d <=> to_ftsquery('simple', 'alpha | beta')) < 0.3) || ':' || (SELECT count(*) FROM lo WHERE (d <=> to_ftsquery('simple', 'alpha | beta')) < 0.3);
+-- a parameter of the statement is not one of a function in it
+CREATE FUNCTION lend(ftsdoc, float8) RETURNS float8 LANGUAGE sql IMMUTABLE AS $$ SELECT ($1 <=> to_ftsquery('simple', 'alpha | beta')) + $2 $$;
+\c -
+PREPARE pl(float8, float8) AS SELECT count(*) AS n, count(*) FILTER (WHERE s.x > 999) AS right_argument FROM lo o JOIN (SELECT id, lend(d, 1000) AS x FROM lo OFFSET 0) s USING (id)
+  WHERE (o.d <=> to_ftsquery('simple', 'alpha | beta')) < 2 AND $1 < $2;
+EXECUTE pl(1, 5);
+  n   | right_argument 
+------+----------------
+ 4000 |           4000
+(1 row)
+
+DEALLOCATE pl;
+-- a conflict target that is a function around the distance
+CREATE TABLE target (id int, d ftsdoc);
+CREATE FUNCTION dist3(ftsdoc) RETURNS float8 LANGUAGE sql IMMUTABLE RETURN $1 <=> 'alpha | beta'::ftsquery;
+CREATE UNIQUE INDEX ON target (dist3(d));
+CREATE INDEX ON target USING fts (d);
+\c -
+INSERT INTO target SELECT 1, d FROM src WHERE id = 17 ON CONFLICT (dist3(d)) DO NOTHING;
+SELECT count(*) AS conflict_target FROM target;
+ conflict_target 
+-----------------
+               1
+(1 row)
+
+DROP TABLE target;
+\c -
+BEGIN;
+MERGE INTO lo USING ref ON lo.id = ref.id AND (lo.d <=> to_ftsquery('simple', 'alpha | beta')) < 0.3 WHEN MATCHED THEN DELETE;
+CREATE TEMP TABLE left_over ON COMMIT DROP AS SELECT count(*) AS n FROM lo;
+ROLLBACK;
+SELECT a.what, a.v = b.v AS first_is_like_second, a.v ~ '[1-9]' AS not_empty FROM firsts a JOIN firsts b USING (what) WHERE a.n = 1 AND b.n = 2 ORDER BY what;
+     what      | first_is_like_second | not_empty 
+---------------+----------------------+-----------
+ concatenation | t                    | t
+ join          | t                    | t
+(2 rows)
+
+DROP TABLE firsts, src, lo, hi, kin, halves, txt, ref, comp, vc, lens, prt CASCADE;
+NOTICE:  drop cascades to 6 other objects
+DETAIL:  drop cascades to view vct
+drop cascades to view txt_docs
+drop cascades to table kin1
+drop cascades to table kin2
+drop cascades to function rows_of()
+drop cascades to view guarded_column
+DROP TYPE pair;
+DROP FUNCTION same(text, text), top(text), dist(ftsdoc), dist2(ftsdoc), again(ftsdoc, int), fails(int), plus1(int), doc_twice(ftsdoc, int), guarded(ftsdoc, int), lend(ftsdoc, float8), dist3(ftsdoc), score(text, text), mq(text), safe(ftsdoc, ftsquery), hit(text, text), rows_again(int);
+DROP DOMAIN dd;

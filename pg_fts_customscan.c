@@ -19,11 +19,17 @@
  */
 #include "postgres.h"
 
+#include <ctype.h>
+
 #include "access/amapi.h"
 #include "access/genam.h"
 #include "access/relscan.h"
+#include "access/attmap.h"
 #include "access/table.h"
+#include "access/xact.h"
 #include "catalog/index.h"
+#include "catalog/namespace.h"
+#include "catalog/pg_index.h"
 #include "catalog/pg_inherits.h"
 #include "commands/defrem.h"
 #include "catalog/pg_operator.h"
@@ -38,6 +44,16 @@
 #include "nodes/plannodes.h"
 #include "nodes/supportnodes.h"
 #include "optimizer/clauses.h"
+#include "optimizer/cost.h"
+#include "parser/scansup.h"
+#include "utils/catcache.h"
+#include "utils/acl.h"
+#include "executor/functions.h"
+#include "funcapi.h"
+#include "parser/analyze.h"
+#include "parser/parse_node.h"
+#include "tcop/tcopprot.h"
+#include "utils/array.h"
 #include "optimizer/optimizer.h"
 #include "optimizer/pathnode.h"
 #include "optimizer/paths.h"
@@ -231,31 +247,123 @@ fts_hint_indexscan(IndexScan *scan, Limit *limit)
  * therefore return a different order, and no cost estimate can rule those plans
  * out.
  *
- * So before a statement is planned, every `<=>` in it whose document side an fts
- * index covers gets that index attached to its query (fts_query_bind).
- * fts_distance() and the ordering scan both take their statistics from there.
- * The choice is made once, on the statement as written: the planner copies,
- * moves and simplifies expressions afterwards, and all copies keep one value.
+ * So before a statement is planned, every `<=>` in it whose document side is
+ * covered by fts indexes gets those indexes attached to its query
+ * (fts_query_bind).  fts_distance() and the ordering scan both take their
+ * statistics from there.  The choice is made once, on the statement as written:
+ * the planner copies, moves and simplifies expressions afterwards, and all
+ * copies keep one value.
  *
- * A partitioned table is bound to its partitioned index, whose statistics are
- * those of all partitions together (bm25_rank_stats).  Not bound, and so neutral
- * except in an ordering scan, is a distance over an inheritance parent or a
- * UNION ALL, where each child has its own index, and over a table with several
- * partial indexes, where none stands for the others.
+ * It is usually one index.  A document that can come from several tables (an
+ * inheritance parent, a UNION ALL) or that only partial indexes cover has
+ * several, and their statistics are added up, as those of partitions are.
  */
 
 /* fts_planner() calls in progress; 0 while the library loads during planning */
 static int	fts_planning = 0;
 
 /*
+ * Call fn(arg); false if it failed, and then that has no effect.
+ *
+ * Before planning we parse functions and evaluate constants that the planner may
+ * never reach: an arm of a CASE, a column that nobody reads.  What fails there
+ * must not fail the statement, and if the planner does get there it reports the
+ * error itself.  Only the abort of a subtransaction cleans up after any error.
+ */
+static bool
+fts_try(void (*fn) (void *), void *arg)
+{
+	MemoryContext mcx = CurrentMemoryContext;
+	ResourceOwner owner = CurrentResourceOwner;
+	volatile bool ok = false;
+
+	BeginInternalSubTransaction(NULL);
+	MemoryContextSwitchTo(mcx);
+	PG_TRY();
+	{
+		fn(arg);
+		ReleaseCurrentSubTransaction();
+		ok = true;
+	}
+	PG_CATCH();
+	{
+		ErrorData  *edata;
+
+		MemoryContextSwitchTo(mcx);
+		edata = CopyErrorData();
+		FlushErrorState();
+		RollbackAndReleaseCurrentSubTransaction();
+		MemoryContextSwitchTo(mcx);
+		CurrentResourceOwner = owner;
+		if (edata->sqlerrcode == ERRCODE_QUERY_CANCELED)
+			ReThrowError(edata);
+		FreeErrorData(edata);
+	}
+	PG_END_TRY();
+	MemoryContextSwitchTo(mcx);
+	CurrentResourceOwner = owner;
+	return ok;
+}
+
+/* What replacing calls of SQL functions needs; see "SQL functions" below. */
+typedef struct FtsExpandContext
+{
+	PlannerGlobal *glob;		/* collects what the plan depends on */
+	bool		serial;			/* a function not marked parallel safe is gone */
+	bool		fixed;			/* too late to replace any */
+	List	   *active;			/* functions whose body is being looked at */
+	List	   *done;			/* queries and functions in FROM already looked at */
+	List	   *bodies;			/* queries that replaced a function in FROM ... */
+	List	   *bodyfuncs;		/* ... and the OIDs of those functions */
+} FtsExpandContext;
+
+static void fts_expand_from_function(RangeTblEntry *rte, FtsExpandContext *ctx,
+									 List *around);
+
+/* One arm of a set operation, chosen while a document is followed to its table. */
+typedef struct FtsArm
+{
+	Query	   *query;			/* the query that has the set operation */
+	int			rtindex;		/* the arm's subquery in it */
+} FtsArm;
+
+typedef struct FtsDocContext
+{
+	FtsExpandContext *expand;
+	List	   *arms;			/* FtsArm: choices made */
+	Query	   *undecided;		/* out: a set operation with no choice made */
+	int			budget;			/* nodes that may still be looked at: nested
+								 * subqueries can double an expression at each
+								 * level */
+	/* the table that the document comes from */
+	Query	   *query;
+	Index		rti;
+	bool		failed;
+} FtsDocContext;
+
+#define FTS_DOC_MAX_NODES	2000
+
+/* A cast to or from a domain, or one that only renames the type, makes no other
+ * document. */
+static Node *
+fts_strip_relabel(Node *node)
+{
+	while (node != NULL && (IsA(node, RelabelType) || IsA(node, CoerceToDomain)))
+		node = IsA(node, RelabelType) ? (Node *) ((RelabelType *) node)->arg :
+			(Node *) ((CoerceToDomain *) node)->arg;
+	return node;
+}
+
+/*
  * Follow a column to where it comes from, through joins, subqueries and CTEs.
- * Returns a Var of a table, or the expression that computes the column, or NULL
- * if it has no single source.  *levels lists the query that the expression
- * stands in and the queries around it, innermost first, and is updated to match
- * the result.
+ * Returns a Var of a table, a whole-row Var, or the expression that computes the
+ * column, or NULL if it has no single source.  *levels lists the query that the
+ * expression stands in and the queries around it, innermost first, and is
+ * updated to match the result.  A cast that only renames the type is dropped,
+ * unless the column is `inside` an expression: an index expression has it there.
  */
 static Node *
-fts_follow_var(List **levels, Node *node)
+fts_follow_var(List **levels, Node *node, FtsDocContext *ctx, bool inside)
 {
 	for (;;)
 	{
@@ -267,9 +375,40 @@ fts_follow_var(List **levels, Node *node)
 		ListCell   *lc;
 
 		CHECK_FOR_INTERRUPTS();
-		while (node != NULL && (IsA(node, RelabelType) || IsA(node, PlaceHolderVar)))
-			node = IsA(node, RelabelType) ? (Node *) ((RelabelType *) node)->arg :
-				(Node *) ((PlaceHolderVar *) node)->phexpr;
+		if (--ctx->budget < 0)
+			return NULL;
+		if (!inside)
+			node = fts_strip_relabel(node);
+		if (node != NULL && IsA(node, PlaceHolderVar))
+		{
+			node = (Node *) ((PlaceHolderVar *) node)->phexpr;
+			continue;
+		}
+		if (node != NULL && IsA(node, SubLink) &&
+			((SubLink *) node)->subLinkType == EXPR_SUBLINK)
+		{
+			sub = (Query *) ((SubLink *) node)->subselect;
+			if (sub->setOperations != NULL || sub->commandType != CMD_SELECT)
+				return NULL;
+			*levels = lcons(sub, list_copy(*levels));
+			node = (Node *) ((TargetEntry *) linitial(sub->targetList))->expr;
+			continue;
+		}
+		if (node != NULL && IsA(node, FieldSelect))
+		{
+			FieldSelect *fs = (FieldSelect *) node;
+			List	   *rowlevels = *levels;
+
+			check_stack_depth();
+			var = (Var *) fts_follow_var(&rowlevels, (Node *) fs->arg, ctx, inside);
+			if (var == NULL)
+				return NULL;
+			if (!IsA(var, Var) || var->varattno != 0)
+				return node;	/* a field of a column with a composite type */
+			*levels = rowlevels;
+			node = (Node *) makeVar(var->varno, fs->fieldnum, fs->resulttype,
+									fs->resulttypmod, fs->resultcollid, 0);
+		}
 		if (node == NULL || !IsA(node, Var))
 			return node;
 		var = (Var *) node;
@@ -277,15 +416,15 @@ fts_follow_var(List **levels, Node *node)
 			return NULL;
 		*levels = list_copy_tail(*levels, var->varlevelsup);
 		query = (Query *) linitial(*levels);
-		if (var->varattno <= 0 || IS_SPECIAL_VARNO(var->varno) ||
+		if (var->varattno < 0 || IS_SPECIAL_VARNO(var->varno) ||
 			var->varno > list_length(query->rtable))
 			return NULL;
 		rte = rt_fetch(var->varno, query->rtable);
+		if (var->varattno == 0 || rte->rtekind == RTE_RELATION)
+			return (Node *) makeVar(var->varno, var->varattno, var->vartype,
+									var->vartypmod, var->varcollid, 0);
 		switch (rte->rtekind)
 		{
-			case RTE_RELATION:
-				return (Node *) makeVar(var->varno, var->varattno, var->vartype,
-										var->vartypmod, var->varcollid, 0);
 			case RTE_JOIN:
 				if (var->varattno > list_length(rte->joinaliasvars))
 					return NULL;
@@ -302,234 +441,499 @@ fts_follow_var(List **levels, Node *node)
 				sub = rte->subquery;
 				break;
 			case RTE_CTE:
-				if (rte->ctelevelsup >= (Index) list_length(*levels))
+				/* a recursive reference adds no table to those of the other arm */
+				if (rte->self_reference ||
+					rte->ctelevelsup >= (Index) list_length(*levels))
 					return NULL;
 				*levels = list_copy_tail(*levels, rte->ctelevelsup);
 				foreach(lc, ((Query *) linitial(*levels))->cteList)
 				{
 					CommonTableExpr *cte = (CommonTableExpr *) lfirst(lc);
 
-					/* the arms of a recursive query can read different tables */
-					if (strcmp(cte->ctename, rte->ctename) == 0 && !cte->cterecursive)
+					if (strcmp(cte->ctename, rte->ctename) == 0)
 						sub = (Query *) cte->ctequery;
 				}
+				break;
+			case RTE_FUNCTION:
+				fts_expand_from_function(rte, ctx->expand, *levels);
+				if (rte->rtekind == RTE_SUBQUERY)
+					sub = rte->subquery;
 				break;
 			default:
 				break;
 		}
-		if (sub == NULL || !IsA(sub, Query) || sub->setOperations != NULL)
+		if (sub == NULL || !IsA(sub, Query))
 			return NULL;
+		*levels = lcons(sub, *levels);
+		if (sub->setOperations != NULL)
+		{
+			int			rtindex = 0;
+
+			foreach(lc, ctx->arms)
+				if (((FtsArm *) lfirst(lc))->query == sub)
+					rtindex = ((FtsArm *) lfirst(lc))->rtindex;
+			if (rtindex == 0)
+			{
+				ctx->undecided = sub;
+				return NULL;
+			}
+			node = (Node *) makeVar(rtindex, var->varattno, var->vartype,
+									var->vartypmod, var->varcollid, 0);
+			continue;
+		}
 		tle = get_tle_by_resno(sub->commandType == CMD_SELECT ?
 							   sub->targetList : sub->returningList, var->varattno);
 		if (tle == NULL)
 			return NULL;
 		node = (Node *) tle->expr;
-		*levels = lcons(sub, *levels);
 	}
 }
 
-typedef struct FtsBaseContext
+typedef struct FtsBaseExprContext
 {
+	FtsDocContext *doc;
 	List	   *levels;			/* where the expression stands */
-	Query	   *query;			/* out: where its one table stands */
-	Index		rti;
-	bool		failed;
-} FtsBaseContext;
+} FtsBaseExprContext;
 
 /*
- * Rewrite a document expression in terms of the table it reads, as an index
- * expression is written.  A column inside it has to come straight from the
- * table, which also keeps nested subqueries from multiplying the expression.
+ * Rewrite a document expression in terms of the one table it reads, as an index
+ * expression is written.
  */
 static Node *
-fts_base_expr_mutator(Node *node, FtsBaseContext *ctx)
+fts_base_expr_mutator(Node *node, FtsBaseExprContext *ctx)
 {
-	if (node == NULL || ctx->failed)
+	FtsDocContext *doc = ctx->doc;
+
+	if (node == NULL || doc->failed)
 		return NULL;
+	if (--doc->budget < 0)
+	{
+		doc->failed = true;
+		return NULL;
+	}
 	if (IsA(node, PlaceHolderVar))
 		return fts_base_expr_mutator((Node *) ((PlaceHolderVar *) node)->phexpr, ctx);
-	if (IsA(node, Var))
+	if (IsA(node, Var) || IsA(node, FieldSelect) || IsA(node, SubLink))
 	{
 		List	   *levels = ctx->levels;
-		Var		   *var = (Var *) fts_follow_var(&levels, node);
+		Var		   *var = (Var *) fts_follow_var(&levels, node, doc, true);
 
-		if (var == NULL || !IsA(var, Var) ||
-			(ctx->query != NULL &&
-			 (ctx->query != (Query *) linitial(levels) || ctx->rti != (Index) var->varno)))
+		if (var == (Var *) node && IsA(node, FieldSelect))
+			return expression_tree_mutator(node, fts_base_expr_mutator, ctx);
+		if (var != NULL && !IsA(var, Var))
 		{
-			ctx->failed = true;
+			FtsBaseExprContext inner = {doc, levels};
+
+			check_stack_depth();
+			return fts_base_expr_mutator((Node *) var, &inner);
+		}
+		if (var == NULL || var->varattno == 0 ||
+			rt_fetch(var->varno, ((Query *) linitial(levels))->rtable)->rtekind != RTE_RELATION ||
+			(doc->query != NULL &&
+			 (doc->query != (Query *) linitial(levels) || doc->rti != (Index) var->varno)))
+		{
+			doc->failed = true;
 			return NULL;
 		}
-		ctx->query = (Query *) linitial(levels);
-		ctx->rti = var->varno;
+		doc->query = (Query *) linitial(levels);
+		doc->rti = var->varno;
 		var->varno = 1;
 		return (Node *) var;
 	}
 	return expression_tree_mutator(node, fts_base_expr_mutator, ctx);
 }
 
+/* The fts indexes of one `<=>`. */
+typedef struct FtsIndexSet
+{
+	FtsExpandContext *expand;
+	Oid			am;				/* the access method fts */
+	List	   *stats;			/* their statistics are added up */
+	int			tries;			/* combinations of arms looked at */
+} FtsIndexSet;
+
+/* Two UNION ALLs in one document multiply. */
+#define FTS_DOC_MAX_TRIES	1000
+
+/*
+ * Add the fts indexes of a table that cover `doc`.  An index over the whole table
+ * is enough; else take all partial ones.  Whether the statement stays within
+ * their predicates does not matter: the proof can succeed for one copy of an
+ * expression and fail for another, and a part of the table still tells rare
+ * terms from common ones.
+ *
+ * The table can be one that the planner would not look at, such as another
+ * partition.  To lock it would make the statement wait for DDL there, and DDL
+ * that holds it and goes on to a table of the statement would deadlock.  So this
+ * reads the catalogs only.  If an index goes away before its statistics are read,
+ * they are left out (bm25_open_for_stats).
+ */
+static void
+fts_add_table_indexes(Oid relid, Node *doc, FtsIndexSet *set)
+{
+	Relation	rel = RelationIdGetRelation(relid);
+	List	   *indexes;
+	List	   *partial = NIL;
+	Oid			full = InvalidOid;
+	ListCell   *lc;
+
+	if (!RelationIsValid(rel))
+		return;					/* dropped meanwhile */
+	indexes = RelationGetIndexList(rel);
+	RelationClose(rel);
+	/* a cached plan is made again when an index comes or goes */
+	set->expand->glob->relationOids =
+		list_append_unique_oid(set->expand->glob->relationOids, relid);
+	foreach(lc, indexes)
+	{
+		Oid			indexoid = lfirst_oid(lc);
+		Relation	index;
+		AttrNumber	att;
+
+		if (get_rel_relam(indexoid) != set->am)
+			continue;
+		index = RelationIdGetRelation(indexoid);
+		if (!RelationIsValid(index))
+			continue;
+		att = index->rd_index->indkey.values[0];
+		if (index->rd_index->indisvalid &&
+			(att != 0 ? IsA(doc, Var) && ((Var *) doc)->varattno == att :
+			 equal(fts_strip_relabel(linitial(RelationGetIndexExpressions(index))), doc)))
+		{
+			if (RelationGetIndexPredicate(index) != NIL)
+				partial = lappend_oid(partial, indexoid);
+			else if (!OidIsValid(full))
+				full = indexoid;
+		}
+		RelationClose(index);
+	}
+	list_free(indexes);
+	if (OidIsValid(full))
+		set->stats = list_append_unique_oid(set->stats, full);
+	else
+		set->stats = list_concat_unique_oid(set->stats, partial);
+}
+
+typedef struct FtsChildContext
+{
+	Oid			parent;
+	Oid			child;
+	bool		failed;
+} FtsChildContext;
+
+/* A document expression over a table, in terms of one of its children. */
+static Node *
+fts_child_expr_mutator(Node *node, FtsChildContext *ctx)
+{
+	if (node == NULL)
+		return NULL;
+	if (IsA(node, Var))
+	{
+		Var		   *var = (Var *) copyObject(node);
+		char	   *name = get_attname(ctx->parent, var->varattno, true);
+
+		var->varattno = name == NULL ? InvalidAttrNumber : get_attnum(ctx->child, name);
+		if (var->varattno == InvalidAttrNumber)
+			ctx->failed = true;
+		return (Node *) var;
+	}
+	return expression_tree_mutator(node, fts_child_expr_mutator, ctx);
+}
+
+/* The planner leaves out temporary children of other sessions. */
+static bool
+fts_is_other_temp(Oid relid)
+{
+	return get_rel_persistence(relid) == RELPERSISTENCE_TEMP &&
+		isOtherTempNamespace(get_rel_namespace(relid));
+}
+
+/* The same for a table and its inheritance children. */
+static void
+fts_add_inherited_indexes(Oid relid, Node *doc, FtsIndexSet *set)
+{
+	ListCell   *lc;
+
+	foreach(lc, find_all_inheritors(relid, NoLock, NULL))
+	{
+		FtsChildContext ctx = {relid, lfirst_oid(lc), false};
+		Node	   *childdoc = doc;
+
+		CHECK_FOR_INTERRUPTS();
+		/* the partitions of a partitioned child are in the list */
+		if (get_rel_relkind(ctx.child) == RELKIND_PARTITIONED_TABLE ||
+			fts_is_other_temp(ctx.child))
+			continue;
+		if (ctx.child != relid)
+			childdoc = fts_child_expr_mutator(doc, &ctx);
+		if (!ctx.failed)
+			fts_add_table_indexes(ctx.child, childdoc, set);
+	}
+}
+
+static void fts_add_doc_indexes(List *levels, Node *doc, List *arms,
+								FtsIndexSet *set);
+
+/* Add the indexes of every arm of a set operation. */
+static void
+fts_add_arm_indexes(Node *setop, Query *query, List *levels, Node *doc,
+					List *arms, FtsIndexSet *set)
+{
+	check_stack_depth();
+	if (IsA(setop, SetOperationStmt))
+	{
+		fts_add_arm_indexes(((SetOperationStmt *) setop)->larg, query, levels, doc,
+							arms, set);
+		fts_add_arm_indexes(((SetOperationStmt *) setop)->rarg, query, levels, doc,
+							arms, set);
+	}
+	else
+	{
+		FtsArm		arm = {query, ((RangeTblRef *) setop)->rtindex};
+
+		fts_add_doc_indexes(levels, doc, lcons(&arm, list_copy(arms)), set);
+	}
+}
+
+static void
+fts_simplify(void *arg)
+{
+	Node	  **node = (Node **) arg;
+
+	*node = eval_const_expressions(NULL, *node);
+}
+
+/* Add the indexes that cover a document expression. */
+static void
+fts_add_doc_indexes(List *levels, Node *doc, List *arms, FtsIndexSet *set)
+{
+	FtsDocContext ctx = {0};
+	FtsBaseExprContext base;
+	RangeTblEntry *rte;
+	Node	   *expr;
+	char		relkind;
+	int			nstats;
+
+	if (++set->tries > FTS_DOC_MAX_TRIES)
+		return;
+	ctx.expand = set->expand;
+	ctx.arms = arms;
+	ctx.budget = FTS_DOC_MAX_NODES;
+	base.doc = &ctx;
+	base.levels = levels;
+	expr = fts_follow_var(&base.levels, doc, &ctx, false);
+	if (expr != NULL)
+		expr = fts_base_expr_mutator(expr, &base);
+	if (ctx.undecided != NULL)
+	{
+		fts_add_arm_indexes(ctx.undecided->setOperations, ctx.undecided, levels, doc,
+							arms, set);
+		return;
+	}
+	if (expr == NULL || ctx.failed || ctx.query == NULL)
+		return;
+	/* as RelationGetIndexExpressions() does */
+	if (!IsA(expr, Var))
+		(void) fts_try(fts_simplify, &expr);
+	expr = fts_strip_relabel(expr);
+	fix_opfuncids(expr);
+
+	rte = rt_fetch(ctx.rti, ctx.query->rtable);
+	relkind = get_rel_relkind(rte->relid);
+	nstats = list_length(set->stats);
+	if (relkind != RELKIND_RELATION || !rte->inh || !has_subclass(rte->relid))
+		fts_add_table_indexes(rte->relid, expr, set);
+	else
+		fts_add_inherited_indexes(rte->relid, expr, set);
+	/* partitions can have indexes without there being a (complete) one above */
+	if (relkind == RELKIND_PARTITIONED_TABLE && list_length(set->stats) == nstats)
+		fts_add_inherited_indexes(rte->relid, expr, set);
+}
+
+/* The indexes to take the statistics of a distance to `doc` from, or NIL. */
+static List *
+fts_covering_indexes(List *levels, Node *doc, FtsExpandContext *expand)
+{
+	FtsIndexSet set = {expand, get_index_am_oid("fts", true)};
+
+	fts_add_doc_indexes(levels, doc, NIL, &set);
+	return set.tries > FTS_DOC_MAX_TRIES ? NIL : set.stats;
+}
+
+/* The operands of a `<=>` of either argument order, or of the same function
+ * written as a call; false if `node` is something else. */
+static bool
+fts_distance_args(Node *node, ListCell **doc, ListCell **query)
+{
+	List	   *args;
+	bool		doc_first;
+
+	if (IsA(node, FuncExpr))
+	{
+		args = ((FuncExpr *) node)->args;
+		doc_first = fts_is_own_function(((FuncExpr *) node)->funcid, "fts_distance");
+		if (list_length(args) != 2 ||
+			(!doc_first && !fts_is_own_function(((FuncExpr *) node)->funcid,
+												"fts_distance_commutator")))
+			return false;
+	}
+	else if (fts_is_distance_op(node, &doc_first))
+		args = ((OpExpr *) node)->args;
+	else
+		return false;
+	*doc = doc_first ? list_head(args) : list_second_cell(args);
+	*query = doc_first ? list_second_cell(args) : list_head(args);
+	return true;
+}
+
 /* Is there a `<=>` in this, subqueries included? */
 static bool
 fts_has_distance_walker(Node *node, void *context)
 {
-	bool		doc_first;
+	ListCell   *doc,
+			   *query;
 
 	if (node == NULL)
 		return false;
 	if (IsA(node, Query))
 		return query_tree_walker((Query *) node, fts_has_distance_walker, context, 0);
-	return fts_is_distance_op(node, &doc_first) ||
+	return fts_distance_args(node, &doc, &query) ||
 		expression_tree_walker(node, fts_has_distance_walker, context);
 }
 
-/*
- * The fts index whose statistics score `doc`, or InvalidOid: an index over the
- * whole table, else its only partial one.  Whether the statement stays within
- * that index's predicate does not matter.  The proof can succeed for one copy of
- * an expression and fail for another, and a part of the table still tells rare
- * terms from common ones.
- */
-static Oid
-fts_statistics_index(List *levels, Node *doc)
+static bool
+fts_is_bound_expr(Node *query)
 {
-	FtsBaseContext ctx = {0};
-	RangeTblEntry *rte;
-	Relation	rel;
-	char		relkind;
-	ListCell   *lc;
-	List	   *indexes = NIL;
-	Oid			full = InvalidOid;
-	Oid			partial = InvalidOid;
-	int			npartial = 0;
-
-	ctx.levels = levels;
-	doc = fts_follow_var(&ctx.levels, doc);
-	doc = fts_base_expr_mutator(doc, &ctx);
-	if (ctx.failed || ctx.query == NULL)
-		return InvalidOid;
-	doc = eval_const_expressions(NULL, doc);	/* as index expressions are */
-	fix_opfuncids(doc);
-
-	rte = rt_fetch(ctx.rti, ctx.query->rtable);
-	rel = table_open(rte->relid, AccessShareLock);
-	relkind = rel->rd_rel->relkind;
-	if (relkind == RELKIND_PARTITIONED_TABLE ||
-		((relkind == RELKIND_RELATION || relkind == RELKIND_MATVIEW) &&
-		 !(rte->inh && has_subclass(rte->relid) &&
-		   find_inheritance_children(rte->relid, NoLock) != NIL)))
-		indexes = RelationGetIndexList(rel);
-	foreach(lc, indexes)
-	{
-		Relation	irel = index_open(lfirst_oid(lc), AccessShareLock);
-
-		if (irel->rd_indam->amgettuple == bm25_gettuple && irel->rd_index->indisvalid)
-		{
-			AttrNumber	att = irel->rd_index->indkey.values[0];
-			bool		covers = att != 0
-				? IsA(doc, Var) && ((Var *) doc)->varattno == att
-				: equal(linitial(RelationGetIndexExpressions(irel)), doc);
-
-			if (covers && RelationGetIndexPredicate(irel) == NIL)
-				full = RelationGetRelid(irel);
-			else if (covers)
-			{
-				partial = RelationGetRelid(irel);
-				npartial++;
-			}
-		}
-		index_close(irel, NoLock);
-	}
-	list_free(indexes);
-	table_close(rel, NoLock);
-	return OidIsValid(full) ? full : npartial == 1 ? partial : InvalidOid;
+	if (IsA(query, Const))
+		return !((Const *) query)->constisnull &&
+			fts_query_is_bound(DatumGetFtsQuery(((Const *) query)->constvalue));
+	return IsA(query, FuncExpr) &&
+		fts_is_own_function(((FuncExpr *) query)->funcid, "fts_query_with_statistics");
 }
 
-/* `query` with the index attached; NULL if it cannot be, or already is. */
+/* `query` with the indexes attached; NULL if they cannot be, or already are. */
 static Node *
-fts_bind_query_expr(Node *query, Oid indexoid, Oid distancefn)
+fts_bind_query_expr(Node *query, List *indexes, Oid distancefn)
 {
 	Oid			argtypes[2] = {exprType(query), INTERNALOID};
+	int			n = list_length(indexes);
+	Oid		   *oids;
+	Datum	   *elems;
 	Oid			bindfn;
+	ArrayType  *arr;
+	int			i;
 
+	if (n == 0 || fts_is_bound_expr(query) ||
+		(IsA(query, Const) && ((Const *) query)->constisnull))
+		return NULL;
+	oids = (Oid *) palloc(n * sizeof(Oid));
+	elems = (Datum *) palloc(n * sizeof(Datum));
+	for (i = 0; i < n; i++)
+	{
+		oids[i] = list_nth_oid(indexes, i);
+		elems[i] = ObjectIdGetDatum(oids[i]);
+	}
 	if (IsA(query, Const))
 	{
 		Const	   *c = (Const *) query;
-		FtsQuery	q;
+		FtsQuery	q = DatumGetFtsQuery(c->constvalue);
 
-		if (c->constisnull)
-			return NULL;
-		q = DatumGetFtsQuery(c->constvalue);
-		if (OidIsValid(fts_query_statistics(q)))
-			return NULL;
 		c = (Const *) copyObject(c);
-		c->constvalue = PointerGetDatum(fts_query_bind(q, indexoid));
+		c->constvalue = PointerGetDatum(fts_query_bind(q, oids, n));
 		return (Node *) c;
 	}
 	bindfn = GetSysCacheOid3(PROCNAMEARGSNSP, Anum_pg_proc_oid,
 							 CStringGetDatum("fts_query_with_statistics"),
 							 PointerGetDatum(buildoidvector(argtypes, 2)),
 							 ObjectIdGetDatum(get_func_namespace(distancefn)));
-	if (!OidIsValid(bindfn) ||
-		(IsA(query, FuncExpr) && ((FuncExpr *) query)->funcid == bindfn))
+	if (!OidIsValid(bindfn))
 		return NULL;
+	arr = construct_array(elems, n, REGCLASSOID, sizeof(Oid), true, TYPALIGN_INT);
 	return (Node *) makeFuncExpr(bindfn, argtypes[0],
 								 list_make2(query,
-											makeConst(REGCLASSOID, -1, InvalidOid,
-													  sizeof(Oid),
-													  ObjectIdGetDatum(indexoid),
-													  false, true)),
+											makeConst(REGCLASSARRAYOID, -1, InvalidOid,
+													  -1, PointerGetDatum(arr),
+													  false, false)),
 								 InvalidOid, InvalidOid, COERCE_EXPLICIT_CALL);
+}
+
+typedef struct FtsBindContext
+{
+	List	   *levels;			/* the queries around this, innermost first */
+	FtsExpandContext *expand;
+} FtsBindContext;
+
+/* The planner ignores an unused CTE, even if it is not valid. */
+static bool
+fts_cte_is_planned(CommonTableExpr *cte)
+{
+	return cte->cterefcount > 0 || ((Query *) cte->ctequery)->commandType != CMD_SELECT;
 }
 
 /* Attach statistics to every `<=>` of a statement, in place. */
 static bool
-fts_bind_walker(Node *node, List *levels)
+fts_bind_walker(Node *node, FtsBindContext *ctx)
 {
-	bool		doc_first;
+	ListCell   *doc,
+			   *query;
+	ListCell   *lc;
 
 	if (node == NULL)
 		return false;
 	if (IsA(node, Query))
-		return query_tree_walker((Query *) node, fts_bind_walker,
-								 lcons(node, list_copy(levels)), 0);
+	{
+		FtsBindContext inner = {lcons(node, list_copy(ctx->levels)), ctx->expand};
+
+		foreach(lc, ((Query *) node)->cteList)
+			if (fts_cte_is_planned((CommonTableExpr *) lfirst(lc)))
+				(void) fts_bind_walker(((CommonTableExpr *) lfirst(lc))->ctequery, &inner);
+		return query_tree_walker((Query *) node, fts_bind_walker, &inner,
+								 QTW_IGNORE_CTE_SUBQUERIES);
+	}
 	if (IsA(node, OnConflictExpr))
 	{
 		OnConflictExpr *oc = (OnConflictExpr *) node;
 
 		/* the arbiter has to go on matching an index definition */
-		return fts_bind_walker((Node *) oc->onConflictSet, levels) ||
-			fts_bind_walker(oc->onConflictWhere, levels);
+		return fts_bind_walker((Node *) oc->onConflictSet, ctx) ||
+			fts_bind_walker(oc->onConflictWhere, ctx);
 	}
-	if (fts_is_distance_op(node, &doc_first))
+	if (fts_distance_args(node, &doc, &query) && !fts_is_bound_expr((Node *) lfirst(query)))
 	{
-		OpExpr	   *op = (OpExpr *) node;
-		ListCell   *query = doc_first ? list_second_cell(op->args) : list_head(op->args);
-		Oid			indexoid;
-		Node	   *bound = NULL;
+		Node	   *bound = fts_bind_query_expr((Node *) lfirst(query),
+												fts_covering_indexes(ctx->levels, (Node *) lfirst(doc),
+																	 ctx->expand),
+												IsA(node, FuncExpr) ? ((FuncExpr *) node)->funcid :
+												get_opcode(((OpExpr *) node)->opno));
 
-		indexoid = fts_statistics_index(levels, doc_first ? linitial(op->args) : lsecond(op->args));
-		if (OidIsValid(indexoid))
-			bound = fts_bind_query_expr((Node *) lfirst(query), indexoid, get_opcode(op->opno));
 		if (bound != NULL)
 			lfirst(query) = bound;
 	}
-	return expression_tree_walker(node, fts_bind_walker, levels);
+	return expression_tree_walker(node, fts_bind_walker, ctx);
 }
 
-/* The planner run that fts_distance_support() has seen, for comparison only. */
-static PlannerGlobal *fts_late_run = NULL;
-
-/* That run left its distances neutral: do not keep its plan. */
-static bool fts_late_neutral = false;
-
-/* Is this an SQL function, and if `context` is set, one that is not built in? */
+/*
+ * ===== SQL functions =====
+ *
+ * The planner replaces a call of a simple SQL function by its body.  A `<=>` in
+ * the body, or one over the rows that a function in FROM returns, can only be
+ * bound after that, so replace those calls before binding.  This uses the
+ * planner's own functions and conditions, so it makes no other replacement than
+ * the planner would.
+ *
+ * Other calls are left alone, and nothing is evaluated: the planner never looks
+ * at some parts of a statement (an unused CTE, a subquery in a branch of CASE
+ * that is not taken), and an error there would be a new one.  For the same reason
+ * a function in FROM that has no `<=>` itself is only replaced once a document
+ * turns out to come from it (fts_follow_var).
+ */
 static bool
-fts_is_sql_function(Oid funcid, void *context)
+fts_is_user_sql_function(Oid funcid)
 {
 	HeapTuple	tup;
 	bool		result;
 
-	if (context != NULL && funcid < FirstNormalObjectId)
+	if (funcid < FirstNormalObjectId)
 		return false;
 	tup = SearchSysCache1(PROCOID, ObjectIdGetDatum(funcid));
 	if (!HeapTupleIsValid(tup))
@@ -539,133 +943,592 @@ fts_is_sql_function(Oid funcid, void *context)
 	return result;
 }
 
-/* Is there a subquery with a `<=>` in this? */
+static bool fts_function_has_distance(Oid funcid, List **seen);
+
+/* Is there a `<=>` in this, subqueries and the bodies of SQL functions included? */
 static bool
-fts_has_distance_query_walker(Node *node, void *context)
+fts_mentions_distance_walker(Node *node, List **seen)
 {
+	ListCell   *doc,
+			   *query;
+
 	if (node == NULL)
 		return false;
 	if (IsA(node, Query))
-		return fts_has_distance_walker(node, NULL);
-	return expression_tree_walker(node, fts_has_distance_query_walker, context);
+		return query_tree_walker((Query *) node, fts_mentions_distance_walker, seen, 0);
+	if (fts_distance_args(node, &doc, &query) ||
+		(IsA(node, FuncExpr) && fts_function_has_distance(((FuncExpr *) node)->funcid, seen)) ||
+		(IsA(node, OpExpr) && fts_function_has_distance(get_opcode(((OpExpr *) node)->opno), seen)))
+		return true;
+	return expression_tree_walker(node, fts_mentions_distance_walker, seen);
 }
 
 /*
- * Can the planner be working on a `<=>` that is not part of the statement as it
- * stands?  It copies the expressions of a query with a JOIN, subqueries in the
- * arguments of an SQL function that it inlines (text || integer is one), and an
- * EXISTS subquery that it plans in two ways; and an SQL function can contain a
- * `<=>` of its own.  Functions in FROM are simplified before the rest, and
- * fts_distance() written as a call is never bound.
+ * The same for the text of a function.  This only looks for the operator and for
+ * names of SQL functions before a parenthesis, whatever their schema.  It must
+ * not fail for a body that is no longer valid, so it does not parse it.
  */
 static bool
-fts_has_copies_walker(Node *node, void *context)
+fts_text_has_distance(const char *src, List **seen)
 {
-	static bool user_defined = true;
+	const char *p = src;
+
+	if (strstr(src, "<=>") != NULL || strstr(src, "fts_distance") != NULL)
+		return true;
+	while (*p != '\0')
+	{
+		const char *start = p;
+		char	   *name;
+		CatCList   *list;
+		List	   *funcs = NIL;
+		ListCell   *lc;
+		int			i;
+
+		while (isalnum((unsigned char) *p) || *p == '_' || *p == '$' || IS_HIGHBIT_SET(*p))
+			p++;
+		if (p == start)
+		{
+			p++;
+			continue;
+		}
+		name = (start > src && start[-1] == '"') ? pnstrdup(start, Min(p - start, NAMEDATALEN - 1)) :
+			downcase_truncate_identifier(start, p - start, false);
+		while (*p == '"' || isspace((unsigned char) *p))
+			p++;
+		if (*p != '(')
+			continue;
+		list = SearchSysCacheList1(PROCNAMEARGSNSP, CStringGetDatum(name));
+		for (i = 0; i < list->n_members; i++)
+			funcs = lappend_oid(funcs, ((Form_pg_proc) GETSTRUCT(&list->members[i]->tuple))->oid);
+		ReleaseSysCacheList(list);
+		foreach(lc, funcs)
+			if (fts_function_has_distance(lfirst_oid(lc), seen))
+				return true;
+	}
+	return false;
+}
+
+static bool
+fts_function_has_distance(Oid funcid, List **seen)
+{
+	HeapTuple	tup;
+	Datum		body;
+	bool		isnull;
+	bool		result;
+
+	if (!fts_is_user_sql_function(funcid) || list_member_oid(*seen, funcid))
+		return false;
+	check_stack_depth();
+	*seen = lappend_oid(*seen, funcid);
+	tup = SearchSysCache1(PROCOID, ObjectIdGetDatum(funcid));
+	if (!HeapTupleIsValid(tup))
+		return false;
+	body = SysCacheGetAttr(PROCOID, tup, Anum_pg_proc_prosqlbody, &isnull);
+	if (!isnull)
+		result = fts_mentions_distance_walker(stringToNode(TextDatumGetCString(body)), seen);
+	else
+	{
+		body = SysCacheGetAttr(PROCOID, tup, Anum_pg_proc_prosrc, &isnull);
+		result = !isnull && fts_text_has_distance(TextDatumGetCString(body), seen);
+	}
+	ReleaseSysCache(tup);
+	return result;
+}
+
+static PlannerInfo *
+fts_expand_root(FtsExpandContext *ctx)
+{
+	PlannerInfo *root = makeNode(PlannerInfo);
+
+	root->parse = makeNode(Query);
+	root->glob = ctx->glob;
+	root->query_level = 1;
+	root->planner_cxt = CurrentMemoryContext;
+	return root;
+}
+
+/* Puts the arguments of a call in place of the parameters of a function's body. */
+typedef struct FtsArgContext
+{
+	List	   *args;
+	int		   *uses;
+} FtsArgContext;
+
+static Node *
+fts_put_args_mutator(Node *node, FtsArgContext *ctx)
+{
+	if (node == NULL)
+		return NULL;
+	if (IsA(node, Param) && ((Param *) node)->paramkind == PARAM_EXTERN)
+	{
+		int			i = ((Param *) node)->paramid - 1;
+
+		if (i < 0 || i >= list_length(ctx->args))
+			elog(ERROR, "invalid paramid: %d", i + 1);
+		ctx->uses[i]++;
+		return (Node *) copyObject(list_nth(ctx->args, i));
+	}
+	return expression_tree_mutator(node, fts_put_args_mutator, ctx);
+}
+
+/* A CaseTestExpr outside of its CASE: it cannot be moved into another one. */
+static bool
+fts_has_case_test_walker(Node *node, void *in_case)
+{
+	if (node == NULL)
+		return false;
+	if (IsA(node, CaseTestExpr))
+		return in_case == NULL;
+	if (IsA(node, CoerceToDomainValue))
+		return true;
+	if (IsA(node, ArrayCoerceExpr) ||
+		(IsA(node, CaseExpr) && ((CaseExpr *) node)->arg != NULL))
+		in_case = node;
+	return expression_tree_walker(node, fts_has_case_test_walker, in_case);
+}
+
+/* The one query of an SQL function's body, analyzed, or NULL. */
+static Query *
+fts_function_query(HeapTuple tup, FuncExpr *call)
+{
+	bool		isnull;
+	Datum		body = SysCacheGetAttr(PROCOID, tup, Anum_pg_proc_prosqlbody, &isnull);
+	List	   *queries;
+	Query	   *query;
+	ParseState *pstate;
+	char	   *src;
+
+	if (!isnull)
+	{
+		Node	   *n = stringToNode(TextDatumGetCString(body));
+
+		queries = IsA(n, List) ? linitial_node(List, (List *) n) : list_make1(n);
+		return list_length(queries) == 1 ? (Query *) linitial(queries) : NULL;
+	}
+	src = TextDatumGetCString(SysCacheGetAttrNotNull(PROCOID, tup, Anum_pg_proc_prosrc));
+	queries = pg_parse_query(src);
+	if (list_length(queries) != 1)
+		return NULL;
+	pstate = make_parsestate(NULL);
+	pstate->p_sourcetext = src;
+	sql_fn_parser_setup(pstate, prepare_sql_fn_parse_info(tup, (Node *) call,
+														 call->inputcollid));
+	query = transformTopLevelStmt(pstate, linitial_node(RawStmt, queries));
+	free_parsestate(pstate);
+	return query;
+}
+
+/*
+ * The expression that an SQL function is, or NULL if the planner would not put it
+ * in place of a call: these are the conditions of inline_function().  That one
+ * cannot be used, because it is only reached by simplifying the call, and with it
+ * the arguments.
+ */
+static Node *
+fts_function_expr(HeapTuple tup, FuncExpr *call)
+{
+	Form_pg_proc proc = (Form_pg_proc) GETSTRUCT(tup);
+	Query	   *query;
+	TupleDesc	rowdesc = NULL;
+	List	   *queries;
+	Node	   *expr;
+
+	if (proc->prokind != PROKIND_FUNCTION || proc->prosecdef || proc->proretset ||
+		proc->prorettype == RECORDOID ||
+		!heap_attisnull(tup, Anum_pg_proc_proconfig, NULL) ||
+		proc->pronargs != list_length(call->args) ||
+		FmgrHookIsNeeded(proc->oid))
+		return NULL;
+	query = fts_function_query(tup, call);
+	if (query == NULL || !IsA(query, Query) || query->commandType != CMD_SELECT ||
+		query->hasAggs || query->hasWindowFuncs || query->hasTargetSRFs ||
+		query->hasSubLinks || query->cteList || query->rtable ||
+		query->jointree->fromlist || query->jointree->quals ||
+		query->groupClause || query->groupingSets || query->havingQual ||
+		query->windowClause || query->distinctClause || query->sortClause ||
+		query->limitOffset || query->limitCount || query->setOperations ||
+		list_length(query->targetList) != 1)
+		return NULL;
+	(void) get_expr_result_type((Node *) call, NULL, &rowdesc);
+	queries = list_make1(query);
+#if PG_VERSION_NUM >= 180000
+	if (check_sql_fn_retval(list_make1(queries), call->funcresulttype, rowdesc,
+							proc->prokind, false))
+#else
+	if (check_sql_fn_retval(list_make1(queries), call->funcresulttype, rowdesc,
+							proc->prokind, false, NULL))
+#endif
+		return NULL;			/* returns a whole row */
+	if (query != linitial(queries))
+		return NULL;
+	expr = (Node *) ((TargetEntry *) linitial(query->targetList))->expr;
+	if (exprType(expr) != call->funcresulttype ||
+		(proc->provolatile == PROVOLATILE_IMMUTABLE && contain_mutable_functions(expr)) ||
+		(proc->provolatile == PROVOLATILE_STABLE && contain_volatile_functions(expr)) ||
+		(proc->proisstrict && contain_nonstrict_functions(expr)))
+		return NULL;
+	return expr;
+}
+
+static Node *fts_expand_mutator(Node *node, FtsExpandContext *ctx);
+
+typedef struct FtsInlineArgs
+{
+	HeapTuple	tup;			/* of a function that is called for a value */
+	FuncExpr   *call;
+	PlannerInfo *root;			/* for a function in FROM */
+	RangeTblEntry *rte;
+	Node	   *result;
+} FtsInlineArgs;
+
+static void
+fts_inline(void *arg)
+{
+	FtsInlineArgs *in = (FtsInlineArgs *) arg;
+
+	if (in->rte == NULL)
+		in->result = fts_function_expr(in->tup, in->call);
+	else
+#if PG_VERSION_NUM >= 190000
+		in->result = (Node *) inline_function_in_from(in->root, in->rte);
+#else
+		in->result = (Node *) inline_set_returning_function(in->root, in->rte);
+#endif
+}
+
+/* An SQL function's expression in place of a call of it, or NULL. */
+static Node *
+fts_expand_call(Node *node, FtsExpandContext *ctx)
+{
+	FuncExpr   *call;
+	HeapTuple	tup;
+	FtsArgContext put;
+	FtsInlineArgs in = {0};
+	Node	   *expr;
+	bool		strict;
+	int			i;
+
+	if (IsA(node, FuncExpr))
+		call = (FuncExpr *) copyObject(node);
+	else
+	{
+		OpExpr	   *op = (OpExpr *) node;
+
+		call = makeFuncExpr(get_opcode(op->opno), op->opresulttype, op->args,
+							op->opcollid, op->inputcollid, COERCE_EXPLICIT_CALL);
+	}
+	if (list_member_oid(ctx->active, call->funcid))
+		return NULL;
+	if (object_aclcheck(ProcedureRelationId, call->funcid, GetUserId(), ACL_EXECUTE) != ACLCHECK_OK)
+	{
+		ctx->glob->dependsOnRole = true;	/* another role can have it replaced */
+		return NULL;
+	}
+	tup = SearchSysCache1(PROCOID, ObjectIdGetDatum(call->funcid));
+	if (!HeapTupleIsValid(tup))
+		return NULL;
+	call->args = expand_function_arguments(call->args, false, call->funcresulttype, tup);
+	strict = ((Form_pg_proc) GETSTRUCT(tup))->proisstrict;
+	in.tup = tup;
+	in.call = call;
+	if (!fts_has_case_test_walker((Node *) call->args, NULL) && !fts_try(fts_inline, &in))
+		in.result = NULL;
+	expr = in.result;
+	ReleaseSysCache(tup);
+	if (expr == NULL)
+		return NULL;
+
+	put.args = call->args;
+	put.uses = (int *) palloc0((list_length(call->args) + 1) * sizeof(int));
+	expr = fts_put_args_mutator(expr, &put);
+	for (i = 0; i < list_length(call->args); i++)
+	{
+		Node	   *arg = (Node *) list_nth(call->args, i);
+		QualCost	cost;
+
+		if (put.uses[i] == 0 && strict)
+			return NULL;
+		if (put.uses[i] <= 1)
+			continue;
+		if (contain_subplans(arg) || contain_volatile_functions(arg))
+			return NULL;
+		if (!contain_var_clause(arg) && !contain_mutable_functions(arg))
+			continue;			/* the planner evaluates it before it counts */
+		cost_qual_eval(&cost, list_make1(arg), NULL);
+		if (cost.startup + cost.per_tuple > 10 * cpu_operator_cost)
+			return NULL;
+	}
+	if (OidIsValid(call->funccollid) && OidIsValid(exprCollation(expr)) &&
+		exprCollation(expr) != call->funccollid)
+	{
+		CollateExpr *coll = makeNode(CollateExpr);
+
+		coll->arg = (Expr *) expr;
+		coll->collOid = call->funccollid;
+		coll->location = -1;
+		expr = (Node *) coll;
+	}
+
+	ctx->active = lappend_oid(ctx->active, call->funcid);
+	expr = fts_expand_mutator(expr, ctx);
+	ctx->active = list_delete_last(ctx->active);
+	if (!fts_has_distance_walker(expr, NULL))
+		return NULL;
+	record_plan_function_dependency(fts_expand_root(ctx), call->funcid);
+	ctx->serial |= func_parallel(call->funcid) != PROPARALLEL_SAFE;
+	return expr;
+}
+
+/*
+ * Replace a function in FROM by its body, as preprocess_function_rtes() does, if
+ * the body has a `<=>`, or if a document comes from it.  Then `around` is the
+ * queries that it stands in, else NIL.
+ */
+static void
+fts_expand_from_function(RangeTblEntry *rte, FtsExpandContext *ctx, List *around)
+{
+	RangeTblFunction *rtfunc = (RangeTblFunction *) linitial(rte->functions);
+	FuncExpr   *call = (FuncExpr *) rtfunc->funcexpr;
+	List	   *seen = NIL;
+	bool		wanted = around != NIL;
+	FtsInlineArgs in = {0};
+	HeapTuple	tup;
+	Query	   *body;
+	ListCell   *lc,
+			   *lc2;
+
+	if (ctx->fixed || list_length(rte->functions) != 1 || !IsA(call, FuncExpr) ||
+		!fts_is_user_sql_function(call->funcid) ||
+		list_member_oid(ctx->active, call->funcid) ||
+		!(wanted || fts_function_has_distance(call->funcid, &seen)) ||
+		(wanted && list_member_ptr(ctx->done, rte)))
+		return;
+	/* once is enough for a function that calls itself */
+	forboth(lc, ctx->bodies, lc2, ctx->bodyfuncs)
+		if (lfirst_oid(lc2) == call->funcid && list_member_ptr(around, lfirst(lc)))
+			return;
+	if (wanted)
+		ctx->done = lappend(ctx->done, rte);
+	if (object_aclcheck(ProcedureRelationId, call->funcid, GetUserId(), ACL_EXECUTE) != ACLCHECK_OK)
+	{
+		ctx->glob->dependsOnRole = true;	/* another role can have it replaced */
+		return;
+	}
+	/* defaults and argument names, for which the planner relies on having
+	 * simplified the call */
+	tup = SearchSysCache1(PROCOID, ObjectIdGetDatum(call->funcid));
+	if (!HeapTupleIsValid(tup))
+		return;
+	call->args = expand_function_arguments(call->args, false, call->funcresulttype, tup);
+	ReleaseSysCache(tup);
+	in.root = fts_expand_root(ctx);
+	in.rte = rte;
+	if (!fts_try(fts_inline, &in))
+		return;
+	body = (Query *) in.result;
+	if (body == NULL)
+		return;
+	ctx->active = lappend_oid(ctx->active, call->funcid);
+	body = (Query *) fts_expand_mutator((Node *) body, ctx);
+	ctx->active = list_delete_last(ctx->active);
+	if (!wanted && !fts_has_distance_walker((Node *) body, NULL))
+		return;
+	ctx->serial |= func_parallel(call->funcid) != PROPARALLEL_SAFE;
+	rte->rtekind = RTE_SUBQUERY;
+	rte->subquery = body;
+	rte->security_barrier = false;
+	rte->funcordinality = false;	/* rte->functions stays, see there */
+	ctx->bodies = lappend(ctx->bodies, body);
+	ctx->bodyfuncs = lappend_oid(ctx->bodyfuncs, call->funcid);
+}
+
+/* Queries are changed in place. */
+static Node *
+fts_expand_mutator(Node *node, FtsExpandContext *ctx)
+{
+	Oid			funcid = InvalidOid;
+	List	   *seen = NIL;
+
+	if (node == NULL)
+		return NULL;
+	if (IsA(node, Query))
+	{
+		ListCell   *lc;
+
+		if (list_member_ptr(ctx->done, node))
+			return node;
+		check_stack_depth();
+		ctx->done = lappend(ctx->done, node);
+		foreach(lc, ((Query *) node)->rtable)
+			if (((RangeTblEntry *) lfirst(lc))->rtekind == RTE_FUNCTION)
+				fts_expand_from_function((RangeTblEntry *) lfirst(lc), ctx, NIL);
+		foreach(lc, ((Query *) node)->cteList)
+		{
+			CommonTableExpr *cte = (CommonTableExpr *) lfirst(lc);
+
+			if (fts_cte_is_planned(cte))
+				cte->ctequery = fts_expand_mutator(cte->ctequery, ctx);
+		}
+		return (Node *) query_tree_mutator((Query *) node, fts_expand_mutator, ctx,
+										   QTW_DONT_COPY_QUERY | QTW_IGNORE_CTE_SUBQUERIES);
+	}
+	node = expression_tree_mutator(node, fts_expand_mutator, ctx);
+	if (IsA(node, FuncExpr) && !((FuncExpr *) node)->funcretset)
+		funcid = ((FuncExpr *) node)->funcid;
+	else if (IsA(node, OpExpr) && !((OpExpr *) node)->opretset)
+		funcid = get_opcode(((OpExpr *) node)->opno);
+	if (OidIsValid(funcid) && fts_function_has_distance(funcid, &seen))
+	{
+		Node	   *body = fts_expand_call(node, ctx);
+
+		if (body != NULL)
+			return body;
+	}
+	return node;
+}
+
+static void
+fts_bind_statement(Query *parse, FtsExpandContext *expand)
+{
+	FtsBindContext bind = {NIL, expand};
+	List	   *seen = NIL;
+
+	/* most statements: leave them untouched */
+	if (!fts_mentions_distance_walker((Node *) parse, &seen))
+		return;
+	(void) fts_expand_mutator((Node *) parse, expand);
+	(void) fts_bind_walker((Node *) parse, &bind);
+}
+
+/*
+ * ===== A session's first query =====
+ *
+ * If nothing has loaded this library, the planning of the session's first fts
+ * query does, too late for fts_planner() to see that query.  The planner support
+ * function of fts_distance() then does its work: the first `<=>` to be simplified
+ * binds the whole statement in place, and every later one that is still unbound,
+ * because the planner had copied it before, is bound as it is simplified.
+ */
+
+/* The planner run that this has seen, for comparison only, and if it is bound. */
+static PlannerGlobal *fts_late_run = NULL;
+static bool fts_late_bound = false;
+
+/* A run left its distances neutral: do not keep its plan. */
+static bool fts_late_replan = false;
+
+/*
+ * Would a `<=>` be simplified where its columns cannot be followed?  That happens
+ * to an EXISTS subquery, which is also planned as an ANY; to arguments of a
+ * function in FROM, while its subquery is pulled up; and to the arbiter of ON
+ * CONFLICT, which must not be bound.  The distances of one statement must agree,
+ * so all of them stay neutral then.
+ */
+static bool
+fts_unsafe_late_walker(Node *node, void *context)
+{
 	ListCell   *lc;
+	List	   *seen = NIL;
 
 	if (node == NULL)
 		return false;
 	if (IsA(node, Query))
 	{
-		if (((Query *) node)->commandType == CMD_MERGE)
-			return true;		/* planned as a join */
 		foreach(lc, ((Query *) node)->rtable)
 		{
 			RangeTblEntry *rte = (RangeTblEntry *) lfirst(lc);
 
-			if (rte->rtekind == RTE_JOIN ||
-				fts_has_distance_walker((Node *) rte->functions, NULL))
+			seen = NIL;
+			if (rte->rtekind == RTE_FUNCTION &&
+				fts_mentions_distance_walker((Node *) rte->functions, &seen))
 				return true;
 		}
-		return query_tree_walker((Query *) node, fts_has_copies_walker, context, 0);
+		return query_tree_walker((Query *) node, fts_unsafe_late_walker, context, 0);
 	}
 	if (IsA(node, SubLink) && ((SubLink *) node)->subLinkType == EXISTS_SUBLINK &&
-		fts_has_distance_walker(node, NULL))
+		fts_mentions_distance_walker(node, &seen))
 		return true;
-	if (IsA(node, FuncExpr) &&
-		(fts_is_own_function(((FuncExpr *) node)->funcid, "fts_distance") ||
-		 fts_is_own_function(((FuncExpr *) node)->funcid, "fts_distance_commutator")))
+	if (IsA(node, OnConflictExpr) &&
+		(fts_mentions_distance_walker((Node *) ((OnConflictExpr *) node)->arbiterElems, &seen) ||
+		 fts_mentions_distance_walker(((OnConflictExpr *) node)->arbiterWhere, &seen)))
 		return true;
-	if (check_functions_in_node(node, fts_is_sql_function, &user_defined) ||
-		(check_functions_in_node(node, fts_is_sql_function, NULL) &&
-		 fts_has_distance_query_walker(node, NULL)))
-		return true;
-	return expression_tree_walker(node, fts_has_copies_walker, context);
+	return expression_tree_walker(node, fts_unsafe_late_walker, context);
 }
 
 /*
- * Bind a statement whose planning is under way.  No `<=>` in it has been
- * simplified yet, but queries of inner levels can be copies made to be planned,
- * so walk the query of each level as well as the whole.  Returns those queries,
- * innermost first.
+ * Bind the query of each level that is being planned, as inner ones can be
+ * copies.  Returns those queries, innermost first.
  */
 static List *
-fts_bind_late(PlannerInfo *root)
+fts_bind_late(PlannerInfo *root, FtsExpandContext *expand)
 {
-	List	   *levels;
+	FtsBindContext ctx = {NIL, expand};
 
 	if (root == NULL)
 		return NIL;
-	levels = fts_bind_late(root->parent_root);
-	(void) fts_bind_walker((Node *) root->parse, levels);
-	levels = lcons(root->parse, levels);
-	(void) fts_bind_walker((Node *) root->append_rel_list, levels);
-	return levels;
+	ctx.levels = fts_bind_late(root->parent_root, expand);
+	(void) fts_bind_walker((Node *) root->parse, &ctx);
+	ctx.levels = lcons(root->parse, ctx.levels);
+	(void) fts_bind_walker((Node *) root->append_rel_list, &ctx);
+	return ctx.levels;
 }
 
-/*
- * The planner support function of fts_distance() and its commutator.  It serves
- * one case: the library was loaded while the session's first fts query was being
- * planned, too late for fts_planner() to see that query.  The first `<=>` to be
- * simplified then binds the whole statement.  That one may be a copy, so return
- * it bound.  Where there can be other copies all of them stay neutral, since the
- * distances of one statement must agree.
- */
 PG_FUNCTION_INFO_V1(fts_distance_support);
 Datum
 fts_distance_support(PG_FUNCTION_ARGS)
 {
 	SupportRequestSimplify *req = (SupportRequestSimplify *) PG_GETARG_POINTER(0);
 	FuncExpr   *call;
-	OnConflictExpr *oc;
 	PlannerInfo *root;
-	List	   *levels;
+	List	   *levels = NIL;
+	ListCell   *lc;
 	bool		doc_first;
 	Node	   *doc;
 	Node	   *query;
 	Oid		   *argtypes;
 	int			nargs;
-	Oid			indexoid;
 	Oid			opno;
 	OpExpr	   *op;
+	FtsExpandContext expand = {0};
 
+	/* with simple_rel_array set, this is an index expression or a constraint,
+	 * which must go on matching what the statement says */
 	if (!IsA(req, SupportRequestSimplify) || fts_planning > 0 ||
-		req->root == NULL || req->root->glob == fts_late_run)
+		req->root == NULL || req->root->simple_rel_array != NULL)
 		PG_RETURN_POINTER(NULL);
-	fts_late_run = req->root->glob;
-	for (root = req->root; root != NULL; root = root->parent_root)
-		if (fts_has_copies_walker((Node *) root->parse, NULL))
-		{
-			fts_late_neutral = true;
-			PG_RETURN_POINTER(NULL);
-		}
-	levels = fts_bind_late(req->root);
 
-	/* this may be the arbiter, which has to go on matching an index definition */
-	oc = req->root->parse->onConflict;
-	if (oc != NULL && (fts_has_distance_walker((Node *) oc->arbiterElems, NULL) ||
-					   fts_has_distance_walker(oc->arbiterWhere, NULL)))
+	expand.glob = req->root->glob;
+	if (req->root->glob != fts_late_run)
+	{
+		fts_late_run = req->root->glob;
+		fts_late_bound = true;
+		for (root = req->root; root != NULL; root = root->parent_root)
+		{
+			/* the planner is done with the functions in FROM of this level */
+			foreach(lc, root->parse->rtable)
+				(void) fts_expand_mutator((Node *) ((RangeTblEntry *) lfirst(lc))->subquery, &expand);
+			foreach(lc, root->parse->cteList)
+				if (fts_cte_is_planned((CommonTableExpr *) lfirst(lc)))
+					(void) fts_expand_mutator(((CommonTableExpr *) lfirst(lc))->ctequery, &expand);
+			if (fts_unsafe_late_walker((Node *) root->parse, NULL))
+				fts_late_bound = false;
+		}
+		if (fts_late_bound)
+			(void) fts_bind_late(req->root, &expand);
+		else
+			fts_late_replan = true;
+	}
+	if (!fts_late_bound)
 		PG_RETURN_POINTER(NULL);
+	expand.fixed = true;		/* the planner has replaced functions by now */
 
 	call = req->fcall;
 	doc_first = fts_is_own_function(call->funcid, "fts_distance");
 	doc = doc_first ? linitial(call->args) : lsecond(call->args);
 	query = doc_first ? lsecond(call->args) : linitial(call->args);
-	indexoid = fts_statistics_index(levels, doc);
-	if (!OidIsValid(indexoid))
-		PG_RETURN_POINTER(NULL);
-	query = fts_bind_query_expr(query, indexoid, call->funcid);
+	for (root = req->root; root != NULL; root = root->parent_root)
+		levels = lappend(levels, root->parse);
+	query = fts_bind_query_expr(query, fts_covering_indexes(levels, doc, &expand), call->funcid);
 	/* the result has to be an operator, for an ordering scan to match it */
 	(void) get_func_signature(call->funcid, &argtypes, &nargs);
 	opno = GetSysCacheOid4(OPERNAMENSP, Anum_pg_operator_oid,
@@ -879,7 +1742,7 @@ fts_reuse_distance(IndexScan *scan, PlannedStmt *stmt)
 						 CStringGetDatum("fts_current_distance"),
 						 PointerGetDatum(buildoidvector(NULL, 0)),
 						 ObjectIdGetDatum(get_func_namespace(ctx.distancefn)));
-	bound = fts_bind_query_expr(query, scan->indexid, ctx.distancefn);
+	bound = fts_bind_query_expr(query, list_make1_oid(scan->indexid), ctx.distancefn);
 	if (!unsafe && fts_is_own_function(fn, "fts_current_distance"))
 		ctx.repl = (Node *) makeFuncExpr(fn, FLOAT8OID, NIL, InvalidOid, InvalidOid,
 										 COERCE_EXPLICIT_CALL);
@@ -992,11 +1855,19 @@ fts_planner(Query *parse, const char *query_string, int cursorOptions,
 #endif
 {
 	PlannedStmt *stmt;
+	FtsExpandContext expand = {0};
 
 	fts_planning++;
 	PG_TRY();
 	{
-		(void) fts_bind_walker((Node *) parse, NIL);
+		/* only in a database that has the extension */
+		if (OidIsValid(get_index_am_oid("fts", true)))
+		{
+			expand.glob = makeNode(PlannerGlobal);
+			fts_bind_statement(parse, &expand);
+			if (expand.serial)
+				cursorOptions &= ~CURSOR_OPT_PARALLEL_OK;
+		}
 #if PG_VERSION_NUM >= 190000
 		stmt = prev_planner_hook
 			? prev_planner_hook(parse, query_string, cursorOptions, boundParams, es)
@@ -1012,6 +1883,13 @@ fts_planner(Query *parse, const char *query_string, int cursorOptions,
 		fts_planning--;
 	}
 	PG_END_TRY();
+	if (expand.glob != NULL)
+	{
+		stmt->invalItems = list_concat(stmt->invalItems, expand.glob->invalItems);
+		stmt->relationOids = list_concat_unique_oid(stmt->relationOids,
+													expand.glob->relationOids);
+		stmt->dependsOnRole |= expand.glob->dependsOnRole;
+	}
 	fts_adjust_statement(stmt);
 	return stmt;
 }
@@ -1025,9 +1903,9 @@ static void
 fts_executor_start(QueryDesc *queryDesc, int eflags)
 {
 	/* a prepared statement or a function may have kept the plan */
-	if (fts_late_neutral)
+	if (fts_late_replan)
 	{
-		fts_late_neutral = false;
+		fts_late_replan = false;
 		ResetPlanCache();
 	}
 	fts_adjust_statement(queryDesc->plannedstmt);
@@ -1587,8 +2465,8 @@ _PG_init(void)
 							PGC_USERSET, 0, NULL, NULL, NULL);
 
 	DefineCustomIntVariable("pg_fts.build_mem_ceiling_mb",
-							"Memory (MB) each participant of an index build may fill before it writes a segment; 0 = twice its share of maintenance_work_mem.",
-							"Raise to trade memory for fewer, larger segments on a very large build. Peak build memory is then about (max_parallel_maintenance_workers + 1) * this.",
+							"Per-participant build flush-budget growth ceiling (MB); 0 = 2*maintenance_work_mem.",
+							"Raise to trade RAM for fewer, larger segments on a very large build so its segment count stays under the cap. Peak build memory is about (max_parallel_maintenance_workers + 1) * this. 0 keeps the memory-safe default ceiling.",
 							&pg_fts_build_mem_ceiling_mb,
 							0, 0, INT_MAX,
 							PGC_USERSET, GUC_UNIT_MB, NULL, NULL, NULL);

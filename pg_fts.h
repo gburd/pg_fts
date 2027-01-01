@@ -172,9 +172,9 @@ typedef struct FtsQueryData
 typedef FtsQueryData *FtsQuery;
 
 #define FTS_QUERY_VERSION		2	/* v2: FTS_QI_VAL may carry a weight mask */
-#define FTS_QUERY_BOUND			0x8000	/* version bit, only ever in a plan: the OID
-										 * of the index whose statistics score <=>
-										 * follows the texts (fts_query_bind) */
+#define FTS_QUERY_BOUND			0x8000	/* version bit, only ever in a plan: OIDs of
+										 * the indexes whose statistics score <=>
+										 * follow the texts (fts_query_bind) */
 #define FTS_QUERY_HDRSIZE		offsetof(FtsQueryData, items)
 #define FTS_QUERY_TEXTBASE(q)	((char *) &(q)->items[(q)->nitems])
 #define FTS_QUERY_ITEMTEXT(q, it) (FTS_QUERY_TEXTBASE(q) + (it)->termoff)
@@ -308,10 +308,11 @@ typedef struct FtsRankStats
 	double	   *idf;
 } FtsRankStats;
 
-extern bool bm25_rank_stats_oid(Oid indexoid, FtsQuery q, FtsRankStats *rs);
+extern bool bm25_rank_stats_attached(FtsQuery q, FtsRankStats *rs);
 extern const FtsRankStats *fts_shared_rank_stats(MemoryContext owner, FtsQuery q);
-extern FtsQuery fts_query_bind(FtsQuery q, Oid indexoid);
-extern Oid	fts_query_statistics(FtsQuery q);
+extern FtsQuery fts_query_bind(FtsQuery q, const Oid *indexes, int n);
+extern List *fts_query_attached(FtsQuery q);
+#define fts_query_is_bound(q)	(((q)->version & FTS_QUERY_BOUND) != 0)
 extern bool fts_query_same(FtsQuery a, FtsQuery b);
 extern double bm25_rank_doc(const FtsRankStats *rs, FtsDoc doc);
 
