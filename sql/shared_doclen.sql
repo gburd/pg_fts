@@ -219,6 +219,33 @@ SELECT length(sd_top('sd4')) AS top_temp;
 SELECT count(*) AS shared_copies FROM fts_shared_doclen_stats()
 WHERE relfilenumber = pg_relation_filenode('sd4_fts');
 
+-- ON COMMIT DELETE ROWS builds the index again inside the commit, where a copy of
+-- a dropped index must not be retired: the next transaction lost its deferred
+-- triggers, and with them a foreign key check
+CREATE TABLE sd_parent (id int PRIMARY KEY);
+CREATE TABLE sd_child (id int REFERENCES sd_parent DEFERRABLE INITIALLY DEFERRED);
+CREATE TEMP TABLE sd5 (id int, d ftsdoc) ON COMMIT DELETE ROWS;
+CREATE INDEX sd5_fts ON sd5 USING fts (d);
+SELECT length(sd_top('sd2')) IS NULL AS empty;
+INSERT INTO sd2 SELECT id, d FROM sd;
+SELECT fts_merge('sd2_fts') IS NOT NULL AS merged;
+SELECT length(sd_top('sd2')) AS top_sd2;
+INSERT INTO sd_gone VALUES (pg_relation_filenode('sd2_fts'));
+SELECT sd_left() AS copies_before;
+DROP INDEX sd2_fts;
+BEGIN;
+INSERT INTO sd5 SELECT id, d FROM sd WHERE id < 100;
+COMMIT;
+BEGIN;
+INSERT INTO sd_child VALUES (1);
+SAVEPOINT s1;
+INSERT INTO sd_child SELECT generate_series(2, 9);
+CREATE TEMP TABLE sd6 (a int, b text);
+ROLLBACK TO s1;
+COMMIT;
+SELECT count(*) AS orphans FROM sd_child;
+DROP TABLE sd_child, sd_parent, sd5;
+
 DROP FUNCTION sd_left();
 DROP FUNCTION sd_top(regclass);
 DROP TABLE sd_gone, sd2, sd3, sd4;
