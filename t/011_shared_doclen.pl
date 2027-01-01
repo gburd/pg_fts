@@ -14,6 +14,9 @@
 #   4. A churning writer (insert / delete / merge / vacuum) against concurrent
 #      ranked readers: every read exact, no stranded references at the end,
 #      bounded number of copies.
+#   5. No room in shared memory for a copy, and arrays over the budget of a
+#      private one: answers stay exact, and only the first session decodes the
+#      lengths to find that out.
 
 use strict;
 use warnings;
@@ -203,4 +206,61 @@ cmp_ok($node->safe_psql('postgres', 'SELECT ready FROM copies'), '<=', 16,
 	'churn: published copies stay bounded');
 
 $node->stop;
+
+# ---- 5. no room in shared memory ---------------------------------------------
+# With dynamic_shared_memory_type = mmap a segment is a file in pg_dynshmem, so a
+# directory without write permission fails dsm_create as a full /dev/shm does.
+SKIP:
+{
+	skip 'root can write to any directory', 5 if $> == 0;
+	my $full = PostgreSQL::Test::Cluster->new('full');
+	$full->init;
+	$full->append_conf('postgresql.conf',
+		"fsync = off\nautovacuum = off\ndynamic_shared_memory_type = mmap\n");
+	$full->start;
+	# a byte for every row: 1.1 MB of lengths for 210,000 documents
+	$full->safe_psql('postgres', q{
+	  CREATE EXTENSION pg_fts;
+	  CREATE TABLE s (id int, d ftsdoc);
+	  INSERT INTO s SELECT g, 'rare'::ftsdoc FROM generate_series(1, 10) g;
+	  CREATE INDEX s_fts ON s USING fts (d);
+	  CREATE TABLE b (id int, d ftsdoc);
+	  INSERT INTO b SELECT g, CASE WHEN g % 154000 = 0 THEN 'rare common'::ftsdoc
+	                               WHEN g % 5 = 0 THEN 'common'::ftsdoc END
+	    FROM generate_series(1, 1100000) g;
+	  CREATE INDEX b_fts ON b USING fts (d);
+	  VACUUM ANALYZE b;
+	});
+	my $set = 'SET enable_seqscan = off; SET enable_bitmapscan = off; SET pg_fts.doclen_cache_mb = ';
+	my $top = sub {
+		return "SELECT string_agg(id::text, ',' ORDER BY id) FROM (SELECT id FROM $_[0]
+		  WHERE d \@\@\@ 'rare'::ftsquery ORDER BY d <=> 'rare'::ftsquery LIMIT 20) q;";
+	};
+	# index pages one new session reads for the ranked query, at a given budget
+	my $reads = sub {
+		my ($mb) = @_;
+		my $pages = q{SELECT idx_blks_hit + idx_blks_read FROM pg_statio_all_indexes WHERE indexrelname = 'b_fts'};
+		my $before = $full->safe_psql('postgres', $pages);
+		$full->safe_psql('postgres', "$set $mb; " . $top->('b') . ' SELECT pg_stat_force_next_flush();');
+		return $full->safe_psql('postgres', $pages) - $before;
+	};
+
+	$full->safe_psql('postgres', "$set 1; " . $top->('s'));	# the control segment exists now
+	my $dir = $full->data_dir . '/pg_dynshmem';
+	my $mode = (stat $dir)[2] & 07777;
+	my $expected = $full->safe_psql('postgres', "$set 0; " . $top->('b'));
+	chmod 0500, $dir or die "chmod: $!";
+	my $first = $reads->(1);
+	my $later = $reads->(1);
+	my $pages = $reads->(0);	# no arrays at all: only the pages it needs
+	is($full->safe_psql('postgres', "$set 1; " . $top->('b')), $expected, 'no room: exact answer');
+	like($expected, qr/^154000,/, 'no room: the answer is not empty');
+	is($full->safe_psql('postgres', q{SELECT state FROM fts_shared_doclen_stats()
+	  WHERE relfilenumber = pg_relation_filenode('b_fts')}), 'failed', 'no room: remembered');
+	diag("no room: index pages read: first session $first, later $later, without arrays $pages");
+	cmp_ok($first, '>', $pages + 40, 'no room: the first session decodes the lengths');
+	cmp_ok($later, '<=', $pages + 10, 'no room: a later one does not');
+	chmod $mode, $dir;
+	$full->stop;
+}
 done_testing();

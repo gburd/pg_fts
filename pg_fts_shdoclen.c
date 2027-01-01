@@ -109,7 +109,7 @@ typedef struct BM25ShDoclenSlot
 	BM25ShDoclenState state;
 	int			builder_pid;	/* SHDL_BUILDING: who; a dead pid frees it */
 	dsm_handle	handle;			/* SHDL_READY: the pinned payload */
-	Size		size;
+	Size		size;			/* SHDL_FAILED for lack of room: the size wanted */
 	int			refcnt;			/* scans currently holding this copy */
 	uint64		last_used;		/* control->clock at last acquire (LRU) */
 	bool		retired;		/* its segment was freed: unpin at refcnt 0 */
@@ -659,6 +659,14 @@ shdl_do_publish(void *arg)
 	pub->size = dsm_segment_map_length(dseg);
 }
 
+/* There is no room to share arrays of this size: may a backend have its own? */
+static BM25ShDoclenGet
+shdl_no_room(Size size)
+{
+	return size > (Size) pg_fts_doclen_cache_mb * 1024 * 1024
+		? SHDL_GET_TOO_LARGE : SHDL_GET_NO_ROOM;
+}
+
 /*
  * Get the shared copy of one segment's slot arrays.  If `build`, build and publish
  * it if no backend has yet.  If that gives SHDL_GET_COPY, *base / *byte / *minblk
@@ -725,9 +733,11 @@ shdl_get(Relation index, const BM25SegMeta *seg, Size limit, bool build,
 			!TimestampDifferenceExceeds(s->failed_at, GetCurrentTimestamp(),
 										BM25_SHDOCLEN_RETRY_MS))
 		{
+			Size		size = s->size;
+
 			s->last_used = ++c->clock;
 			LWLockRelease(&c->lock);
-			return too_large ? SHDL_GET_TOO_LARGE : SHDL_GET_NO_ROOM;
+			return too_large ? SHDL_GET_TOO_LARGE : shdl_no_room(size);
 		}
 		(void) shdl_free_slot(s);
 		i = BM25_SHDOCLEN_SLOTS;
@@ -807,6 +817,7 @@ shdl_get(Relation index, const BM25SegMeta *seg, Size limit, bool build,
 			PG_RE_THROW();
 		}
 		PG_END_TRY();
+		pub.size = (Size) pub.nblk * sizeof(uint32) + pub.nslot;
 		if (pub.built && !shdl_try(shdl_do_publish, &pub))
 			pub.p = NULL;		/* no DSM: the arrays are discarded below */
 		if (pub.base)
@@ -834,12 +845,13 @@ shdl_get(Relation index, const BM25SegMeta *seg, Size limit, bool build,
 		{
 			c->slots[slot].state = SHDL_FAILED;
 			c->slots[slot].too_large_for = pub.built ? 0 : limit;
+			c->slots[slot].size = pub.size;
 			c->slots[slot].failed_at = GetCurrentTimestamp();
 			c->slots[slot].last_used = ++c->clock;
 		}
 		LWLockRelease(&c->lock);
 		if (p == NULL)
-			return pub.built ? SHDL_GET_NO_ROOM : SHDL_GET_TOO_LARGE;
+			return pub.built ? shdl_no_room(pub.size) : SHDL_GET_TOO_LARGE;
 		shdl_remember(slot, handle);
 		shdl_remember_map(slot, handle);
 	}
