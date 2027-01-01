@@ -2530,7 +2530,7 @@ bm25_write_doclen_sidecar(Relation index, DoclenCollector *c)
  * A resident, decoded copy of one segment's sidecar: ascending docids and their
  * quantized length bytes.  Loaded ONCE per (segment, scan) -- like tombstones
  * -- then binary-searched per scored posting.  Callers that need a doc's exact
- * length (scoring, merge) use bm25_doclen_lookup.
+ * length (scoring, merge) use bm25_doclen_lookup_from.
  */
 typedef struct BM25Doclens
 {
@@ -2671,28 +2671,8 @@ bm25_doclens_free(BM25Doclens *d)
 
 /* Exact per-doc length for a docid from the resident sidecar, or 0 if absent
  * (a v3 segment's empty map, or a docid not in the sidecar -- caller falls back
- * to the inline posting doclen).  Binary search over ascending docids. */
-static inline uint32
-bm25_doclen_lookup(const BM25Doclens *d, uint64 docid)
-{
-	int			lo = 0,
-				hi = d->n - 1;
-
-	while (lo <= hi)
-	{
-		int			mid = (lo + hi) >> 1;
-
-		if (d->docids[mid] < docid)
-			lo = mid + 1;
-		else if (d->docids[mid] > docid)
-			hi = mid - 1;
-		else
-			return fts_byte_to_doclen(d->bytes[mid]);
-	}
-	return 0;
-}
-/* bm25_doclen_lookup for an ascending run of docids: gallop forward from
- * *hint (reset to 0 at the start of each run).  A merge looks up every
+ * to the inline posting doclen).  For an ascending run of docids: gallop forward
+ * from *hint (reset to 0 at the start of each run).  A merge looks up every
  * posting of every term, in docid order within a term; a full binary search
  * per posting was most of the merge loop's own time (1.11.0). */
 static inline uint32
