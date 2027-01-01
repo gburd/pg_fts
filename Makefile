@@ -28,7 +28,7 @@ DATA = pg_fts--1.19.0.sql pg_fts--0.2.0--0.2.1.sql pg_fts--0.2.1--0.2.2.sql pg_f
 PGFILEDESC = "pg_fts - full-text search with BM25 ranking"
 
 REGRESS = pg_fts unicode_fold idx_scan_stats limit_hint doclen_slots score_reuse wand_last_block dense_score phrase_gate shared_doclen ranked_exact pending_delete pending_reuse dict_dir first_statement scan_keys legal_proximity pending_rank pending_flush planner_cost vacuum_parallel vacuum_mem planner_pending planner_indexes bm25_dfs index_df_pending planner_partial ranked_empty_and ranked_driven_and count_partial long_positions bmw_block_end ranked_tombstones corpus_stats wide_filter_mem ranked_plan_order ranked_any_plan ranked_sources ranked_visibility ranked_negation index_privileges pattern_scan rescan_mem heap_last_offset term_too_long maintenance_edges empty_docs parallel_build_merge doc_io query_words trgm_regex cancel_calls ranked_phrase_mem phrase_pos_budget ranked_segments
-ISOLATION = bm25_concurrency bm25_cic bm25_vacuum_growth bm25_cic_planner bm25_recently_dead bm25_stats_ddl
+ISOLATION = bm25_concurrency bm25_cic bm25_vacuum_growth bm25_cic_planner bm25_recently_dead bm25_stats_ddl bm25_scan_restart
 TAP_TESTS = 1
 
 PG_CONFIG ?= pg_config

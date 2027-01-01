@@ -1,0 +1,37 @@
+Parsed test spec with 2 sessions
+
+starting permutation: w_lock r_wait r_ranked w_change w_unlock w_segments
+step w_lock: SELECT pg_advisory_lock(120);
+pg_advisory_lock
+----------------
+                
+(1 row)
+
+step r_wait: SET sr.wait = on;
+r: NOTICE:  reading "red green blue"
+step r_ranked: SELECT id FROM sr WHERE sr_doc(body) @@@ '"red green"'::ftsquery ORDER BY sr_doc(body) <=> '"red green"'::ftsquery LIMIT 5; <waiting ...>
+step w_change: INSERT INTO sr VALUES (2000, 'red green later'); SELECT fts_merge('sr_ix');
+fts_merge
+---------
+t        
+(1 row)
+
+step w_unlock: SELECT pg_advisory_unlock(120);
+pg_advisory_unlock
+------------------
+t                 
+(1 row)
+
+r: NOTICE:  reading "green then red"
+step r_ranked: <... completed>
+  id
+----
+1000
+(1 row)
+
+step w_segments: SELECT ndocs FROM fts_index_segments('sr_ix');
+ndocs
+-----
+  303
+(1 row)
+

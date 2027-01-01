@@ -620,6 +620,30 @@ bm25_read_meta_generation(Relation index)
 }
 
 /*
+ * Must a scan that read the directory at `generation` start again?  Only if a
+ * page it read can have been reused, which needs more than a changed directory:
+ * a freed page keeps its contents until bm25_page_recyclable() sees its free-time
+ * XID behind every snapshot, and truncation needs a lock that a scan blocks.
+ * So what an MVCC snapshot found in the directory stays readable, and complete
+ * for that snapshot.  Long queries beside writers depend on it: the directory
+ * can change several times a second.
+ *
+ * Replay on a standby reuses pages without asking the snapshots there.
+ */
+static bool
+bm25_scan_is_stale(Relation index, uint32 generation)
+{
+	if (ActiveSnapshotSet())
+	{
+		Snapshot	snap = GetActiveSnapshot();
+
+		if (snap->snapshot_type == SNAPSHOT_MVCC && !snap->takenDuringRecovery)
+			return false;
+	}
+	return bm25_read_meta_generation(index) != generation;
+}
+
+/*
  * Use a segment's sparse block index to find the single dictionary page that
  * could contain `term`: the last index entry whose term <= target.  Returns
  * that page's block number, or `dictstart` if the segment has no block index
@@ -2295,7 +2319,7 @@ bm25_rank_stats(List *indexes, FtsQuery q, FtsRankStats *rs, int *waits)
 		leaf = bm25_open_for_stats(lfirst_oid(lc), waits);
 		if (leaf == NULL)
 			continue;
-		/* again if a merge replaced the segments while they were read */
+		/* again if the segments' pages were reused while they were read */
 		for (;;)
 		{
 			CHECK_FOR_INTERRUPTS();
@@ -2303,7 +2327,7 @@ bm25_rank_stats(List *indexes, FtsQuery q, FtsRankStats *rs, int *waits)
 			/* a cache for each of many indexes would cost more than it saves */
 			leafdf = bm25_rank_df(leaf, &meta, rs->terms, rs->lens, rs->nterms,
 								  list_length(leaves) == 1 ? bm25_doclendir_cache(leaf, &meta) : NULL);
-			if (bm25_read_meta_generation(leaf) == meta.generation)
+			if (!bm25_scan_is_stale(leaf, meta.generation))
 				break;
 			pfree(leafdf);
 		}
@@ -3937,15 +3961,15 @@ collect_retry:
 		tidset_sort_uniq(&acc);
 	}
 	/*
-	 * Concurrency guard: if the segment directory changed while we were reading
-	 * (a concurrent merge/vacuum/bulkdelete may have freed + recycled pages we
-	 * read from a now-stale segment descriptor), our result may be a stale read.
+	 * Concurrency guard: if a concurrent merge/vacuum/bulkdelete may have freed +
+	 * recycled pages we read from a now-stale segment descriptor
+	 * (bm25_scan_is_stale), our result may be a stale read.
 	 * Discard it and redo from a fresh snapshot.  Bounded so a pathological
 	 * merge storm can't spin forever; after the cap we proceed with the last
 	 * result (still no worse than the pre-fix behavior, and merges are rare
 	 * relative to a scan).
 	 */
-	if (bm25_read_meta_generation(index) != gen0 && gen_retries++ < 10)
+	if (bm25_scan_is_stale(index, gen0) && gen_retries++ < 10)
 	{
 		if (acc.tids)
 			pfree(acc.tids);
@@ -4477,7 +4501,7 @@ fts_index_df(PG_FUNCTION_ARGS)
 		}
 		if (pdf)
 			pfree(pdf);
-	} while (bm25_read_meta_generation(index) != gen0 && retries++ < 10);
+	} while (bm25_scan_is_stale(index, gen0) && retries++ < 10);
 	index_close(index, AccessShareLock);
 
 	result = construct_array(elems, nterms, FLOAT8OID, 8, true, 'd');
@@ -7813,8 +7837,8 @@ bm25_topk_visible(Relation index, FtsQuery q, const FtsRankStats *rs, int k,
 		 * Candidate generation reads segment pages under only per-page SHARE
 		 * locks off a metapage snapshot; a concurrent merge/vacuum can free +
 		 * recycle those pages mid-scan (the A1 race).  Bracket it with the
-		 * directory generation: if it moved, discard the candidates and redo
-		 * from a fresh snapshot (bounded).  The subsequent MVCC visibility
+		 * directory generation: if that makes it stale (bm25_scan_is_stale),
+		 * discard the candidates and redo from a fresh snapshot (bounded).  The subsequent MVCC visibility
 		 * loop reads the heap, not the index, so it needs no guard.  After the
 		 * cap, keep the last attempt's candidates, as bm25_collect_matches
 		 * does.  Until 1.14.3 the last failed attempt freed them and left
@@ -7826,7 +7850,7 @@ bm25_topk_visible(Relation index, FtsQuery q, const FtsRankStats *rs, int k,
 		{
 			gen0 = bm25_read_meta_generation(index);
 			ncand = bm25_topk_candidates_range(index, q, rs, wantk, 0, UINT64_MAX, &cand);
-			if (bm25_read_meta_generation(index) == gen0 || gen_retries++ >= 10)
+			if (!bm25_scan_is_stale(index, gen0) || gen_retries++ >= 10)
 				break;
 			if (cand)
 				pfree(cand);
