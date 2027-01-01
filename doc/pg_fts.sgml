@@ -1238,14 +1238,15 @@ SELECT count(*) FROM (
     <term><varname>pg_fts.bestfirst</varname> (<type>boolean</type>, default on)</term>
     <listitem>
      <para>
-      A ranked query on a single term, an <literal>AND</literal> of terms, or a
-      phrase reads the score bound of each 128-document block first and visits
-      blocks best first, stopping as soon as no remaining block can beat the
-      k-th result.  A top-10 for a term in 735,000 documents visits about 30
-      blocks.  For <literal>AND</literal> and phrases the blocks of the rarest
-      term are visited and the other terms are looked up.  Results are
+      A ranked query reads the score bound of each 128-document block of its
+      terms first.  For a single term it visits blocks best first, stopping as
+      soon as no remaining block can beat the k-th result: a top-10 for a term
+      in 735,000 documents visits about 30 blocks.  For several terms it visits
+      the most promising ranges of documents first and then the other ranges,
+      skipping those whose bounds cannot beat the k-th result.  Results are
       identical either way; <literal>off</literal> uses document-order
-      traversal (block-max WAND, or the exhaustive scoring below).
+      traversal (block-max WAND, MaxScore for four or more terms, or the
+      exhaustive scoring below).
      </para>
     </listitem>
    </varlistentry>

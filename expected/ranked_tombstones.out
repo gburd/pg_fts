@@ -61,8 +61,7 @@ BEGIN
            ORDER BY sc DESC, id LIMIT k) y;
   RETURN r;
 END $$;
--- one term (best-first), a pure AND (conjunctive best-first, conj_position), a
--- two-term OR (block-max WAND), a three-term AND
+-- one term (best-first), and ANDs and an OR (fts_search_windows)
 SELECT q, k, length(o) > 0 AS nonempty, pg_temp.topk(q, k) = o AS same_as_oracle,
        pg_temp.walk(q, k) = o AS walk_same_as_oracle
   FROM (SELECT q, k, pg_temp.oracle(q, k) AS o

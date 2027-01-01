@@ -425,6 +425,59 @@ foreach my $width (9, 64)
 }
 
 # ---------------------------------------------------------------------------
+# A posting block whose first docid is not above the previous block's.  Ranked
+# queries over several terms cut the docids into windows at these numbers; out of
+# order they gave a window more blocks than it has room for, or no end.  Now the
+# query takes the docid-order walk.
+# ---------------------------------------------------------------------------
+foreach my $case ([ 'low', 0 ], [ 'high', 30 ])
+{
+	my ($name, $from) = @$case;
+	$node->stop;
+	my $hit = 0;
+	{
+		open(my $fh, '+<:raw', $abs4) or die "open $abs4: $!";
+		my $size = -s $fh;
+		my @first;
+		for (my $base = 0; $base + BLCKSZ <= $size && !@first; $base += BLCKSZ)
+		{
+			my $page;
+			sysseek($fh, $base, 0) or die;
+			sysread($fh, $page, BLCKSZ) == BLCKSZ or die;
+			next unless unpack('v', substr($page, OPAQUE_FLAGS_OFF, 2)) & BM25_POSTING;
+			# the first 40 blocks are alpha's; remember where each one's first docid is
+			for (my $off = CONTENT_START; $off + 28 <= unpack('v', substr($page, 12, 2));)
+			{
+				my ($cnt, $mtf, $mdl, $hi, $lo, $bytelen, $posb) = unpack('V7', substr($page, $off, 28));
+				last if $cnt == 0;
+				push @first, [ $base + $off + 12, $hi, $lo ];
+				$off = ($off + 28 + $bytelen + $posb + 7) & ~7;
+			}
+		}
+		if (@first > $from && @first > 4)
+		{
+			my ($hi, $lo) = @{ $first[$from] }[ 1, 2 ];
+			sysseek($fh, $first[3][0], 0) or die;
+			syswrite($fh, pack('V2', $hi, $lo)) == 8 or die;
+			$hit = 1;
+		}
+		close $fh;
+	}
+	ok($hit, "first docid $name: corrupted the header of alpha's fourth block");
+	$node->start;
+	foreach my $query ('alpha | beta1', 'alpha | beta1 | beta2 | beta3 | beta4', 'alpha & beta1')
+	{
+		my ($rc, $out) = $node->psql('postgres', "SET statement_timeout = '20s'; $q "
+			  . "SELECT count(*) > 0 FROM (SELECT id FROM wb WHERE d \@\@\@ '$query'::ftsquery"
+			  . " ORDER BY d <=> '$query'::ftsquery LIMIT 10) s");
+		is("$rc $out", '0 t', "first docid $name: $query returns rows");
+	}
+	is($node->safe_psql('postgres', 'SELECT 1'), 1, "first docid $name: the server is still up");
+	$node->safe_psql('postgres', 'REINDEX INDEX wb_fts');
+	$abs4 = $node->data_dir . '/' . $node->safe_psql('postgres', "SELECT pg_relation_filepath('wb_fts')");
+}
+
+# ---------------------------------------------------------------------------
 # A segment with two-column postings and no doclen sidecar: what 1.5.0-1.5.2's
 # merge wrote (CHANGELOG 1.5.3).  The ranked loader took the column count from
 # the segment (no sidecar => three columns) and read a "doclen" past the copied

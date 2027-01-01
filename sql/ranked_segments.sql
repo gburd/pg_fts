@@ -54,17 +54,24 @@ END $$;
 VACUUM ANALYZE rs;
 SELECT count(*) > 1 AS several, max(ndocs) > 39000 AS one_large FROM fts_index_segments('rs_ix');
 SELECT sum(rs_reads(q)) > 0 AS warm FROM rs_q;
+-- the reads are about the docid-order walks, the rows about both kinds
+SET pg_fts.bestfirst = off;
 CREATE TABLE rs_many AS SELECT q, rs_reads(q) AS reads FROM rs_q;
-CREATE TABLE rs_top_many AS SELECT * FROM rs_top;
+CREATE TABLE rs_top_many AS SELECT 'docid order' AS walk, * FROM rs_top;
+RESET pg_fts.bestfirst;
+INSERT INTO rs_top_many SELECT 'windows', * FROM rs_top;
 
 SELECT fts_merge('rs_ix');
 SELECT count(*) AS segments FROM fts_index_segments('rs_ix');
 SELECT sum(rs_reads(q)) > 0 AS warm FROM rs_q;
 -- each small segment costs a few reads of its own
+SET pg_fts.bestfirst = off;
 SELECT q, m.reads <= rs_reads(q) + 60 AS skips_as_much FROM rs_many m
 WHERE q ~ '^r1' ORDER BY q COLLATE "C";
-SELECT count(*) AS rows, count(*) FILTER (WHERE m.id IS DISTINCT FROM o.id OR m.dist IS DISTINCT FROM o.dist) AS differ
-FROM rs_top_many m FULL JOIN rs_top o USING (q, n);
+RESET pg_fts.bestfirst;
+SELECT walk, count(*) AS rows, count(*) FILTER (WHERE m.id IS DISTINCT FROM o.id OR m.dist IS DISTINCT FROM o.dist) AS differ
+FROM rs_top_many m FULL JOIN (SELECT walk, o.* FROM rs_top o, (VALUES ('docid order'), ('windows')) v(walk)) o USING (walk, q, n)
+GROUP BY walk ORDER BY walk;
 
 DROP VIEW rs_top;
 DROP TABLE rs, rs_q, rs_many, rs_top_many;

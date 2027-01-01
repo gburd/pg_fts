@@ -2617,8 +2617,8 @@ _PG_init(void)
 							PGC_USERSET, GUC_UNIT_MB, NULL, NULL, NULL);
 
 	DefineCustomBoolVariable("pg_fts.bestfirst",
-							 "Single-term, AND and phrase ranked queries visit posting blocks in descending score-bound order and stop as soon as no remaining block can enter the top-k.",
-							 "Results are identical; off uses the docid-order paths (block-max WAND, or exhaustive scoring above pg_fts.dense_score_min_df).",
+							 "Ranked queries read the score bounds of all posting blocks first and visit the most promising ones first, skipping those that cannot enter the top-k.",
+							 "Results are identical; off uses the docid-order paths (block-max WAND, MaxScore, or exhaustive scoring above pg_fts.dense_score_min_df).",
 							 &pg_fts_bestfirst,
 							 true,
 							 PGC_USERSET, 0, NULL, NULL, NULL);

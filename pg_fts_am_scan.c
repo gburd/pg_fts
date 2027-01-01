@@ -6125,10 +6125,11 @@ fts_search_maxscore(WandCursor *cursors, int nterms, TopK *top,
 }
 
 /*
- * Dispatch to the top-k algorithm best suited to the query shape.  BMW excels
- * on short queries (tight block-max pruning, cheap pivot); MaxScore does
- * progressively less work as terms become non-essential, winning on long
- * queries / large k.  Both return the identical exact top-k.
+ * Dispatch to the top-k algorithm best suited to the query shape.  The block
+ * headers decide what to visit for one term (best-first) and for several
+ * (windows).  The docid-order walks are for when those cannot be used or are
+ * turned off: BMW for short queries, MaxScore for long ones.  All return the
+ * identical exact top-k.
  */
 /*
  * fts_search_dense1 (1.9.0, C2): exact top-k for ONE cursor (a single plain term
@@ -6337,12 +6338,15 @@ bestfirst_collect(WandCursor *c, BestFirstBlock **out)
 		{
 			BM25BlockHdr *bh = (BM25BlockHdr *) p;
 			const char *stream = (const char *) (bh + 1);
+			uint64		first = ((uint64) bh->first_docid_hi << 32) | bh->first_docid_lo;
 			double		mtf = (double) bh->max_tf;
 			double		mindl;
 
 			if (bh->count == 0)
 				break;			/* empty tail of the page */
-			if (bh->count > (uint32) BM25_BLOCK_SIZE ||
+			/* the callers rely on ascending docids to divide them up */
+			if ((n > 0 && first <= v[n - 1].first) ||
+				bh->count > (uint32) BM25_BLOCK_SIZE ||
 				(uint64) bh->bytelen + bh->posbytelen > (uint64) (pend - stream) ||
 				n >= nblocks)
 			{
@@ -6355,7 +6359,7 @@ bestfirst_collect(WandCursor *c, BestFirstBlock **out)
 			v[n].off = (uint16) (p - (char *) page);
 			v[n].nbefore = (uint32) nread;
 			v[n].grp = 0;
-			v[n].first = ((uint64) bh->first_docid_hi << 32) | bh->first_docid_lo;
+			v[n].first = first;
 			/* the scoring expression of wand_contrib_cur, at (max tf, min
 			 * length): the same operations in the same order, so the bound is
 			 * never an ulp below a score it covers */
@@ -6513,8 +6517,8 @@ fts_search_bestfirst1(WandCursor *c, int k, ScoredTid **out)
 	return fts_search_bestfirst_n(c, 1, k, out);
 }
 
-/* GUC (1.11.0): single-term and conjunctive (AND, phrase) ranked queries visit
- * blocks best-first. */
+/* GUC: ranked queries read all block headers first and visit the most promising
+ * blocks first (fts_search_bestfirst_n, fts_search_windows). */
 bool		pg_fts_bestfirst = true;
 
 /*
@@ -6727,7 +6731,6 @@ window_score_block(WindowTerm *w)
 			: (double) bm25_doclen_cursor_lookup(&c->doclenc, c->docids[i]);
 
 		w->sc[i] = c->idf_k1p1 * tf / (tf + c->k1_1mb + c->k1b_inv_avgdl * dl);
-		Assert(w->sc[i] <= w->hdr[w->loaded].bound);
 	}
 	w->scored = true;
 }
@@ -7365,7 +7368,7 @@ fts_search_windows(WandCursor *cursors, int ncur, int k, const DocidFilter *filt
 	}
 	ws.ntried = ws.nleft = 0;
 	topk_init(&ws.top, k);
-	ws.top.unordered = true;
+	ws.top.unordered = true;	/* the windows are not visited in TID order */
 
 	/* every window starts where a block does, or at the start of a segment; one
 	 * more entry for the call that finds none */

@@ -81,7 +81,7 @@ the CHANGELOG under 1.16.0:
 
 - The real cursor's page decode under the traversals: `traversal_harness.c` models it,
   `ondisk_harness.c` proves its guards.
-- `fts_search_bestfirst_n`, `fts_search_and_bestfirst`, `fts_search_driven` and the
+- `fts_search_bestfirst_n`, `fts_search_windows` and the
   dense path; phrase and NEAR evaluation; the analyzers; MVCC and the planner.
 - The shared-doclen harness is a model: if the transitions in `pg_fts_shdoclen.c`
   change, it must change with them (it says so at the top).
