@@ -7591,6 +7591,17 @@ bm25_topk_candidates_range(Relation index, FtsQuery q, const FtsRankStats *rs,
 		}
 	}
 
+	/*
+	 * relcache page directory over the v4 doclen sidecars (built once per backend,
+	 * keyed by meta.generation); NULL if no v4 sidecar segment exists.  Not before
+	 * bm25_collect_exact above: it evaluates the index expression, and an
+	 * invalidation that arrives meanwhile frees the directory.
+	 */
+	doclendir = bm25_doclendir_cache(index, &meta);
+	if (doclendir != NULL)
+		doclenres = (BM25DoclenResident *)
+			palloc0(sizeof(BM25DoclenResident) * Max((int) meta.nsegments, 1));
+
 	/* up to one cursor per (term, segment) */
 	cursors = (WandCursor *) palloc(Max(nterms * Max((int) meta.nsegments, 1), 1) *	/* alloc-ok: query terms x <=128 segments */
 									sizeof(WandCursor));

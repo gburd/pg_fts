@@ -224,3 +224,49 @@ RESET enable_seqscan;
 RESET enable_bitmapscan;
 DROP TABLE me_own;
 DROP FUNCTION me_doc(text);
+-- the index expression makes the backend drop what it caches about the index,
+-- while a ranked phrase scan is in its recheck.  The scan went on with the freed
+-- memory: wrong documents came first, and a smaller table crashed the server.
+CREATE FUNCTION me_analyze() RETURNS void LANGUAGE plpgsql AS $$
+BEGIN
+  INSERT INTO me_inval SELECT g, 'blue' FROM generate_series(1, 500) g;
+  ANALYZE me_inval;
+END $$;
+CREATE FUNCTION me_doc(t text) RETURNS ftsdoc LANGUAGE plpgsql IMMUTABLE AS $$
+BEGIN
+  IF current_setting('me.fire', true) = 'on' THEN
+    PERFORM set_config('me.fire', 'off', false);
+    PERFORM me_analyze();
+  END IF;
+  RETURN public.to_ftsdoc('simple', t);
+END $$;
+CREATE TABLE me_inval (id int, body text) WITH (autovacuum_enabled = off);
+INSERT INTO me_inval SELECT g, 'red green w' || g || repeat(' y', g % 9) FROM generate_series(1, 5000) g;
+CREATE INDEX me_inval_ix ON me_inval USING fts (me_doc(body));
+SET enable_seqscan = off;
+SET enable_bitmapscan = off;
+SELECT count(*), sum(id) FROM (SELECT id FROM me_inval
+  WHERE me_doc(body) @@@ '"red green"'::ftsquery ORDER BY me_doc(body) <=> '"red green"'::ftsquery LIMIT 50) s;
+ count |  sum  
+-------+-------
+    50 | 11475
+(1 row)
+
+SET me.fire = 'on';
+SELECT count(*), sum(id) FROM (SELECT id FROM me_inval
+  WHERE me_doc(body) @@@ '"red green"'::ftsquery ORDER BY me_doc(body) <=> '"red green"'::ftsquery LIMIT 50) s;
+ count |  sum  
+-------+-------
+    50 | 11475
+(1 row)
+
+SHOW me.fire;
+ me.fire 
+---------
+ off
+(1 row)
+
+RESET enable_seqscan;
+RESET enable_bitmapscan;
+DROP TABLE me_inval;
+DROP FUNCTION me_doc(text), me_analyze();
