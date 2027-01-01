@@ -4286,13 +4286,13 @@ bm25_meta_add_segment(Relation index, const BM25SegMeta *seg, BM25PendingClear *
 }
 
 /* forward decl: bounded merge that reduces the live segment count */
-static void bm25_merge_segments(Relation index);
+static void bm25_merge_segments(Relation index, bool inserting);
 static bool bm25_merge_all(Relation index, bool try_parallel, bool one_pass);
 /* maintenance serialization (defined in the vacuum/merge section below) */
 static inline void bm25_maintenance_lock(Relation index);
 static inline void bm25_assert_merge_serialized(Relation index);
 static inline bool bm25_maintenance_lock_conditional(Relation index);
-static bool bm25_flush_pending(Relation index);
+static bool bm25_flush_pending(Relation index, bool inserting);
 static inline void bm25_maintenance_unlock(Relation index);
 
 /*
@@ -4310,6 +4310,7 @@ static void
 bm25_add_segment_with_room(Relation index, const BM25SegMeta *seg, BM25PendingClear *pc)
 {
 	int			try;
+	volatile bool added = false;	/* set inside PG_TRY */
 
 	if (bm25_meta_add_segment(index, seg, pc))
 		return;
@@ -4317,7 +4318,8 @@ bm25_add_segment_with_room(Relation index, const BM25SegMeta *seg, BM25PendingCl
 	for (try = 0; try < BM25_MAX_SEGMENTS; try++)
 	{
 		/*
-		 * Bounded-fan-in leveled merge first (cheapest); if that did not free a
+		 * Look again first: whoever held the mutex until now was merging.  Then
+		 * the bounded-fan-in leveled merge (cheapest); if that did not free a
 		 * slot in time (a concurrent flush refilled it, or every level was at
 		 * capacity so the leveled selector picked a small batch), fall back to
 		 * the smallest-first collapse, which always reduces the count while any
@@ -4338,8 +4340,11 @@ bm25_add_segment_with_room(Relation index, const BM25SegMeta *seg, BM25PendingCl
 		bm25_maintenance_lock(index);
 		PG_TRY();
 		{
-			if ((try & 1) == 0)
-				bm25_merge_segments(index);
+			added = bm25_meta_add_segment(index, seg, pc);
+			if (added)
+				;
+			else if ((try & 1) == 0)
+				bm25_merge_segments(index, true);
 			else
 				bm25_merge_all(index, false, false);
 		}
@@ -4348,7 +4353,7 @@ bm25_add_segment_with_room(Relation index, const BM25SegMeta *seg, BM25PendingCl
 			bm25_maintenance_unlock(index);
 		}
 		PG_END_TRY();
-		if (bm25_meta_add_segment(index, seg, pc))
+		if (added || bm25_meta_add_segment(index, seg, pc))
 			return;
 	}
 
@@ -5535,6 +5540,15 @@ bm25_reclaim_unreachable(Relation index)
 #define BM25_MERGE_FANOUT 8			/* runs per level before it compacts + promotes */
 #define BM25_MAX_LEVELS 24			/* FANOUT^24 = 8^24 docs -- far beyond any real corpus */
 
+/*
+ * The highest level an inserting backend merges: segments of under 262,144
+ * documents.  While a merge runs nobody else can flush or merge, and once the
+ * directory is full every insert of a large document waits for it.  Flushes of
+ * the pending list land below this level, so their segments do not pile up
+ * between two VACUUMs, which merge the levels above.
+ */
+#define BM25_INSERT_MERGE_LEVEL 5
+
 /* Derive a segment's level from its live doc count (level 0 = smallest). */
 static int
 bm25_seg_level(double livesize)
@@ -5801,7 +5815,7 @@ typedef struct BM25MergeShared
 }			BM25MergeShared;
 
 static void bm25_merge_one_group(Relation index, BM25MergeShared *ms, int g);
-static void bm25_merge_segments(Relation index);	/* size-tiered LSM merge (defined below) */
+static void bm25_merge_segments(Relation index, bool inserting);	/* size-tiered LSM merge (defined below) */
 
 PGDLLEXPORT void bm25_parallel_merge_main(dsm_segment *seg, shm_toc *toc);
 
@@ -6262,7 +6276,7 @@ bm25_build_finalize(Relation index)
 	}
 	else
 	{
-		bm25_merge_segments(index);
+		bm25_merge_segments(index, false);
 		nseg = bm25_nsegments(index);
 		elog(LOG, "pg_fts build: index \"%s\": leaving %d size-tiered segments (%lu MB > collapse cap %d MB); run fts_merge('%s') to collapse to one",
 			 RelationGetRelationName(index), nseg, (unsigned long) sizemb,
@@ -6833,8 +6847,14 @@ bm25_vacuum_compact(Relation index)
 	return didwork;
 }
 
+/*
+ * Leveled compaction.  With `inserting` the caller is a backend that came to
+ * store a document: it merges only small segments (BM25_INSERT_MERGE_LEVEL),
+ * unless the directory is half full, so that it fills up only if nothing else
+ * merges.
+ */
 static void
-bm25_merge_segments(Relation index)
+bm25_merge_segments(Relation index, bool inserting)
 {
 	int			guard;
 	BM25AllocCtx prev_alloc;
@@ -6892,6 +6912,7 @@ bm25_merge_segments(Relation index)
 		uint32		nsel = 0;
 		int			lvlcount[BM25_MAX_LEVELS];
 		int			target = -1;
+		int			nlevels = inserting ? BM25_INSERT_MERGE_LEVEL + 1 : BM25_MAX_LEVELS;
 		uint32		i;
 
 		{
@@ -6915,7 +6936,8 @@ bm25_merge_segments(Relation index)
 
 		/* lowest level that is over capacity (>= FANOUT runs) is compacted first */
 		for (i = 0; i < BM25_MAX_LEVELS; i++)
-			if (lvlcount[i] >= BM25_MERGE_FANOUT)
+			if (lvlcount[i] >= BM25_MERGE_FANOUT &&
+				((int) i < nlevels || meta.nsegments >= BM25_MAX_SEGMENTS / 2))
 			{
 				target = (int) i;
 				break;
@@ -6925,10 +6947,11 @@ bm25_merge_segments(Relation index)
 		 * If no level is over capacity but the total count still exceeds the
 		 * budget, compact the lowest level that has >= 2 runs -- this bounds the
 		 * live segment count (query cost) without ever selecting more than one
-		 * level's worth (bounded fan-in).
+		 * level's worth (bounded fan-in).  Not for large segments on insert: two
+		 * of 20 million documents were rewritten there to get from 9 to 8.
 		 */
 		if (target < 0 && meta.nsegments > BM25_MERGE_THRESHOLD)
-			for (i = 0; i < BM25_MAX_LEVELS; i++)
+			for (i = 0; (int) i < nlevels; i++)
 				if (lvlcount[i] >= 2)
 				{
 					target = (int) i;
@@ -7594,7 +7617,7 @@ bm25_insert_oversized_as_segment(Relation index, FtsDoc doc, ItemPointer tid)
 	{
 		PG_TRY();
 		{
-			bm25_merge_segments(index);
+			bm25_merge_segments(index, true);
 		}
 		PG_FINALLY();
 		{
@@ -7630,9 +7653,9 @@ bm25_insert_flush_pending(Relation index)
 		return;
 	PG_TRY();
 	{
-		(void) bm25_flush_pending(index);
+		(void) bm25_flush_pending(index, true);
 		if (bm25_pending_segments_worth_merging(index))
-			bm25_merge_segments(index);
+			bm25_merge_segments(index, true);
 	}
 	PG_FINALLY();
 	{
@@ -7910,7 +7933,7 @@ bm25_maintenance_unlock(Relation index)
  * a flush happened.
  */
 static bool
-bm25_flush_pending(Relation index)
+bm25_flush_pending(Relation index, bool inserting)
 {
 	BM25MetaPageData meta;
 	BM25BuildState bs;
@@ -8107,7 +8130,7 @@ bm25_flush_pending(Relation index)
 	MemoryContextDelete(bs.ctx);
 
 	/* keep the segment count bounded (query cost is O(nsegments) per term) */
-	bm25_merge_segments(index);
+	bm25_merge_segments(index, inserting);
 	return true;
 }
 
@@ -8495,7 +8518,7 @@ bm25_bulkdelete(IndexVacuumInfo *info, IndexBulkDeleteResult *stats,
 	 * release.  Flushed here, they are ordinary segment postings that this
 	 * pass tombstones.  Same flush vacuumcleanup runs, under the same lock.
 	 */
-	(void) bm25_flush_pending(index);
+	(void) bm25_flush_pending(index, false);
 	{
 		Buffer		mb = bm25_readbuf(index, BM25_METAPAGE_BLKNO);
 
@@ -8914,8 +8937,8 @@ bm25_vacuumcleanup(IndexVacuumInfo *info, IndexBulkDeleteResult *stats)
 		bm25_maintenance_lock(info->index);
 		PG_TRY();
 		{
-			(void) bm25_flush_pending(info->index);
-			bm25_merge_segments(info->index);
+			(void) bm25_flush_pending(info->index, false);
+			bm25_merge_segments(info->index, false);
 			/* not in a parallel VACUUM, which cannot truncate (bm25_truncate_lock):
 			 * the rewrite would only grow the file */
 			if (!IsInParallelMode())
@@ -9056,7 +9079,7 @@ fts_merge(PG_FUNCTION_ARGS)
 	bm25_maintenance_lock(index);
 	PG_TRY();
 	{
-		done = bm25_flush_pending(index);
+		done = bm25_flush_pending(index, false);
 		/*
 		 * Also compact the segment directory to a single optimal segment.  This is
 		 * what makes fts_merge() an explicit "optimize now": after a parallel build
@@ -9111,7 +9134,7 @@ fts_vacuum(PG_FUNCTION_ARGS)
 	bm25_maintenance_lock(index);
 	PG_TRY();
 	{
-		done = bm25_flush_pending(index);
+		done = bm25_flush_pending(index, false);
 		bm25_reclaim_unreachable(index);
 		if (bm25_vacuum_compact(index))
 			done = true;

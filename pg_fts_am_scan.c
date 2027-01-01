@@ -628,7 +628,8 @@ bm25_read_meta_generation(Relation index)
  * for that snapshot.  Long queries beside writers depend on it: the directory
  * can change several times a second.
  *
- * Replay on a standby reuses pages without asking the snapshots there.
+ * Replay on a standby reuses pages without asking the snapshots there, so a
+ * snapshot taken during recovery does not count.
  */
 static bool
 bm25_scan_is_stale(Relation index, uint32 generation)
