@@ -7354,9 +7354,6 @@ bm25_topk_add_pending(Relation index, FtsQuery q, const BM25MetaPageData *meta,
 	PendingRank pr;
 	ScoredTid  *merged;
 	int			n;
-#ifdef USE_ASSERT_CHECKING
-	int			i;
-#endif
 
 	memset(&pr, 0, sizeof(pr));
 	pr.rs = rs;
@@ -7372,17 +7369,11 @@ bm25_topk_add_pending(Relation index, FtsQuery q, const BM25MetaPageData *meta,
 	memcpy(merged + ncand, pr.hits, (Size) pr.nhits * sizeof(ScoredTid));
 	n = ncand + pr.nhits;
 	sort_scored_desc(merged, n);
-	/* a reused heap slot can be both a tombstoned segment posting and a live
-	 * pending doc; the cursors skip tombstoned postings, so no TID repeats */
-#ifdef USE_ASSERT_CHECKING
-	for (i = 0; i < n; i++)
-	{
-		int			j;
-
-		for (j = i + 1; j < n; j++)
-			Assert(!ItemPointerEquals(&merged[i].tid, &merged[j].tid));
-	}
-#endif
+	/*
+	 * A TID can come from both: a row that was dead to everyone, whose heap slot a
+	 * VACUUM freed and a new row took after this scan read the directory, which
+	 * does not list the tombstone yet.  The snapshot sees neither of the two.
+	 */
 	if (cand)
 		pfree(cand);
 	pfree(pr.hits);
@@ -7912,6 +7903,21 @@ bm25_topk_visible(Relation index, FtsQuery q, const FtsRankStats *rs, int k,
 		table_close(heap, AccessShareLock);
 		if (cand)
 			pfree(cand);
+#ifdef USE_ASSERT_CHECKING
+		/* no visible row twice, see bm25_topk_add_pending */
+		if (nvis > 0)
+		{
+			TidSet		seen;
+
+			seen.tids = (ItemPointerData *) FTS_ALLOC_MAYBE_HUGE((Size) nvis * sizeof(ItemPointerData));
+			for (i = 0; i < nvis; i++)
+				seen.tids[i] = results[i].tid;
+			seen.n = nvis;
+			tidset_sort_uniq(&seen);
+			Assert(seen.n == nvis);
+			pfree(seen.tids);
+		}
+#endif
 
 		if (nvis >= k || ncand < wantk || wantk == PG_INT32_MAX)
 			break;
