@@ -1,0 +1,27 @@
+cbmc 6.6.0 (cbmc-6.6.0)
+ok    page_data_end                      PASS as expected (0s)
+ok    docvalid                           PASS as expected (48s)
+ok    dict_walk                          PASS as expected (1s)
+ok    block_decode                       PASS as expected (56s)
+ok    load_block                         PASS as expected (1669s)
+ok    frontier_find                      PASS as expected (0s)
+ok    doclen_block                       PASS as expected (68s)
+ok    frontier_find TEETH (past the block) FAIL as expected (1s)
+        caught: [harness_frontier_find.assertion.2] line 394 a pair lies in its block: FAILURE
+ok    page_data_end TEETH (pd_lower)     FAIL as expected (0s)
+        caught: [bm25_page_data_end.pointer_arithmetic.29] line 174 pointer arithmetic: pointer outside object bounds in (char *)page + (signed long int)lower: FAILURE
+        caught: [harness_page_data_end.assertion.1] line 196 data end inside [contents, page + BLCKSZ]: FAILURE
+ok    block_decode TEETH (0.3.4 clamp)   FAIL as expected (54s)
+        caught: [bm25_for_bytelen.pointer_arithmetic.5] line 233 pointer arithmetic: pointer outside object bounds in buf + (signed long int)0: FAILURE
+        caught: [bm25_for_bytelen.pointer_dereference.5] line 233 dereference failure: pointer outside object bounds in buf[(signed long int)0]: FAILURE
+ok    block_decode TEETH (1.15.2 cols)   FAIL as expected (64s)
+        caught: [bm25_for_bytelen.pointer_dereference.5] line 233 dereference failure: pointer outside object bounds in buf[(signed long int)0]: FAILURE
+ok    dict_walk TEETH (1.15.2 ptr)       FAIL as expected (0s)
+        caught: [bm25_dict_entry_fits.pointer_arithmetic.5] line 241 pointer arithmetic: pointer outside object bounds in (const char *)de + (signed long int)20ul: FAILURE
+        caught: [bm25_dict_entry_fits.pointer_arithmetic.11] line 243 pointer relation: pointer outside object bounds in t: FAILURE
+ok    load_block TEETH (1.15.2)          FAIL as expected (220s)
+        caught: [bm25_for_bytelen.pointer_arithmetic.5] line 233 pointer arithmetic: pointer outside object bounds in buf + (signed long int)0: FAILURE
+        caught: [bm25_for_bytelen.pointer_dereference.5] line 233 dereference failure: pointer outside object bounds in buf[(signed long int)0]: FAILURE
+ok    doclen_block TEETH (1.15.2)        FAIL as expected (84s)
+        caught: [bm25_for_unpack.pointer_arithmetic.23] line 157 pointer arithmetic: pointer outside object bounds in bits + (signed long int)byte: FAILURE
+        caught: [bm25_for_unpack.pointer_arithmetic.41] line 157 pointer arithmetic: pointer outside object bounds in bits + (signed long int)byte: FAILURE

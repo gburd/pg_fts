@@ -1,0 +1,18 @@
+0	and_common	world & war
+1	or4_common	film | music | album | band
+2	and_common	united & states
+3	single	year
+4	and_rare	slovakia & hungary
+5	and_or	world & (war | battle)
+6	single	slovakia
+7	single	film
+8	or2_common	film | music
+9	or3_common	film | music | album
+10	and_common	year & world
+11	and_common	film & music
+12	and3	film & music & album
+13	or8_common	united | states | american | national | state | world | war | city
+14	or2_rare	slovakia | hungary
+15	and_not	world & !war
+16	single	photosynthesis
+17	or_rare	slovakia | year

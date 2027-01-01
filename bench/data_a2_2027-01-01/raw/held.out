@@ -1,0 +1,8 @@
+AB_DONE /nvme/bench/of3
+mem base16 ['the' | 'to' | 'a' | 'of' | 'and' | 'is' | 'in' | 'that'] 10 anon kB before 5044 0| anon kB after 5072 
+mem base16 ['people' | 'work' | 'time' | 'like' | 'use' | 'think' | 'make' | 'good' | 'get' | 'want' | 'way' | 'know' | 'thing' | 'need' | 'year'] 10 anon kB before 3708 10|15984903 anon kB after 3812 
+mem base16 ['people' & 'time'] 10 anon kB before 3700 10|2301526 anon kB after 4584 
+mem final16 ['the' | 'to' | 'a' | 'of' | 'and' | 'is' | 'in' | 'that'] 10 anon kB before 5044 0| anon kB after 5068 
+mem final16 ['people' | 'work' | 'time' | 'like' | 'use' | 'think' | 'make' | 'good' | 'get' | 'want' | 'way' | 'know' | 'thing' | 'need' | 'year'] 10 anon kB before 3708 10|15984903 anon kB after 7760 
+mem final16 ['people' & 'time'] 10 anon kB before 3700 10|2301526 anon kB after 4612 
+HELD_DONE

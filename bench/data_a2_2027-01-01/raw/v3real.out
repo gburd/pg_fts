@@ -1,0 +1,26 @@
+1.4.1
+metapage version written by 1.4.1:           3
+NOTICE:  version "1.4.1" of extension "pg_fts" is already installed
+extension now|1.4.1
+ERROR:  function fts_index_segments(unknown) does not exist
+LINE 1: ...ar then ' sidecar' else ' inline' end, ', ') from fts_index_...
+                                                             ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+v3 index, new library: 39|2743|0|0 (probes|rows|differ|counts differ), segments ; full blocks by extra bytes {0: 4505}
+ERROR:  function fts_index_segments(unknown) does not exist
+LINE 1: ...ar then ' sidecar' else ' inline' end, ', ') from fts_index_...
+                                                             ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+after delete and vacuum: 39|2743|0|0 (probes|rows|differ|counts differ), segments ; full blocks by extra bytes {5: 3487, 3: 103}
+ERROR:  function fts_index_segments(unknown) does not exist
+LINE 1: ...ar then ' sidecar' else ' inline' end, ', ') from fts_index_...
+                                                             ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+after a flush and with pending rows: 39|2743|0|0 (probes|rows|differ|counts differ), segments ; full blocks by extra bytes {5: 3898, 3: 116}
+ERROR:  function fts_index_segments(unknown) does not exist
+LINE 1: ...ar then ' sidecar' else ' inline' end, ', ') from fts_index_...
+                                                             ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+after merge and fts_vacuum: 39|2743|0|0 (probes|rows|differ|counts differ), segments ; full blocks by extra bytes {5: 4005, 3: 101}
+crashes: 0
+V3_DONE

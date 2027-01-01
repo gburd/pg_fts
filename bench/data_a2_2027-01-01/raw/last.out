@@ -1,0 +1,7 @@
+AB_DONE /nvme/bench/of4
+AB_DONE /nvme/bench/of5
+fuzz rc 0
+a/last.sh: line 8: cd: /nvme/bench/src_base/test/cbmc: No such file or directory
+cbmc ondisk /nvme/bench/src_base rc 127 0 s
+cbmc ondisk /nvme/a/src/pg_fts rc 0 2265 s
+LAST_DONE

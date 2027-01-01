@@ -1,0 +1,24 @@
+dae7d9ab8b06be4b9eb18239d2e88b84  /nvme/bench/so/final216.so
+713969d70be24d47ad80203d4af244ad  /nvme/bench/so/final232.so
+089ab35f8aacdbf7eaf08034ee0b31e4  /nvme/bench/so/final264.so
+1dd09d1ad4caf0879dc2ecfee433fa9f  /nvme/bench/so/h16.so
+21765d5237edf1e2a65e32828c4a1edb  /nvme/bench/so/h32.so
+ec8284c47b57b413ceaae40183c814f7  /nvme/bench/so/h64.so
+bb0 base16 hn build_s 72.388277802 size 968278016 segs 1
+bb0 base16 docs build_s 119.955579071 size 1453563904 segs 1
+bb1 final216 hn build_s 73.128479881 size 983990272 segs 1
+bb1 final216 docs build_s 122.270091186 size 1475346432 segs 1
+bb1 final216 hn build_s 73.082324732 size 983990272 segs 1
+bb1 final216 docs build_s 120.336915431 size 1475346432 segs 1
+bb0 base16 hn build_s 71.844346295 size 968278016 segs 1
+bb0 base16 docs build_s 123.055150059 size 1453563904 segs 1
+bb0 base16 hn build_s 72.688254709 size 968278016 segs 1
+bb0 base16 docs build_s 120.257484362 size 1453563904 segs 1
+bb1 final216 hn build_s 73.803603003 size 983990272 segs 1
+bb1 final216 docs build_s 121.335493111 size 1475346432 segs 1
+bb1 final216 hn build_s 72.887792063 size 983990272 segs 1
+bb1 final216 docs build_s 122.606956103 size 1475346432 segs 1
+bb0 base16 hn build_s 71.650016958 size 968278016 segs 1
+bb0 base16 docs build_s 118.827000744 size 1453563904 segs 1
+AB_DONE /nvme/bench/osingle2
+FIN2_DONE
