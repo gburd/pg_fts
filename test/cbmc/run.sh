@@ -97,7 +97,9 @@ expect PASS docvalid        ondisk_harness.c harness_docvalid      $ODU --unwind
 expect PASS dict_walk       ondisk_harness.c harness_dict_walk     $ODU
 expect PASS block_decode    ondisk_harness.c harness_block_decode  $ODU
 expect PASS load_block      ondisk_harness.c harness_load_block    $ODU
+expect PASS frontier_find   ondisk_harness.c harness_frontier_find $ODU
 expect PASS doclen_block    ondisk_harness.c harness_doclen_block  $ODU
+expect FAIL "frontier_find TEETH (past the block)" ondisk_harness.c harness_frontier_find -DTEETH_FRONTIER_LEN $ODU
 expect FAIL "page_data_end TEETH (pd_lower)"   ondisk_harness.c harness_page_data_end -DTEETH_PDLOWER $ODU
 expect FAIL "block_decode TEETH (0.3.4 clamp)" ondisk_harness.c harness_block_decode -DTEETH_ONESIDED $ODU
 expect FAIL "block_decode TEETH (1.15.2 cols)"  ondisk_harness.c harness_block_decode -DTEETH_DECODE_COLS $ODU
@@ -141,6 +143,11 @@ if want bound_harness.c; then
 		echo "ok    bound_exhaustive TEETH (inline length rounded)  FAIL as expected"
 	else
 		echo "BAD   bound_exhaustive TEETH (inline length rounded) not caught"; FAIL=1
+	fi
+	if cc -O2 -std=gnu99 -w -DTEETH_FRONTIER_JOIN bound_exhaustive.c -lm -o "$bx/bf" && ! "$bx/bf" 200 >/dev/null; then
+		echo "ok    bound_exhaustive TEETH (pair's length too long)  FAIL as expected"
+	else
+		echo "BAD   bound_exhaustive TEETH (pair's length too long) not caught"; FAIL=1
 	fi
 fi
 

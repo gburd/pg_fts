@@ -6298,11 +6298,10 @@ wand_frontier_bound(const WandCursor *c, const BM25BlockHdr *bh, double bound)
 	return Min(most, bound);
 }
 
-/* Collect every block header of c's term, with the bound from the block's score
- * frontier if `tight`.  Returns the count, or -1 if the chain looks inconsistent
- * (the caller then uses the docid-order path). */
+/* Collect every block header of c's term.  Returns the count, or -1 if the
+ * chain looks inconsistent (the caller then uses the docid-order path). */
 static int
-bestfirst_collect(WandCursor *c, bool tight, BestFirstBlock **out)
+bestfirst_collect(WandCursor *c, BestFirstBlock **out)
 {
 	BlockNumber blk = c->firstblk;
 	uint32		off = c->firstoff;
@@ -6362,8 +6361,7 @@ bestfirst_collect(WandCursor *c, bool tight, BestFirstBlock **out)
 			 * never an ulp below a score it covers */
 			v[n].bound = c->idf_k1p1 * mtf /
 				(mtf + c->k1_1mb + c->k1b_inv_avgdl * mindl);
-			if (tight)
-				v[n].bound = wand_frontier_bound(c, bh, v[n].bound);
+			v[n].bound = wand_frontier_bound(c, bh, v[n].bound);
 			n++;
 			nread += (int) bh->count;
 			p = (char *) MAXALIGN(stream + bh->bytelen + bh->posbytelen);
@@ -6404,7 +6402,7 @@ fts_search_bestfirst_n(WandCursor *cs, int ncur, int k, ScoredTid **out)
 	for (ci = 0; ci < ncur; ci++)
 	{
 		BestFirstBlock *one;
-		int			n1 = bestfirst_collect(&cs[ci], false, &one);
+		int			n1 = bestfirst_collect(&cs[ci], &one);
 
 		if (n1 < 0)
 		{
@@ -7343,7 +7341,7 @@ fts_search_windows(WandCursor *cursors, int ncur, int k, const DocidFilter *filt
 		{
 			WindowTerm *w = &ws.seg[i].terms[j];
 
-			w->nhdr = bestfirst_collect(w->c, true, &w->hdr);
+			w->nhdr = bestfirst_collect(w->c, &w->hdr);
 			if (w->nhdr <= 0)
 			{
 				w->hdr = NULL;

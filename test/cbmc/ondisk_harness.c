@@ -357,6 +357,48 @@ harness_block_decode(void)
 }
 
 /*
+ * bestfirst_collect (pg_fts_am_scan.c): the page guard, then the block's score
+ * frontier.  The pairs that bm25_frontier_find reports lie inside the block.
+ */
+void
+harness_frontier_find(void)
+{
+	char	   *page = nondet_page();
+	char	   *pend = bm25_page_data_end(page);
+	char	   *p = PageGetContents(page);
+	BM25BlockHdr *bh;
+	const unsigned char *stream;
+	const unsigned char *pairs;
+	int			n,
+				i;
+
+	if (!bm25_fits(p, sizeof(BM25BlockHdr), pend))
+		return;
+	bh = (BM25BlockHdr *) p;
+	stream = (const unsigned char *) (bh + 1);
+	if (bh->count == 0 || bh->count > (uint32) BM25_BLOCK_SIZE ||
+		(uint64) bh->bytelen + bh->posbytelen > (uint64) ((const unsigned char *) pend - stream))
+		return;
+	n = bm25_frontier_find(stream, bh->bytelen, (int) bh->count, &pairs);
+#ifdef TEETH_FRONTIER_LEN
+	if (n > 0)
+		pairs++;				/* mutant: one byte further */
+#endif
+	__CPROVER_assert(n == 0 || n == 2 || n == 3, "two or three pairs, or none");
+	for (i = 0; i < n; i++)
+	{
+		/* wand_frontier_bound's reads */
+		const unsigned char *at = pairs + 2 * i;
+
+		__CPROVER_assert(at >= stream && at < stream + bh->bytelen, "a pair lies in its block");
+		(void) *at;
+		if (i > 0)
+			(void) at[-1];
+	}
+	free(page);
+}
+
+/*
  * wand_load_block (pg_fts_am_scan.c): the page guard, the copy of exactly
  * bytelen payload bytes, the docid unpack from the copy, the tf column offset,
  * then (wand_contrib_cur) bm25_for_get on the tf column for a posting.
