@@ -3491,7 +3491,11 @@ bm25_dictdir_seek(const BM25DoclenDirCache *dc, const BM25DictDir *dd,
 /* the shared-memory copies of the slot arrays (1.10.0) */
 #include "pg_fts_shdoclen.c"
 
-static void
+/*
+ * Out of line for the reason given at shdl_get: inlined, it moves the scoring
+ * loops of bm25_topk_candidates_range, which cost a common term 3%.
+ */
+pg_noinline static void
 bm25_doclen_cursor_init(BM25DoclenCursor *c, Relation index, const BM25SegMeta *seg,
 						BM25DoclenDirCache *dc, BM25DoclenResident *res)
 {
