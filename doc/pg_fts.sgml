@@ -973,7 +973,13 @@ SELECT * FROM messages
     incremental inserts land in a small pending buffer and are folded into the
     main segments as they accumulate; a leveled, bounded-fan-in merge runs on the
     write path so the segment count stays bounded under continuous ingestion (it
-    does not grow without limit).  <emphasis>Auto-vacuum</emphasis>: ordinary
+    does not grow without limit).  The write path merges segments of up to
+    262,143 documents; larger ones wait for <command>VACUUM</command> or
+    <function>fts_merge()</function>, unless the index has 64 segments or more.
+    While a large merge runs, no other session can flush or merge, and sessions
+    that store large documents can have to wait for it, so on a busy table run
+    <function>fts_merge()</function> after the build of a large index, before
+    the writes start.  <emphasis>Auto-vacuum</emphasis>: ordinary
     <command>VACUUM</command> (autovacuum included) removes deleted documents
     from the index via the access method's bulk-delete + cleanup callbacks, and
     when the index is substantially bloated its cleanup gently compacts and
