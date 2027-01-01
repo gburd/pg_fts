@@ -404,4 +404,136 @@ fts_byte_doclen_width(uint8 b)
 	return e >= 2 ? (1u << (e - 1)) - 1 : 0;
 }
 
+/*
+ * Score frontier of a posting block.
+ *
+ * A block header bounds the block's scores by one (term frequency, length) pair.
+ * It is loose when the highest frequency and the shortest document belong to
+ * different postings.  A full block with more than one undominated pair
+ * therefore also stores up to BM25_FRONTIER_MAX pairs (tf, len) such that every
+ * posting has a pair with
+ *
+ *		posting.tf <= tf   and   posting.len / posting.tf >= len / tf
+ *
+ * and so scores at most as much as that pair, for any average length and idf.
+ *
+ * On disk the pairs follow the block's three FOR columns and count as part of
+ * its bytelen, which readers that do not know them skip.  A block of a segment
+ * with a length sidecar has no third column, so a column of width 0, one zero
+ * byte, comes before the pairs there.  Such readers decode it as lengths of 0,
+ * which is also what they use for a block without that column.
+ *
+ * The first pair's tf is the header's max_tf and is not repeated:
+ *		len1 [tf2 len2 [tf3 len3]]
+ * one byte each, the lengths encoded by fts_doclen_to_byte().
+ */
+#define BM25_FRONTIER_MAX	3
+#define BM25_FRONTIER_BYTES	(2 * BM25_FRONTIER_MAX - 1)
+
+/*
+ * Compute the pairs of a block of n postings whose highest frequency is max_tf,
+ * into buf (BM25_FRONTIER_BYTES).  Returns the bytes used, or 0 if the header's
+ * pair is as good or max_tf does not fit a byte.
+ *
+ * All of this is integer arithmetic on rounded lengths, and every step rounds a
+ * length down, so the pairs are valid whether a posting is scored with its
+ * exact or its rounded length.
+ */
+static inline int
+bm25_frontier_pack(const uint64 *tfs, const uint64 *dls, int n, uint32 max_tf,
+				   unsigned char *buf)
+{
+	uint8		shortest[256];	/* by tf: the smallest length code */
+	uint64		tf[256];
+	uint64		len[256];
+	double		avg = 0.0;
+	int			np = 0;
+	int			i;
+	uint32		t;
+
+	if (max_tf == 0 || max_tf > 255)
+		return 0;
+	memset(shortest, 255, max_tf + 1);
+	for (i = 0; i < n; i++)
+	{
+		uint8		code = fts_doclen_to_byte((uint32) dls[i]);
+
+		if (code < shortest[tfs[i]])
+			shortest[tfs[i]] = code;
+		avg += (double) dls[i] / n;
+	}
+	/* a pair counts if no posting of the same or a higher tf is as short */
+	for (t = max_tf; t > 0; t--)
+		if (shortest[t] != 255 &&
+			(np == 0 || fts_byte_to_doclen(shortest[t]) < len[np - 1]))
+		{
+			tf[np] = t;
+			len[np++] = fts_byte_to_doclen(shortest[t]);
+		}
+	if (np < 2)
+		return 0;
+
+	/*
+	 * Join neighbours until they fit.  The joined pair has the higher tf and the
+	 * largest length that still covers both.  Join the two that give the lowest
+	 * score, taking the block's own average length for the corpus's.
+	 */
+	while (np > BM25_FRONTIER_MAX)
+	{
+		double		lowest = 0.0;
+		uint64		joined = 0;
+		int			at = -1;
+
+		for (i = 0; i + 1 < np; i++)
+		{
+			uint64		l = tf[i] * len[i + 1] / tf[i + 1];
+			double		w;
+
+			if (l > len[i])
+				l = len[i];
+			w = (double) tf[i] / ((double) tf[i] + 0.3 + 0.9 * (double) l / (avg + 1.0));
+			if (at < 0 || w < lowest)
+			{
+				lowest = w;
+				joined = l;
+				at = i;
+			}
+		}
+		len[at] = joined;
+		np--;
+		for (i = at + 1; i < np; i++)
+		{
+			tf[i] = tf[i + 1];
+			len[i] = len[i + 1];
+		}
+	}
+	buf[0] = fts_doclen_to_byte((uint32) len[0]);
+	for (i = 1; i < np; i++)
+	{
+		buf[2 * i - 1] = (unsigned char) tf[i];
+		buf[2 * i] = fts_doclen_to_byte((uint32) len[i]);
+	}
+	return 2 * np - 1;
+}
+
+/*
+ * The number of pairs stored in a block whose columns start at buf, and where
+ * they are; 0 if it has none.
+ */
+static inline int
+bm25_frontier_find(const unsigned char *buf, uint64 bytelen, int n,
+				   const unsigned char **pairs)
+{
+	uint64		used;
+	uint64		extra;
+
+	if (!bm25_for_cols_fit(buf, bytelen, n, 3, &used))
+		return 0;
+	extra = bytelen - used;
+	if (extra < 3 || extra > BM25_FRONTIER_BYTES || extra % 2 == 0)
+		return 0;
+	*pairs = buf + used;
+	return (int) (extra + 1) / 2;
+}
+
 #endif							/* PG_FTS_FOR_H */

@@ -2223,8 +2223,9 @@ bm25_write_postings(BM25PostWriter *pw, BuildTerm *bt,
 		uint64		gaps[BM25_BLOCK_SIZE];
 		uint64		tfs[BM25_BLOCK_SIZE];
 		uint64		dls[BM25_BLOCK_SIZE];
-		unsigned char scratch[3 * (1 + (BM25_BLOCK_SIZE * 64 + 7) / 8)];
+		unsigned char scratch[3 * (1 + (BM25_BLOCK_SIZE * 64 + 7) / 8) + BM25_FRONTIER_BYTES];
 		int			sclen = 0;
+		int			collen;			/* the columns' part of sclen */
 		uint32		blk_max_tf = 0;
 		uint32		blk_min_dl = UINT32_MAX;
 		double		blk_min_ratio = -1.0;	/* min over postings of dl/tf (see below) */
@@ -2274,6 +2275,20 @@ bm25_write_postings(BM25PostWriter *pw, BuildTerm *bt,
 		sclen += bm25_for_pack(tfs, bcount, scratch + sclen);
 		if (!pw->no_doclen_col)
 			sclen += bm25_for_pack(dls, bcount, scratch + sclen);	/* v3: inline doclen */
+		collen = sclen;
+		if (bcount == BM25_BLOCK_SIZE)
+		{
+			unsigned char pairs[BM25_FRONTIER_BYTES];
+			int			n = bm25_frontier_pack(tfs, dls, bcount, blk_max_tf, pairs);
+
+			if (n > 0)
+			{
+				if (pw->no_doclen_col)
+					scratch[sclen++] = 0;	/* a third column of width 0 */
+				memcpy(scratch + sclen, pairs, n);
+				sclen += n;
+			}
+		}
 
 		/*
 		 * Build the positions blob for this block (WITH positions=on).  It packs
@@ -2344,6 +2359,11 @@ bm25_write_postings(BM25PostWriter *pw, BuildTerm *bt,
 		}
 
 		need = MAXALIGN(sizeof(BM25BlockHdr) + sclen + poslen);
+		if (need > usable)
+		{
+			sclen = collen;		/* rather lose the frontier than the positions */
+			need = MAXALIGN(sizeof(BM25BlockHdr) + sclen + poslen);
+		}
 		if (poslen > 0 && need > usable)
 		{
 			/* positions push the block past a whole page: drop them for this

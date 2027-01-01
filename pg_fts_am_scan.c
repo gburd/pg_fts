@@ -6273,10 +6273,36 @@ bestfirst_siftdown(BestFirstBlock *v, int n, int i)
 	}
 }
 
-/* Collect every block header of c's term.  Returns the count, or -1 if the
- * chain looks inconsistent (the caller then uses the docid-order path). */
+/*
+ * A block's bound from its score frontier, never above `bound`, the one from its
+ * header.  Each pair is scored with wand_contrib_cur's expression, like there.
+ */
+static inline double
+wand_frontier_bound(const WandCursor *c, const BM25BlockHdr *bh, double bound)
+{
+	const unsigned char *pairs;
+	int			n = bm25_frontier_find((const unsigned char *) (bh + 1), bh->bytelen,
+									   (int) bh->count, &pairs);
+	double		most = 0.0;
+	int			i;
+
+	if (n == 0)
+		return bound;
+	for (i = 0; i < n; i++)
+	{
+		double		tf = (double) (i == 0 ? bh->max_tf : pairs[2 * i - 1]);
+		double		dl = (double) fts_byte_to_doclen(pairs[2 * i]);
+
+		most = Max(most, c->idf_k1p1 * tf / (tf + c->k1_1mb + c->k1b_inv_avgdl * dl));
+	}
+	return Min(most, bound);
+}
+
+/* Collect every block header of c's term, with the bound from the block's score
+ * frontier if `tight`.  Returns the count, or -1 if the chain looks inconsistent
+ * (the caller then uses the docid-order path). */
 static int
-bestfirst_collect(WandCursor *c, BestFirstBlock **out)
+bestfirst_collect(WandCursor *c, bool tight, BestFirstBlock **out)
 {
 	BlockNumber blk = c->firstblk;
 	uint32		off = c->firstoff;
@@ -6336,6 +6362,8 @@ bestfirst_collect(WandCursor *c, BestFirstBlock **out)
 			 * never an ulp below a score it covers */
 			v[n].bound = c->idf_k1p1 * mtf /
 				(mtf + c->k1_1mb + c->k1b_inv_avgdl * mindl);
+			if (tight)
+				v[n].bound = wand_frontier_bound(c, bh, v[n].bound);
 			n++;
 			nread += (int) bh->count;
 			p = (char *) MAXALIGN(stream + bh->bytelen + bh->posbytelen);
@@ -6376,7 +6404,7 @@ fts_search_bestfirst_n(WandCursor *cs, int ncur, int k, ScoredTid **out)
 	for (ci = 0; ci < ncur; ci++)
 	{
 		BestFirstBlock *one;
-		int			n1 = bestfirst_collect(&cs[ci], &one);
+		int			n1 = bestfirst_collect(&cs[ci], false, &one);
 
 		if (n1 < 0)
 		{
@@ -6607,7 +6635,7 @@ fts_search_and_bestfirst(WandCursor *cursors, int ncur, int k, BoolGate *gate,
 
 				if (cursors[c].df < cursors[drv[ngrp]].df)
 					drv[ngrp] = c;
-				nhdr[c] = bestfirst_collect(&cursors[c], &hdr[c]);
+				nhdr[c] = bestfirst_collect(&cursors[c], true, &hdr[c]);
 				if (nhdr[c] < 0)
 					bad = true;
 			}

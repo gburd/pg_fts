@@ -241,7 +241,9 @@ typedef struct BM25BlockHdr
 	uint32		min_doclen;		/* min |D| in this block (tightens block-max WAND) */
 	uint32		first_docid_hi;
 	uint32		first_docid_lo;
-	uint32		bytelen;		/* byte length of the three FOR columns (docid|tf|doclen) */
+	uint32		bytelen;		/* byte length of the FOR columns (docid|tf|doclen) and
+								 * the score frontier after them, if the block has one
+								 * (bm25_frontier_pack) */
 	uint32		posbytelen;		/* byte length of the trailing positions FOR column
 								 * (Sum tf deltas), or 0 when the index has no
 								 * positions (WITH positions=off).  A reader that
