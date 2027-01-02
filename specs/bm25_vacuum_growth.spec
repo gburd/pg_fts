@@ -50,11 +50,19 @@ step "v_base"   { CREATE TEMP TABLE base AS SELECT pg_relation_size('vg_fts') AS
 step "v_del"    { DELETE FROM vg WHERE id % 97 = 0; }
 step "v_vac"    { VACUUM vg; }
 step "v_held"   { SELECT pg_relation_size('vg_fts') <= s0 + 16 * 8192 AS no_growth_while_locked FROM base; }
+step "v_wait"   { DO $$ BEGIN
+                    FOR i IN 1..600 LOOP
+                      PERFORM pg_stat_clear_snapshot();
+                      EXIT WHEN NOT EXISTS (SELECT 1 FROM pg_stat_activity
+                        WHERE (backend_xmin IS NOT NULL OR backend_xid IS NOT NULL) AND pid <> pg_backend_pid());
+                      PERFORM pg_sleep(0.1);
+                    END LOOP; END $$; }
 step "v_freed"  { SELECT pg_relation_size('vg_fts') < s0 * 3 / 4 AS reclaimed_after_unlock FROM base; }
 step "v_count"  { SET enable_seqscan = off;
                   SELECT (SELECT count(*) FROM vg WHERE d @@@ 'alpha'::ftsquery)
                        = (SELECT count(*) FROM vg WHERE fts_match(d, 'alpha'::ftsquery)) AS index_matches_heap; }
 
 # Two VACUUMs after the reader leaves (as vacuum_parallel does): the first may
-# still see the merge-freed pages inside the xmin horizon and not reuse them.
-permutation "v_base" "r_lock" "v_del" "v_vac" "v_vac" "v_vac" "v_held" "r_end" "v_vac" "v_vac" "v_freed" "v_count"
+# still see the merge-freed pages inside the xmin horizon and not reuse them.  A
+# snapshot in any database holds that horizon back (autovacuum has some), so wait.
+permutation "v_base" "r_lock" "v_del" "v_vac" "v_vac" "v_vac" "v_held" "r_end" "v_wait" "v_vac" "v_vac" "v_freed" "v_count"

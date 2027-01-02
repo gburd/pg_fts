@@ -1,6 +1,6 @@
 Parsed test spec with 2 sessions
 
-starting permutation: v_base r_lock v_del v_vac v_vac v_vac v_held r_end v_vac v_vac v_freed v_count
+starting permutation: v_base r_lock v_del v_vac v_vac v_vac v_held r_end v_wait v_vac v_vac v_freed v_count
 merged
 ------
 t     
@@ -24,6 +24,13 @@ t
 (1 row)
 
 step r_end: COMMIT;
+step v_wait: DO $$ BEGIN
+                    FOR i IN 1..600 LOOP
+                      PERFORM pg_stat_clear_snapshot();
+                      EXIT WHEN NOT EXISTS (SELECT 1 FROM pg_stat_activity
+                        WHERE (backend_xmin IS NOT NULL OR backend_xid IS NOT NULL) AND pid <> pg_backend_pid());
+                      PERFORM pg_sleep(0.1);
+                    END LOOP; END $$;
 step v_vac: VACUUM vg;
 step v_vac: VACUUM vg;
 step v_freed: SELECT pg_relation_size('vg_fts') < s0 * 3 / 4 AS reclaimed_after_unlock FROM base;
