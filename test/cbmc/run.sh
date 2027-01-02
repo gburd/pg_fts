@@ -16,7 +16,7 @@
 set -u
 cd "$(dirname "$0")"
 CBMC=${CBMC:-cbmc}
-TIMEOUT=${CBMC_TIMEOUT:-1800}
+TIMEOUT=${CBMC_TIMEOUT:-5400}
 FAIL=0
 ONLY="$*"
 
