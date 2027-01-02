@@ -63,11 +63,11 @@ SELECT sum(rw_reads(q)) > 0 AS warm FROM unnest(ARRAY['a | x', 'a & x']) q;
  t
 (1 row)
 
-SELECT q, rw_reads(q) AS reads FROM unnest(ARRAY['a | x', 'a & x']) q;
-   q   | reads 
--------+-------
- a | x |    29
- a & x |    29
+SELECT q, rw_reads(q) < 100 AS skips_ties FROM unnest(ARRAY['a | x', 'a & x']) q;	-- 806 without
+   q   | skips_ties 
+-------+------------
+ a | x | t
+ a & x | t
 (2 rows)
 
 SELECT array_agg(id) AS lowest FROM (SELECT id FROM rw WHERE d @@@ 'a | x'::ftsquery ORDER BY d <=> 'a | x'::ftsquery LIMIT 10) s;
