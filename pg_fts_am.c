@@ -86,7 +86,9 @@
 #include "storage/condition_variable.h"
 #include "storage/freespace.h"
 #include "storage/indexfsm.h"
+#include "storage/ipc.h"
 #include "storage/lmgr.h"
+#include "storage/pmsignal.h"
 #include "storage/spin.h"
 #include "tcop/tcopprot.h"
 #include "utils/array.h"
@@ -619,6 +621,19 @@ static void bm25_add_segment_with_room(Relation index, const BM25SegMeta *seg,
 static void bm25_read_meta(Relation index, BM25MetaPageData *out);
 static void bm25_free_page(Relation index, BlockNumber blk);
 static void bm25_free_page_as_of(Relation index, BlockNumber blk, TransactionId xid);
+
+/*
+ * If the postmaster dies, the leader of a parallel build aborts without waiting
+ * for its workers, and its abort record drops the index.  A change to a page of
+ * the index after that record refers to a page that replay does not have, and a
+ * standby stops there.  So a worker must not go on.
+ */
+static inline void
+bm25_exit_if_orphaned(void)
+{
+	if (IsParallelWorker() && !PostmasterIsAlive())
+		proc_exit(1);
+}
 static bool bm25_page_recyclable(Relation index, Page page);
 static bool bm25_page_is_free(Page page);
 static BlockNumber bm25_truncate_free_tail(Relation index);
@@ -4267,6 +4282,7 @@ bm25_meta_add_segment(Relation index, const BM25SegMeta *seg, BM25PendingClear *
 	BM25MetaPageData *m;
 	double		noterms = bm25_segment_noterms(index, seg, NULL);
 
+	bm25_exit_if_orphaned();
 	LockBuffer(buf, BUFFER_LOCK_EXCLUSIVE);
 	state = GenericXLogStart(index);
 	page = GenericXLogRegisterBuffer(state, buf, 0);
@@ -5186,11 +5202,13 @@ bm25_merge_segments_streaming(Relation index, const BM25SegMeta *chosen,
 static void
 bm25_free_page_as_of(Relation index, BlockNumber blk, TransactionId xid)
 {
-	Buffer		buf = bm25_readbuf(index, blk);
+	Buffer		buf;
 	GenericXLogState *state;
 	Page		page;
 	BM25PageOpaque op;
 
+	bm25_exit_if_orphaned();
+	buf = bm25_readbuf(index, blk);
 	LockBuffer(buf, BUFFER_LOCK_EXCLUSIVE);
 	state = GenericXLogStart(index);
 	page = GenericXLogRegisterBuffer(state, buf, 0);
