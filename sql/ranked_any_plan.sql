@@ -139,7 +139,7 @@ SELECT count(*) AS tablesample_zero FROM ap TABLESAMPLE SYSTEM (0)
 
 -- every place a statement can compute the distance gives the same value.  The
 -- rows have different distances, and d is what an ordering scan would report.
-CREATE TABLE ev (id int PRIMARY KEY, d ftsdoc, score float8) WITH (fillfactor = 40);
+CREATE TABLE ev (id int PRIMARY KEY, d ftsdoc, score float8) WITH (fillfactor = 40, autovacuum_enabled = off);
 INSERT INTO ev SELECT id, to_ftsdoc('simple', body), 0 FROM ap WHERE id <= 4000;
 CREATE INDEX ev_fts ON ev USING fts (d);
 VACUUM ANALYZE ev;
@@ -363,6 +363,9 @@ BEGIN;
 WITH u AS (UPDATE ev SET score = 1 WHERE id = 17 RETURNING d, d <=> 'alpha | beta'::ftsquery AS x)
 SELECT x = (d <=> 'alpha | beta'::ftsquery) AS returned_row FROM u;
 ROLLBACK;
+-- The distances anew: if another session's snapshot kept the old row versions, the
+-- updates above were not all HOT, and then they changed the statistics.
+UPDATE pick SET dist = ev.d <=> 'alpha | beta'::ftsquery FROM ev WHERE ev.id = pick.id;
 CREATE TABLE ev_child () INHERITS (ev);
 DROP TABLE ev_child;
 SELECT same('after the last child', 'SELECT id, d <=> ''alpha | beta''::ftsquery FROM ev WHERE id IN (SELECT id FROM pick) ORDER BY id');

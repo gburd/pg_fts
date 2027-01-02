@@ -2,6 +2,11 @@
 
 All notable changes to pg_fts are documented here.
 
+## Unreleased
+
+- `ranked_any_plan` no longer fails while another session's snapshot, such as one of
+  autovacuum, keeps old row versions.  It stopped the first run of the 1.20.0 release job.
+
 ## 1.20.0 - 2027-01-02
 
 Ranked queries are faster, most of all on large indexes, updates no longer stall behind merges
