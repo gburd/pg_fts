@@ -7066,10 +7066,21 @@ window_place(WindowTerm *w, uint64 lo, uint64 hi)
 	w->nblk = j - w->from;
 }
 
+/* The same for qsort. */
+static int
+window_term_cmp(const void *a, const void *b, void *ws)
+{
+	const WindowTerm *x = *(WindowTerm *const *) a,
+			   *y = *(WindowTerm *const *) b;
+
+	return window_term_before(ws, x, y) ? -1 : window_term_before(ws, y, x);
+}
+
 static void
 window_visit(WindowScan *ws, const Window *win)
 {
 	const WindowSeg *seg = &ws->seg[win->seg];
+	bool		manyterms = seg->n > 64;	/* too many for an insertion sort */
 	bool		full = ws->top.n == ws->top.k;
 	bool		drive = ws->driven;
 	int			nord = 0,
@@ -7091,10 +7102,17 @@ window_visit(WindowScan *ws, const Window *win)
 		window_place(w, win->lo, win->hi);
 		if (w->nblk == 0 || w->excluded)
 			continue;
+		if (manyterms)
+		{
+			ws->order[nord++] = w;	/* sorted below */
+			continue;
+		}
 		for (j = nord++; j > 0 && window_term_before(ws, w, ws->order[j - 1]); j--)
 			ws->order[j] = ws->order[j - 1];
 		ws->order[j] = w;
 	}
+	if (manyterms)
+		qsort_arg(ws->order, nord, sizeof(WindowTerm *), window_term_cmp, ws);
 
 	if (ws->filtered)
 	{

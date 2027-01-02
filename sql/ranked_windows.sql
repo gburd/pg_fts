@@ -56,6 +56,16 @@ SELECT q, rw_reads(q) < 100 AS skips_ties FROM unnest(ARRAY['a | x', 'a & x']) q
 SELECT array_agg(id) AS lowest FROM (SELECT id FROM rw WHERE d @@@ 'a | x'::ftsquery ORDER BY d <=> 'a | x'::ftsquery LIMIT 10) s;
 DROP TABLE rw;
 
+-- more words than are sorted by insertion
+CREATE TABLE rw AS SELECT g AS id, to_ftsdoc('simple', 't' || (g % 150) || ' t' || (g * 7 % 90) || ' ' || repeat('y ', g % 13)) AS d FROM generate_series(1, 6000) g;
+CREATE INDEX rw_i ON rw USING fts (d);
+SELECT string_agg('t' || i, ' | ') AS many FROM generate_series(0, 149) i \gset
+SELECT array_agg(ctid || ' ' || score ORDER BY score DESC, ctid) AS all_words FROM fts_search('rw_i', :'many'::ftsquery, 200) \gset
+SET pg_fts.bestfirst = off;
+SELECT cardinality(a) AS rows, a = :'all_words'::text[] AS same FROM (SELECT array_agg(ctid || ' ' || score ORDER BY score DESC, ctid) AS a FROM fts_search('rw_i', :'many'::ftsquery, 200)) s;
+RESET pg_fts.bestfirst;
+DROP TABLE rw;
+
 -- The same rows and scores as from scoring everything, for a large segment with
 -- deleted rows, small ones, and pending rows; with lengths in a sidecar, inline,
 -- or both.
