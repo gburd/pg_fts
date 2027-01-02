@@ -1711,6 +1711,7 @@ bm25_check_interrupts(Relation index, Buffer buffer, GenericXLogState **state,
 	CHECK_FOR_INTERRUPTS();
 	if (buffer != InvalidBuffer)
 	{
+		bm25_exit_if_orphaned();
 		LockBuffer(buffer, BUFFER_LOCK_EXCLUSIVE);
 		*state = GenericXLogStart(index);
 		*page = GenericXLogRegisterBuffer(*state, buffer, 0);

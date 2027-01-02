@@ -301,6 +301,8 @@ shdl_make_key(Relation index, const BM25SegMeta *seg)
 	 * Nothing writes to the page while its segment is listed, so its LSN tells the
 	 * segment from a later one that starts on the same block.  The process that
 	 * replays WAL on a standby, and VACUUM in parallel mode, cannot retire copies.
+	 * With wal_level = minimal the pages of an index created in the same
+	 * transaction have no LSN; there only retiring tells segments apart.
 	 */
 	if (seg->doclenstart < RelationGetNumberOfBlocks(index))
 	{
