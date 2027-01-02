@@ -102,6 +102,13 @@ unprepared statements and 8 or more clients, throughput is about 2% lower.
   not taken.
 - The known issues of 1.19.0 about prefixes, `/` in phrases, and `fts_anomalous_docs` remain.
 
+### Tests
+
+- New regression tests `ranked_sources`, `ranked_windows`, `ranked_segments`, `first_statement`,
+  `insert_merges`, and `parallel_build_merge`, isolation tests `bm25_stats_ddl` and
+  `bm25_scan_restart`, and TAP test `t/019`.  `bm25_vacuum_growth` no longer fails while another
+  session holds a snapshot.
+
 ## 1.19.0 - 2026-12-31
 
 A negation now finds documents without words and covers a whole word, quoted phrases
