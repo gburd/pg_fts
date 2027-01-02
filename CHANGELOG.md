@@ -49,9 +49,17 @@ format version, and no REINDEX is needed.
 
 ### Performance
 
-HackerNews, 150 million documents, 2,000 ranked and 2,000 counting statements, median ms:
+HackerNews, 150 million documents, one run of each release with default settings, a new session
+for every statement, median ms:
 
-@@T150@@
+| | 1.19.0 | 1.20.0 |
+|---|---|---|
+| ranked, all 2,000 queries | 3,820 | 30 |
+| ranked, AND of two words | 2,415 | 9 |
+| ranked, OR of three words | 4,069 | 31 |
+| ranked, OR of eight words | 8,191 | 98 |
+| ranked, phrase | 2,402 | 9 |
+| `count(*)`, all 2,000 queries | 281 | 194 |
 
 HackerNews, 10 million documents:
 
@@ -68,6 +76,7 @@ HackerNews, 10 million documents:
 The gain at 150 million is larger because document lengths over 64 MB were decoded twice by
 every ranked query and thrown away.
 
+The build of the 150 million documents took longer, 969 s instead of 900 (one run each, 8 GB).
 Some queries are slower.  Long ORs of rare words are, most of all with a large LIMIT (4 million
 rows, 200 per word): 1.0 ms instead of 0.7 for 30 words and LIMIT 10, and 2.4 s instead of 0.7
 for 1,000 words and LIMIT 100,000.  `pg_fts.bestfirst = off` selects the old walk.  With
