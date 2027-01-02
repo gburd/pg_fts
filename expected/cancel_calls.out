@@ -106,5 +106,30 @@ SELECT q, count(*) AS tries, min(ms) < 0.6 AS stops FROM cc_run GROUP BY q ORDER
  t*   |     2 | t
 (2 rows)
 
+-- a ranked OR of very many words, none of them common, is one window of the index:
+-- it stops within it as well (1.20.0)
+TRUNCATE cc, cc_run;
+DROP INDEX cc_fts;
+INSERT INTO cc SELECT (SELECT string_agg('t' || (g * 7 + i * 131) % 3000, ' ') FROM generate_series(1, 30) i)::ftsdoc
+  FROM generate_series(1, 15000) g;
+CREATE INDEX cc_fts ON cc USING fts (d);
+CREATE OR REPLACE FUNCTION cc_time(q text) RETURNS float8 LANGUAGE plpgsql AS $$
+DECLARE t timestamptz := clock_timestamp();
+BEGIN
+  PERFORM count(*) FROM fts_search('cc_fts', q::ftsquery, 10);
+  RETURN extract(epoch FROM clock_timestamp() - t) * 1000;
+END $$;
+SELECT string_agg('t' || i, ' | ') AS many FROM generate_series(0, 2999) i \gset
+\o /dev/null
+\set ECHO none
+ERROR:  canceling statement due to statement timeout
+ERROR:  canceling statement due to statement timeout
+\o
+SELECT q, count(*) AS tries, min(ms) < 0.6 AS stops FROM cc_run GROUP BY q ORDER BY q;
+  q   | tries | stops 
+------+-------+-------
+ many |     2 | t
+(1 row)
+
 DROP TABLE cc, cc_run;
 DROP FUNCTION cc_time;

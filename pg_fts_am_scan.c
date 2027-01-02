@@ -6851,6 +6851,7 @@ window_add_term(WindowScan *ws, WindowTerm *w, const Window *win, int n, bool sc
 		int			a,
 					b;
 
+		CHECK_FOR_INTERRUPTS();
 		window_load(w, j);
 		a = window_find(c->docids, c->blkcount, win->lo);
 		b = window_find(c->docids, c->blkcount, win->hi);
@@ -7019,10 +7020,16 @@ window_finish(WindowScan *ws, const WindowSeg *seg, int todo, int n)
 		rest += ws->order[i]->bound;
 	}
 	for (i = 0; i < todo && n > 0; i++)
+	{
+		CHECK_FOR_INTERRUPTS();
 		n = window_probe_term(ws, ws->order[i], n, ws->rest[i]);
+	}
 	for (i = 0; i < n; i++)
 		if (ws->score[0][i] >= ws->top.threshold * ws->slack)
+		{
+			CHECK_FOR_INTERRUPTS();
 			window_offer(ws, seg, ws->docid[0][i]);
+		}
 	return n;
 }
 
@@ -8026,9 +8033,8 @@ bm25_topk_candidates_range(Relation index, FtsQuery q, const FtsRankStats *rs,
 	 * invalidation that arrives meanwhile frees the directory.
 	 */
 	doclendir = bm25_doclendir_cache(index, &meta);
-	if (doclendir != NULL)
-		doclenres = (BM25DoclenResident *)
-			palloc0(sizeof(BM25DoclenResident) * Max((int) meta.nsegments, 1));
+	doclenres = (BM25DoclenResident *)
+		palloc0(sizeof(BM25DoclenResident) * Max((int) meta.nsegments, 1));
 
 	/* up to one cursor per (term, segment) */
 	cursors = (WandCursor *) palloc(Max(nterms * Max((int) meta.nsegments, 1), 1) *	/* alloc-ok: query terms x <=128 segments */
@@ -8037,12 +8043,6 @@ bm25_topk_candidates_range(Relation index, FtsQuery q, const FtsRankStats *rs,
 	/* per-segment tombstones: each cursor skips docids deleted in its own
 	 * segment, so reused heap TIDs live in another segment still rank */
 	bm25_tombstones_load(index, &meta, &tombs);
-
-	/* not before the match set was collected: its heap recheck can accept an
-	 * invalidation, which frees the chunk */
-	doclendir = bm25_doclendir_cache(index, &meta);
-	doclenres = (BM25DoclenResident *)
-		palloc0(sizeof(BM25DoclenResident) * Max((int) meta.nsegments, 1));
 
 	/* in segment order, a segment's cursors in term order: fts_search_wand and
 	 * fts_search_windows take them in groups */

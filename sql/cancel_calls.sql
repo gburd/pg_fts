@@ -53,5 +53,31 @@ SELECT format('SET statement_timeout = %s', ceil(ms / 5)),
 \set ECHO all
 \o
 SELECT q, count(*) AS tries, min(ms) < 0.6 AS stops FROM cc_run GROUP BY q ORDER BY q;
+
+-- a ranked OR of very many words, none of them common, is one window of the index:
+-- it stops within it as well (1.20.0)
+TRUNCATE cc, cc_run;
+DROP INDEX cc_fts;
+INSERT INTO cc SELECT (SELECT string_agg('t' || (g * 7 + i * 131) % 3000, ' ') FROM generate_series(1, 30) i)::ftsdoc
+  FROM generate_series(1, 15000) g;
+CREATE INDEX cc_fts ON cc USING fts (d);
+CREATE OR REPLACE FUNCTION cc_time(q text) RETURNS float8 LANGUAGE plpgsql AS $$
+DECLARE t timestamptz := clock_timestamp();
+BEGIN
+  PERFORM count(*) FROM fts_search('cc_fts', q::ftsquery, 10);
+  RETURN extract(epoch FROM clock_timestamp() - t) * 1000;
+END $$;
+SELECT string_agg('t' || i, ' | ') AS many FROM generate_series(0, 2999) i \gset
+\o /dev/null
+\set ECHO none
+SELECT format('SET statement_timeout = %s', ceil(ms / 5)),
+       'SELECT set_config(''cc.t0'', clock_timestamp()::text, false)',
+       format('SELECT count(*) FROM fts_search(''cc_fts'', %L, 10)', :'many'),
+       'RESET statement_timeout',
+       format('INSERT INTO cc_run SELECT ''many'', %s, extract(epoch FROM clock_timestamp() - current_setting(''cc.t0'')::timestamptz) * 1000 / %s', try, ms)
+  FROM (SELECT least(cc_time(:'many'), cc_time(:'many')) AS ms) s, generate_series(1, 2) try ORDER BY try \gexec
+\set ECHO all
+\o
+SELECT q, count(*) AS tries, min(ms) < 0.6 AS stops FROM cc_run GROUP BY q ORDER BY q;
 DROP TABLE cc, cc_run;
 DROP FUNCTION cc_time;
