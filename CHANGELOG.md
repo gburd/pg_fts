@@ -5,7 +5,7 @@ All notable changes to pg_fts are documented here.
 ## 1.20.0 - 2027-01-02
 
 Ranked queries are faster, most of all on large indexes, updates no longer stall behind merges
-of large segments, and parallel builds keep to `maintenance_work_mem`.  Upgrade soon if you
+of large segments, and parallel builds use much less memory.  Upgrade soon if you
 index an expression that calls your own function: a ranked phrase query could crash the server.
 No SQL objects change (`ALTER EXTENSION pg_fts UPDATE TO '1.20.0'`), there is no new on-disk
 format version, and no REINDEX is needed.
@@ -40,7 +40,10 @@ format version, and no REINDEX is needed.
 ### Changed
 
 - The participants of a parallel build share `maintenance_work_mem`, as in core.  Each one used
-  up to twice the setting.  A build that relied on that can take longer: raise the setting.
+  up to twice the setting.  A build can still use twice the setting in total, and at least 64 MB
+  per participant.  Builds that relied on the additional memory take longer: 1 million documents
+  with very many different words, 1 GB, and 7 workers take 43 s instead of 18, with 1.8 GB
+  instead of 7.3.  Raise the setting for such a table (23 s with 8 GB).
 - Distances change where they had no statistics before (see above).
 - Document lengths in shared memory can exceed `pg_fts.doclen_cache_mb`, up to 8 bytes per
   document.  The setting now limits what each session keeps for itself; 0 still turns both off.
@@ -79,7 +82,8 @@ every ranked query and thrown away.
 The build of the 150 million documents took longer, 969 s instead of 900 (one run each, 8 GB).
 Some queries are slower.  Long ORs of rare words are, most of all with a large LIMIT (4 million
 rows, 200 per word): 1.0 ms instead of 0.7 for 30 words and LIMIT 10, and 2.4 s instead of 0.7
-for 1,000 words and LIMIT 100,000.  `pg_fts.bestfirst = off` selects the old walk.  With
+for 1,000 words and LIMIT 100,000.  So is an OR of one common word and 30 to 300 rare ones: 29 ms
+instead of 12 for 100.  `pg_fts.bestfirst = off` selects the old walk.  With
 unprepared statements and 8 or more clients, throughput is about 2% lower.
 
 ### Known issues
@@ -87,6 +91,10 @@ unprepared statements and 8 or more clients, throughput is about 2% lower.
 - A merge of large segments by VACUUM blocks other flushes and merges, and can block writers of
   large documents, until it ends.  Run `fts_merge()` after building a large index, before
   writes start.
+- A hot standby keeps the shared document lengths of segments that the primary has merged away,
+  until the index is dropped, 256 copies exist, or the standby restarts (also in 1.19.0).  They
+  take about 1.5 bytes per document in /dev/shm and can now be larger than
+  `pg_fts.doclen_cache_mb`.  Set `pg_fts.shared_doclen = off` on a standby with little room.
 - Some distances still have no statistics: in a function that the planner does not inline, in an
   SQL function that reads a ranked view, and in some first queries of a session.
 - A ranked statement can keep a lock on a table that only an SQL function in an unused part of
