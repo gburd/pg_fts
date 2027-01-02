@@ -592,8 +592,9 @@ typedef struct FtsIndexSet
 #define FTS_DOC_MAX_TRIES	1000
 
 /*
- * Add the fts indexes of a table that cover `doc`.  An index over the whole table
- * is enough; else take all partial ones.  Whether the statement stays within
+ * Add the fts indexes of a table that cover `doc`.  One over the whole table is
+ * enough: the newest, since an older one can still count deleted rows.  Else take
+ * all partial ones.  Whether the statement stays within
  * their predicates does not matter: the proof can succeed for one copy of an
  * expression and fail for another, and a part of the table still tells rare
  * terms from common ones.
@@ -637,7 +638,7 @@ fts_add_table_indexes(Oid relid, Node *doc, FtsIndexSet *set)
 		{
 			if (RelationGetIndexPredicate(index) != NIL)
 				partial = lappend_oid(partial, indexoid);
-			else if (!OidIsValid(full))
+			else
 				full = indexoid;
 		}
 		RelationClose(index);

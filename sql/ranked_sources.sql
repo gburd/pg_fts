@@ -208,6 +208,16 @@ CREATE INDEX src_d ON src USING fts (d);
 EXECUTE pf \gset four_
 SELECT :one_count = c AS bound, :two_count = 0 AS replaced, :three_count = 0 AS without_index, :four_count = c AS bound_again FROM counts;
 
+-- of two indexes the newer one: the older one still counts the deleted rows
+CREATE TABLE twice WITH (autovacuum_enabled = off) AS SELECT id, d FROM src;
+INSERT INTO twice SELECT 100000 + g, to_ftsdoc('simple', 'alpha ' || repeat('y ', 200)) FROM generate_series(1, 4000) g;
+CREATE INDEX twice_old ON twice USING fts (d);
+DELETE FROM twice WHERE id > 100000;
+VACUUM (INDEX_CLEANUP OFF) twice;
+CREATE INDEX twice_new ON twice USING fts (d);
+SELECT same('two indexes', 'SELECT id, d <=> ''alpha | beta''::ftsquery FROM twice');
+DROP TABLE twice;
+
 -- a column that a query does not use is not looked at, but every arm of a set
 -- operation is, and so is a column that another one of the query refers to
 CREATE FUNCTION from_lo() RETURNS TABLE (id int, x float8) LANGUAGE sql STABLE AS $$ SELECT id, d <=> 'alpha | beta'::ftsquery FROM lo $$;
