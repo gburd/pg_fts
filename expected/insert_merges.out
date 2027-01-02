@@ -18,26 +18,26 @@ END $$;
 CREATE FUNCTION im_sizes() RETURNS text LANGUAGE sql AS
 $$ SELECT string_agg(ndocs::text, ' ' ORDER BY ndocs DESC) FROM fts_index_segments('im_ix') $$;
 DO $$ BEGIN
-  PERFORM im_add(n) FROM unnest('{262144,262144,32768,4096,512,64,8}'::int[]) n;
+  PERFORM im_add(n) FROM unnest('{262144,262144,262144,32768,4096,512,64,8}'::int[]) n;
 END $$;
 SELECT im_sizes();
-             im_sizes              
------------------------------------
- 262144 262144 32768 4096 512 64 8
+                 im_sizes                 
+------------------------------------------
+ 262144 262144 262144 32768 4096 512 64 8
 (1 row)
 
 -- small ones are still merged, and everything is found
 DO $$ BEGIN FOR i IN 1..9 LOOP PERFORM im_add(1); END LOOP; END $$;
 SELECT im_sizes();
-               im_sizes               
---------------------------------------
- 262144 262144 32768 4096 512 64 16 1
+                  im_sizes                   
+---------------------------------------------
+ 262144 262144 262144 32768 4096 512 64 16 1
 (1 row)
 
 SELECT count(*) FROM im WHERE d @@@ 'a'::ftsquery;
  count  
 --------
- 561745
+ 823889
 (1 row)
 
 -- VACUUM merges the large ones
@@ -45,13 +45,13 @@ VACUUM im;
 SELECT count(*) < 8 AS merged, sum(ndocs) FROM fts_index_segments('im_ix');
  merged |  sum   
 --------+--------
- t      | 561745
+ t      | 823889
 (1 row)
 
 SELECT count(*) FROM im WHERE d @@@ 'a'::ftsquery;
  count  
 --------
- 561745
+ 823889
 (1 row)
 
 DROP TABLE im;

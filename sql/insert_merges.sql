@@ -18,7 +18,7 @@ END $$;
 CREATE FUNCTION im_sizes() RETURNS text LANGUAGE sql AS
 $$ SELECT string_agg(ndocs::text, ' ' ORDER BY ndocs DESC) FROM fts_index_segments('im_ix') $$;
 DO $$ BEGIN
-  PERFORM im_add(n) FROM unnest('{262144,262144,32768,4096,512,64,8}'::int[]) n;
+  PERFORM im_add(n) FROM unnest('{262144,262144,262144,32768,4096,512,64,8}'::int[]) n;
 END $$;
 SELECT im_sizes();
 -- small ones are still merged, and everything is found
