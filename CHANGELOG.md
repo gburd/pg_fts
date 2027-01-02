@@ -2,14 +2,88 @@
 
 All notable changes to pg_fts are documented here.
 
-## Unreleased
+## 1.20.0 - 2027-01-02
 
-- A parallel index build shares `maintenance_work_mem` among its participants, as core
-  does.  Each one used up to twice the setting: 10 million documents with 1 GB and 7
-  workers took 7.8 GB of private memory, now 2.1 GB, and 101 s, now 84 s.
-- A parallel build with a small `maintenance_work_mem` could fail with "reached the maximum
-  of 128 segments" (the same table with 64 MB and 7 workers).  Each participant now uses
-  more memory if the rest of the table would not fit.
+Ranked queries are faster, most of all on large indexes, updates no longer stall behind merges
+of large segments, and parallel builds keep to `maintenance_work_mem`.  Upgrade soon if you
+index an expression that calls your own function: a ranked phrase query could crash the server.
+No SQL objects change (`ALTER EXTENSION pg_fts UPDATE TO '1.20.0'`), there is no new on-disk
+format version, and no REINDEX is needed.
+
+### Before you upgrade
+
+- Reconnect sessions that were open during the upgrade, or restart the server.  Until then a
+  session that runs the old library can rank with the document lengths of a segment that a new
+  session has replaced.
+- REINDEX adds tighter score bounds to an existing index.  New and merged segments get them by
+  themselves.  1.9.1 to 1.19.0 read, vacuum, and merge an index that has them.
+
+### Fixed
+
+- A ranked phrase query on an index without stored positions could crash the server or rank the
+  wrong documents first, if the index expression does something that accepts cache
+  invalidations, such as locking a table, and an ANALYZE or VACUUM ran at the same time.
+- A ranked query could use the document lengths of an old segment for a new one that starts on
+  the same block and has as many documents and words: on a hot standby, and after a parallel
+  VACUUM.
+- `<=>` uses corpus statistics wherever the document comes from: a UNION ALL, an inheritance
+  parent, a table with only partial fts indexes, a view that computes the text, or an SQL
+  function that the planner inlines.  Before, it treated every word as equally rare there.
+- Updates could stop for minutes on an index that was built in several large segments, because
+  one UPDATE merged them while all other writers waited (478 s in a test, now 9 s).  Inserting
+  sessions leave segments of 262,144 documents or more to VACUUM and `fts_merge()`, unless the
+  index has 64 segments.
+- A parallel build with a small `maintenance_work_mem` no longer fails with "reached the maximum
+  of 128 segments".
+- Ranking after a TRUNCATE in the transaction that created the table used the old lengths.
+
+### Changed
+
+- The participants of a parallel build share `maintenance_work_mem`, as in core.  Each one used
+  up to twice the setting.  A build that relied on that can take longer: raise the setting.
+- Distances change where they had no statistics before (see above).
+- Document lengths in shared memory can exceed `pg_fts.doclen_cache_mb`, up to 8 bytes per
+  document.  The setting now limits what each session keeps for itself; 0 still turns both off.
+  Temporary and unlogged indexes get no shared copy.
+- `pg_fts.bestfirst = off` now also affects ORs.
+
+### Performance
+
+HackerNews, 150 million documents, 2,000 ranked and 2,000 counting statements, median ms:
+
+@@T150@@
+
+HackerNews, 10 million documents:
+
+| | 1.19.0 | 1.20.0 |
+|---|---|---|
+| one word, top 10, ms | 1.08 | 0.17 |
+| OR of three words, top 10, ms | 11.3 | 2.8 |
+| OR of six to eight words, top 10, ms | 16.4 | 7.8 |
+| first ranked query of a session, ms | 7.0 | 3.5 |
+| 16 readers beside 1,000 updates per second, tps | 126 | 460 |
+| build, 1 GB and 7 workers | 91.5 s, 7.8 GB | 70.9 s, 2.1 GB |
+| index size | 968 MB | 984 MB |
+
+The gain at 150 million is larger because document lengths over 64 MB were decoded twice by
+every ranked query and thrown away.
+
+Some queries are slower.  Long ORs of rare words are, most of all with a large LIMIT (4 million
+rows, 200 per word): 1.0 ms instead of 0.7 for 30 words and LIMIT 10, and 2.4 s instead of 0.7
+for 1,000 words and LIMIT 100,000.  `pg_fts.bestfirst = off` selects the old walk.  With
+unprepared statements and 8 or more clients, throughput is about 2% lower.
+
+### Known issues
+
+- A merge of large segments by VACUUM blocks other flushes and merges, and can block writers of
+  large documents, until it ends.  Run `fts_merge()` after building a large index, before
+  writes start.
+- Some distances still have no statistics: in a function that the planner does not inline, in an
+  SQL function that reads a ranked view, and in some first queries of a session.
+- A ranked statement can keep a lock on a table that only an SQL function in an unused part of
+  it reads: behind a CTE, a function in FROM, UPDATE ... FROM, FOR UPDATE, or a CASE arm that is
+  not taken.
+- The known issues of 1.19.0 about prefixes, `/` in phrases, and `fts_anomalous_docs` remain.
 
 ## 1.19.0 - 2026-12-31
 

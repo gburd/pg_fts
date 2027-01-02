@@ -373,7 +373,8 @@ generated tables: `bench/data_field_metal_2026-11-19/`.
     (125 vs 53 tps, p99 626 vs 1,511 ms).  It is behind on long disjunctions (mean 1,555 vs 334
     ms; mixed workload 26 vs 45 tps) and far behind on concurrent updates (25 vs 999 UPDATEs/s
     at a 1,000/s target, readers 1.7 vs 26.7 tps).  Its build needed 132-141 GB with
-    `maintenance_work_mem = 24GB` (pg_search 64 GB).  ROADMAP I21, I22.
+    `maintenance_work_mem = 24GB` (pg_search 64 GB).  1.20.0 changes all three (CHANGELOG);
+    the comparison has not been run again.
   * **Relevance** (`bench/RESULTS_1144_2026-10-28.md`, BEIR test qrels, pg_search
     0.26.1, x86): NDCG@10 on SciFact 0.685 (pg_fts, English) vs 0.634 (pg_search) vs
     0.568 (ts_rank); on NFCorpus 0.324 vs 0.300 vs 0.300.  With no stemming (`simple`)
@@ -553,6 +554,11 @@ AccessExclusiveLock), so a REINDEX is no longer the only way to reclaim them.  A
 index with segments merged by 1.5.0-1.5.2 that was never reindexed (1.5.3 asked for
 it) now ranks them without reading past a block, but their length normalisation is
 still approximate: REINDEX them (CHANGELOG 1.16.0).
+
+1.20.0 needs no REINDEX.  Reconnect sessions that were open during the upgrade, or restart the
+server: until then a session with the old library can rank with the document lengths of a
+segment that a new session has replaced.  A REINDEX adds tighter score bounds, which make
+ranked queries on common words faster; new and merged segments get them by themselves.
 
 1.19.0 indexes documents without any words, so that a negation finds them.  Such rows
 that were indexed earlier stay missing from negations until a REINDEX; if you have none,

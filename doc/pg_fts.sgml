@@ -765,8 +765,9 @@ SELECT * FROM messages
    <emphasis role="bold">Memory.</emphasis> Peak build memory is bounded by
    roughly <literal>shared_buffers + 2 x maintenance_work_mem</literal>, which the
    participants of a parallel build share.  Each may use at least 64&nbsp;MB, and
-   more if the table would otherwise need more than the 128 segments that an
-   index can have.
+   more while it merges the postings of a very common word.  A participant that
+   has used its share of the 128 segments an index can have merges its own, so
+   a small setting makes a build slower but does not make it fail.
    Size <varname>maintenance_work_mem</varname> and
    <varname>max_parallel_maintenance_workers</varname> so that figure fits your
    host (and any cgroup <literal>MemoryMax</literal>).  A larger
@@ -1155,9 +1156,11 @@ SELECT count(*) FROM (
       unavailable (for example <filename>/dev/shm</filename> is full) a query
       silently uses a private copy instead, within
       <varname>pg_fts.doclen_cache_mb</varname>.  The copies of 100 million
-      documents take about 150 MB, so a container needs more than the usual
-      64 MB of <filename>/dev/shm</filename> for such an index.  Only superusers
-      can change this setting.
+      documents take about 150 MB, and the session that builds one needs several
+      times its size for a moment, so a container needs more than the usual
+      64 MB of <filename>/dev/shm</filename> for such an index.  Temporary and
+      unlogged indexes get no shared copy.  Only superusers can change this
+      setting.
      </para>
      <para>
       It is a trade, not a strict improvement.  With as many clients as cores,
