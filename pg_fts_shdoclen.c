@@ -87,6 +87,7 @@ typedef struct BM25ShDoclenKey
 	Oid			spcid;
 	double		ndocs;
 	double		sumdoclen;
+	XLogRecPtr	lsn;			/* of the page doclenstart */
 } BM25ShDoclenKey;
 
 typedef enum
@@ -212,6 +213,7 @@ shdl_try(void (*fn) (void *), void *arg)
 {
 	MemoryContext mcx = CurrentMemoryContext;
 	ResourceOwner owner = CurrentResourceOwner;
+	uint32		holdoff = InterruptHoldoffCount;
 	volatile bool ok = false;
 
 	if (!IsTransactionState() || IsInParallelMode())
@@ -228,6 +230,8 @@ shdl_try(void (*fn) (void *), void *arg)
 	}
 	PG_CATCH();
 	{
+		/* an error resets it, but a cancelled merge frees its pages with it set */
+		InterruptHoldoffCount = holdoff;
 		MemoryContextSwitchTo(mcx);
 		FlushErrorState();
 		RollbackAndReleaseCurrentSubTransaction();
@@ -289,8 +293,22 @@ static BM25ShDoclenKey
 shdl_make_key(Relation index, const BM25SegMeta *seg)
 {
 	BM25ShDoclenKey key;
+	Buffer		buf;
 
 	memset(&key, 0, sizeof(key));
+
+	/*
+	 * Nothing writes to the page while its segment is listed, so its LSN tells the
+	 * segment from a later one that starts on the same block.  The process that
+	 * replays WAL on a standby, and VACUUM in parallel mode, cannot retire copies.
+	 */
+	if (seg->doclenstart < RelationGetNumberOfBlocks(index))
+	{
+		buf = ReadBuffer(index, seg->doclenstart);
+		LockBuffer(buf, BUFFER_LOCK_SHARE);
+		key.lsn = PageGetLSN(BufferGetPage(buf));
+		UnlockReleaseBuffer(buf);
+	}
 	key.dbid = MyDatabaseId;
 	key.relnumber = index->rd_locator.relNumber;
 	key.doclenstart = seg->doclenstart;
@@ -305,7 +323,7 @@ shdl_key_equal(const BM25ShDoclenKey *a, const BM25ShDoclenKey *b)
 {
 	return a->dbid == b->dbid && a->relnumber == b->relnumber &&
 		a->doclenstart == b->doclenstart && a->spcid == b->spcid &&
-		a->ndocs == b->ndocs && a->sumdoclen == b->sumdoclen;
+		a->ndocs == b->ndocs && a->sumdoclen == b->sumdoclen && a->lsn == b->lsn;
 }
 
 /*
@@ -405,7 +423,7 @@ static void
 shdl_retire_segment(Relation index, const BM25SegMeta *seg)
 {
 	BM25ShDoclenControl *c = shdl_ctl;
-	BM25ShDoclenKey key = shdl_make_key(index, seg);
+	BM25ShDoclenKey key;
 	int			i,
 				nfreed = 0;
 	dsm_handle	freed[BM25_SHDOCLEN_SLOTS];
@@ -417,6 +435,7 @@ shdl_retire_segment(Relation index, const BM25SegMeta *seg)
 								 * scan while others hold copies; fail-soft */
 	if (c == NULL)
 		return;
+	key = shdl_make_key(index, seg);
 	LWLockAcquire(&c->lock, LW_EXCLUSIVE);
 	for (i = 0; i < BM25_SHDOCLEN_SLOTS; i++)
 	{

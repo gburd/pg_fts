@@ -2982,12 +2982,16 @@ bm25_doclendir_scan_seg(Relation index, BlockNumber start,
 static BM25DoclenDirCache *bm25_dictdir_add(Relation index, const BM25MetaPageData *meta,
 											BM25DoclenDirCache *dc);
 
-/* A temporary index has one reader, and its relfilenumber alone does not identify
- * it, so its document lengths stay out of shared memory. */
+/*
+ * A temporary index has one reader, and its relfilenumber alone does not identify
+ * it.  The pages of an unlogged one have no LSN to tell a segment from a later one
+ * on the same blocks (shdl_make_key).  Their document lengths stay out of shared
+ * memory.
+ */
 static inline bool
 bm25_doclen_sharable(Relation index)
 {
-	return pg_fts_shared_doclen && IsUnderPostmaster && !RelationUsesLocalBuffers(index);
+	return pg_fts_shared_doclen && IsUnderPostmaster && RelationIsPermanent(index);
 }
 
 /*

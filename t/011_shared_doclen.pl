@@ -17,6 +17,10 @@
 #   5. No room in shared memory for a copy, and arrays over the budget of a
 #      private one: answers stay exact, and only the first session decodes the
 #      lengths to find that out.
+#   6. VACUUM in parallel mode, in a session that has not used the copies, cannot
+#      retire them.  A new segment with as many documents and words on the same
+#      blocks must not be ranked with the lengths of the old one; the same for an
+#      unlogged table, whose pages have no LSN.
 
 use strict;
 use warnings;
@@ -262,5 +266,48 @@ SKIP:
 	cmp_ok($later, '<=', $pages + 10, 'no room: a later one does not');
 	chmod $mode, $dir;
 	$full->stop;
+}
+
+{
+	my $pv = PostgreSQL::Test::Cluster->new('parallel_vacuum');
+	$pv->init;
+	$pv->append_conf('postgresql.conf',
+		"fsync = off\nautovacuum = off\nmin_parallel_index_scan_size = 0\nmax_parallel_maintenance_workers = 2\n");
+	$pv->start;
+	$pv->safe_psql('postgres', 'CREATE EXTENSION pg_fts');
+	for my $kind ('', 'UNLOGGED')
+	{
+		# the long and the short documents change places in every round
+		my $load = sub {
+			return "INSERT INTO pv SELECT g, l, to_ftsdoc('simple', 'alpha' || repeat(' x', l)) FROM "
+			  . "(SELECT g, CASE WHEN (g >> $_[0]) % 2 = 0 THEN 3 ELSE 39 END AS l FROM generate_series(0, 16383) g) s";
+		};
+		my $top = sub {
+			return $pv->safe_psql('postgres', "SET enable_seqscan = off; SET enable_bitmapscan = off; SET pg_fts.doclen_cache_mb = $_[0]; "
+				  . "SELECT string_agg(len::text, ',') FROM (SELECT len FROM pv WHERE d \@\@\@ 'alpha'::ftsquery ORDER BY d <=> 'alpha'::ftsquery LIMIT 10) s");
+		};
+		$pv->safe_psql('postgres', "CREATE $kind TABLE pv (id int, len int, d ftsdoc)");
+		$pv->safe_psql('postgres', $load->(0));
+		$pv->safe_psql('postgres', 'CREATE INDEX pv_d ON pv USING fts (d); CREATE INDEX pv_i ON pv (id); CREATE INDEX pv_l ON pv (len)');
+		$pv->safe_psql('postgres', 'VACUUM pv');
+		my ($wrong, $copies) = (0, 0);
+		for my $r (0 .. 11)
+		{
+			if ($r > 0)
+			{
+				$pv->safe_psql('postgres', 'DELETE FROM pv');
+				$pv->safe_psql('postgres', 'VACUUM (PARALLEL 2) pv');
+				$pv->safe_psql('postgres', $load->($r));
+				$pv->safe_psql('postgres', 'VACUUM (PARALLEL 2) pv');
+			}
+			$wrong++ if $top->(64) ne '3,3,3,3,3,3,3,3,3,3';
+			$copies += $pv->safe_psql('postgres', q{SELECT count(*) FROM fts_shared_doclen_stats() WHERE relfilenumber = pg_relation_filenode('pv_d')});
+		}
+		my $name = $kind ? 'unlogged' : 'logged';
+		is($wrong, 0, "parallel VACUUM, $name: no lengths of an old segment");
+		cmp_ok($copies, $kind ? '==' : '>', 0, "parallel VACUUM, $name: shared copies as expected");
+		$pv->safe_psql('postgres', 'DROP TABLE pv');
+	}
+	$pv->stop;
 }
 done_testing();
