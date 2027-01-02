@@ -3,6 +3,18 @@
 SET client_min_messages = warning;
 SET enable_seqscan = off;
 SET enable_bitmapscan = off;
+-- VACUUM neither marks pages all-visible nor removes rows while another session's
+-- snapshot could see them, and both are counted here (as in corpus_stats)
+CREATE FUNCTION pg_temp.wait_other_snapshots() RETURNS void LANGUAGE plpgsql AS $$
+BEGIN
+  FOR i IN 1..600 LOOP
+    PERFORM pg_stat_clear_snapshot();
+    EXIT WHEN NOT EXISTS (SELECT 1 FROM pg_stat_activity
+                           WHERE (backend_xmin IS NOT NULL OR backend_xid IS NOT NULL)
+                             AND pid <> pg_backend_pid());
+    PERFORM pg_sleep(0.1);
+  END LOOP;
+END $$;
 
 -- Every block of 128 postings of a and of b has a long document with a high
 -- term frequency and a short one with a low frequency.  One (frequency, length)
@@ -16,6 +28,7 @@ INSERT INTO rw SELECT g, to_ftsdoc('simple', CASE
     ELSE 'a b ' || repeat('y ', 20 + g % 9) END)
   FROM generate_series(1, 19200) g;
 CREATE INDEX rw_i ON rw USING fts (d);
+SELECT pg_temp.wait_other_snapshots();
 VACUUM ANALYZE rw;
 CREATE FUNCTION rw_reads(q text) RETURNS bigint LANGUAGE plpgsql AS $$
 DECLARE j json;
@@ -35,6 +48,7 @@ DROP TABLE rw;
 -- cannot have a better one
 CREATE TABLE rw AS SELECT g AS id, to_ftsdoc('simple', CASE WHEN g % 2 = 0 THEN 'a x' ELSE 'b x' END) AS d FROM generate_series(1, 40000) g;
 CREATE INDEX rw_i ON rw USING fts (d);
+SELECT pg_temp.wait_other_snapshots();
 VACUUM ANALYZE rw;
 SELECT fts_index_df('rw_i', 'a | x'::ftsquery) AS df;
 SELECT sum(rw_reads(q)) > 0 AS warm FROM unnest(ARRAY['a | x', 'a & x']) q;
@@ -93,18 +107,21 @@ BEGIN
   INSERT INTO rx SELECT * FROM rx_docs WHERE id > 5500;
 END $$;
 SELECT rx_load('doclen_sidecar = on', 'doclen_sidecar = on');
+SELECT pg_temp.wait_other_snapshots();
 VACUUM rx;
 CALL rx_more();
 SELECT count(*) > 1 AS several, bool_or(ndeleted > 0) AS deleted, bool_and(doclen_sidecar) AS sidecar FROM fts_index_segments('rx_i');
 SELECT * FROM rx_diff();
 
 SELECT rx_load('doclen_sidecar = off', 'doclen_sidecar = off');
+SELECT pg_temp.wait_other_snapshots();
 VACUUM rx;
 CALL rx_more();
 SELECT count(*) > 1 AS several, bool_or(ndeleted > 0) AS deleted, bool_or(doclen_sidecar) AS sidecar FROM fts_index_segments('rx_i');
 SELECT * FROM rx_diff();
 
 SELECT rx_load('doclen_sidecar = off', 'doclen_sidecar = on');
+SELECT pg_temp.wait_other_snapshots();
 VACUUM rx;
 CALL rx_more();
 SELECT count(*) > 1 AS several, bool_or(ndeleted > 0) AS deleted, count(DISTINCT doclen_sidecar) AS kinds FROM fts_index_segments('rx_i');
