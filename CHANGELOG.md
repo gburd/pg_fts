@@ -5,9 +5,8 @@ All notable changes to pg_fts are documented here.
 ## 1.20.0 - 2027-01-02
 
 Ranked queries are faster, most of all on large indexes, updates no longer stall behind merges
-of large segments, and parallel builds use much less memory.  Upgrade soon if you
-index an expression that calls your own function: a ranked phrase query could crash the server.
-No SQL objects change (`ALTER EXTENSION pg_fts UPDATE TO '1.20.0'`), there is no new on-disk
+of large segments, and parallel builds use much less memory.  Upgrade soon if you rank phrase
+queries on an index without stored positions: they could crash the server.  No SQL objects change (`ALTER EXTENSION pg_fts UPDATE TO '1.20.0'`), there is no new on-disk
 format version, and no REINDEX is needed.
 
 ### Before you upgrade
@@ -20,9 +19,10 @@ format version, and no REINDEX is needed.
 
 ### Fixed
 
-- A ranked phrase query on an index without stored positions could crash the server or rank the
-  wrong documents first, if the index expression does something that accepts cache
-  invalidations, such as locking a table, and an ANALYZE or VACUUM ran at the same time.
+- A ranked query with a phrase, on an index without stored positions, could crash the server or
+  rank the wrong documents first while a VACUUM or ANALYZE ran on the table.  Two ways are known:
+  `fts_search()` while VACUUM truncates the table, and an index expression that locks a table or
+  otherwise accepts cache invalidations.
 - A ranked query could use the document lengths of an old segment for a new one that starts on
   the same block and has as many documents and words: on a hot standby, and after a parallel
   VACUUM.
@@ -64,7 +64,8 @@ for every statement, median ms:
 | ranked, phrase | 2,402 | 9 |
 | `count(*)`, all 2,000 queries | 281 | 194 |
 
-HackerNews, 10 million documents:
+HackerNews, 10 million documents.  The query times of 1.19.0 are those of a later commit with the
+same query code, and those of 1.20.0 were measured during its development:
 
 | | 1.19.0 | 1.20.0 |
 |---|---|---|
